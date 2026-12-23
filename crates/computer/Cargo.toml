@@ -1,0 +1,18 @@
+[package]
+name = "workmate-computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Computer use for Workmate: the Cua driver, linked in-process, served to the agent over MCP."
+
+[dependencies]
+workmate-core.workspace = true
+serde_json.workspace = true
+# The same driver Hermes Desktop ships as a separate `cua-driver` program, linked here as a library
+# so users install nothing else. It is not on crates.io; pin one revision (see README).
+cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "58d9b5ff3f8092ace10f395e5d345b0507bacf19" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[features]
+# GNOME and KDE on Wayland: input and capture through the desktop portals (asks the user once).
+portals = ["cua-driver-sdk/portal-libei"]

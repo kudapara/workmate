@@ -1,0 +1,4 @@
+# Matches the toolchain Rune pins. rustup picks this up automatically on every platform.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

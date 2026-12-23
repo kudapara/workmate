@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app", "crates/computer"]
+# `crates/computer` links the Cua driver, a large build that needs a working Swift toolchain on
+# macOS. It is built only through the app's `computer-use` feature.
+default-members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Rune is pre-release: pin one `dev` revision for every Rune crate (see README "Bumping Rune").
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", features = ["speech"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+workmate-core = { path = "crates/core" }
+workmate-computer = { path = "crates/computer" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true

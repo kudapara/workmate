@@ -1,0 +1,18 @@
+[package]
+name = "workmate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-notify.workspace = true
+workmate-core.workspace = true
+workmate-computer = { workspace = true, optional = true }
+serde_json.workspace = true
+
+[features]
+# Computer use: the agent can see and control other apps through the Cua driver, linked in.
+computer-use = ["dep:workmate-computer"]
+# With `computer-use` on Linux: input and capture on GNOME and KDE Wayland through the desktop portals.
+computer-use-portals = ["computer-use", "workmate-computer/portals"]

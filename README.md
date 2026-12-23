@@ -1,0 +1,192 @@
+# Workmate
+
+A holographic desktop pet that keeps your work context and runs quests for you. It sits in the
+corner of your screen, takes commands from a quest bar, remembers everything in a local journal,
+and can use an AI agent (with your own API key) to answer questions and act on your machine, asking
+before anything risky.
+
+Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
+[Pi](https://pi.dev), run as a sidecar process.
+
+## What it does today
+
+- **The pet.** A pixel-art eland (Mhofu) by default, with seven other Shona totems to choose from:
+  Shumba, Nzou, Soko, Mbizi, Hungwe, Nyati and Ngwena. It strolls along the screen, stands still
+  while you talk to it or it is working, and lies down for a nap when you have been away. Drag it
+  anywhere; it stays at the level you put it down at and remembers the spot. Press it to open
+  the quest bar. Walking can be turned off in Setup.
+- **Quests without AI.** `pomodoro 25 on the auth bug`, `break 5`, `stop`, `note: ...`,
+  `todo: ...`, `done ...`, `sticky: ...`, `find ...`, `today`, `yesterday`, `todos`, `help`.
+  These need no key and no network.
+- **The journal.** Every note, todo, sticky, focus session, question, answer and agent action is one
+  timestamped entry in a local SQLite file with full-text search.
+- **The agent.** Anything that is not a built-in command goes to Pi with your chosen provider and
+  key. It can search and write the journal, start the timer, read files and run commands.
+- **Approval gate.** Every tool call is checked before it runs. Reading is free unless it touches
+  a path that usually holds secrets; writing and shell commands ask first; a few catastrophic
+  commands are always refused. You can put a command on an always-allow list.
+- **Yolo mode.** Type `yolo`, or press "Stop asking this session" on an approval card, and the
+  agent stops asking: every call that would have asked is approved, including reading files that
+  usually hold secrets and controlling other apps. The always-refused commands stay refused, each
+  unattended action is written to the journal, and a badge under the pet shows it is on (press it,
+  or type `yolo off`, to stop). It is never saved: restarting Workmate turns it off.
+- **Computer use (opt-in build).** The agent can list your windows, read one as a screenshot plus
+  its controls, and click, type and press keys in it, in the background where the platform allows.
+  See [Computer use](#computer-use).
+- **Voice out.** The pet can read its replies aloud with the system voice (Setup, then Voice).
+
+Not built yet: voice input (push-to-talk with local speech-to-text), stickies as separate floating
+windows, sync between machines, launch at login.
+
+## Run it
+
+You need the Rust toolchain in `rust-toolchain.toml` (rustup installs it automatically) and, for
+the agent, Node.js 22.19 or newer with Pi:
+
+```sh
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent   # the agent; optional
+cargo run --release -p workmate
+```
+
+Then:
+
+1. Click the pet, or press `Alt+Space`, to open the quest bar. Type `help`.
+2. For the agent: tray icon, then **Console**, then **Setup**. Choose a provider and paste your API
+   key. The key goes to the OS keychain and is handed to Pi as an environment variable; it is never
+   written to Workmate's files.
+
+Without Pi or a key, everything except free-form questions still works.
+
+### Platform notes
+
+| Platform | Extra packages | Notes |
+|---|---|---|
+| macOS | none | Notifications only work from a bundled `.app` (`rune bundle`), not from `cargo run`. |
+| Arch | `pacman -S libxkbcommon wayland` | The overlay needs a compositor with layer-shell (Sway, Hyprland, KDE) or X11. |
+| Ubuntu | `apt install libxkbcommon0 libwayland-client0` | GNOME on Wayland has no layer-shell, so the pet overlay cannot show there; Workmate opens the console window instead. An X11 session shows the overlay. |
+| Windows | Visual Studio C++ build tools | Pi installs as `pi.cmd`; Workmate looks for that on `PATH`. |
+
+Only macOS has been run so far. The code avoids platform-specific calls outside Rune, but Linux
+and Windows builds are untested.
+
+## Computer use
+
+Workmate links the [Cua driver](https://github.com/trycua/cua) (MIT), the driver Hermes Desktop
+runs as a separate program, straight into its own binary. Users install nothing else. It is off
+in the default build because it is a large dependency:
+
+```sh
+cargo run --release -p workmate --features computer-use
+```
+
+Then turn it on in the console under **Setup**, **Computer use**. The agent gets a second MCP
+server, `workmate computer`, with the driver's window tools.
+
+- **What asks.** Listing and reading windows runs without asking, so screenshots of the windows
+  the agent reads go to your model provider. Every click, keystroke, typed text and app launch
+  asks first. Lock-screen, log-out and empty-trash key combinations, and typed commands that pipe
+  a download into a shell, are always refused.
+- **Background first.** Input goes to one window and leaves your pointer alone. When that cannot
+  work the driver says so, and taking over the mouse and keyboard (`foreground`) is a separate
+  request that is labelled in the approval prompt.
+
+| Platform | Reads controls through | Needs |
+|---|---|---|
+| macOS 14+ | Accessibility (AX) | Accessibility and Screen Recording for Workmate in System Settings. Building needs a working Swift toolchain (`swift build` must work). |
+| Windows | UI Automation | Nothing. Windows running as administrator cannot be driven. |
+| Linux X11 | AT-SPI | Accessibility turned on in the desktop. |
+| Linux Wayland | AT-SPI | Sway and other wlroots compositors work best. GNOME and KDE need `--features computer-use-portals` and ask once through the desktop portal; background input there is limited to what AT-SPI can do. |
+
+Building on Linux needs the X11 headers as well (Debian/Ubuntu: `apt install pkg-config libx11-dev
+libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev libdbus-1-dev`, plus
+`libpipewire-0.3-dev clang` for `computer-use-portals`).
+
+If the macOS build stops in `apple-cf` with "Invalid manifest" and an undefined
+`PackageDescription` symbol, the Command Line Tools have leftover files from an older install:
+`swift build` fails in an empty package too. Move the `*.private.swiftinterface` files dated
+years before their neighbours out of `/Library/Developer/CommandLineTools/usr/lib/swift/pm/`.
+
+How far this has been checked:
+
+- **Linux X11** (container, virtual display): the end-to-end test passes. The real Pi agent,
+  driven by a fake model, lists windows and reads one through the approval gate, and the
+  screenshot reaches the model as an image.
+- **macOS**: builds and starts; the same test runs up to the screenshot, which needs Screen
+  Recording for the app running it. Clicking and typing have not been exercised.
+- **Windows, Wayland**: not built or run yet.
+
+```sh
+cargo test -p workmate-computer --test pi_computer -- --ignored   # needs Pi in pi/ and a desktop session
+```
+
+## Where things live
+
+| What | Where |
+|---|---|
+| Journal, settings | macOS `~/Library/Application Support/Workmate`, Linux `~/.local/share/workmate`, Windows `%APPDATA%\Workmate` |
+| Pi's config and sessions | `pi/` inside that folder, separate from any Pi you use in a terminal |
+| Agent's scratch workspace | `workspace/` inside that folder |
+| API keys | OS keychain, service `dev.workmate.api-key` |
+
+Set `WORKMATE_HOME` to use a different folder.
+
+To use a local model (Ollama, LM Studio, llama.cpp), add it to `pi/models.json` in the data
+folder as Pi's `docs/models.md` describes, then set `provider` and `model` in `settings.json`.
+
+## Layout
+
+```
+crates/core   Everything that is not pixels. No UI dependency; builds and tests anywhere.
+  journal     SQLite timeline with full-text search
+  command     Rule-based quest parser
+  pomodoro    Focus timer state machine
+  roam        Where the pet is on the desktop: wandering, napping, being carried
+  approval    Policy for agent tool calls
+  session     The pet's brain: input and agent events in, state and effects out
+  pi          Client for `pi --mode rpc`
+  mcp         MCP server exposing the journal to the agent (`workmate mcp`)
+crates/app    The Rune app
+  totems      The pets' names and praise lines
+  sprite      The pets as pixel art, drawn by code (walk, stand, sleep)
+  pet         The sprite on screen
+  ui          Companion overlay and console window
+  hub         Shared runtime: agent process, voice, notifications, clock
+crates/computer  Computer use: the Cua driver behind an MCP server (`workmate computer`); built with `--features computer-use`.
+              Also builds `workmate-computer`, the same server alone, for its tests
+pi/           The approval-gate extension Pi loads, and a pinned Pi for development
+```
+
+## Tests
+
+```sh
+cargo test
+```
+
+That covers `crates/core` and `crates/app`. `cargo test -p workmate-computer` builds the Cua driver
+as well.
+
+The approval gate also has an end-to-end test against the real Pi with a fake local model. It
+checks that a denied command never runs and an allowed one does:
+
+```sh
+cd pi && npm install --ignore-scripts && cd ..
+cargo test -p workmate-core --test pi_gate -- --ignored
+```
+
+Every screen can be rendered without a display, which is how the UI is checked:
+
+```sh
+cargo run -p workmate -- --list-scenes
+cargo run -p workmate -- --scene companion-gate --snap gate.png
+```
+
+## Bumping Rune
+
+Rune is pre-release and pinned to one `dev` revision in the root `Cargo.toml`. Change the `rev` on
+every Rune line together, then rebuild and re-render the scenes.
+
+## Bumping the Cua driver
+
+The driver is pinned to one revision of `trycua/cua` in `crates/computer/Cargo.toml`. After changing
+it, check that the tool names in `crates/core/src/approval.rs` (`COMPUTER_OBSERVE`, `COMPUTER_ACT`)
+still match the driver's: a tool missing from both lists is not offered to the agent.

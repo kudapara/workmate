@@ -1,0 +1,418 @@
+//! Client for the Pi agent sidecar.
+//!
+//! Workmate runs `pi --mode rpc` as a child process and exchanges one JSON object per line over
+//! its stdin and stdout (see Pi's `docs/rpc.md`). This module owns the process, turns Pi's records
+//! into [`PiEvent`]s, and sends commands back. It knows nothing about the UI.
+//!
+//! Tool approval rides on Pi's extension-UI sub-protocol: Workmate's gate extension
+//! (`pi/workmate-gate.ts`) calls `ctx.ui.select` with a title starting [`GATE_PREFIX`] before
+//! every tool call, Pi forwards that as an `extension_ui_request`, and the host answers with
+//! [`Pi::answer_gate`].
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+/// Marks a `select` request from the gate extension; the rest of the title is JSON.
+pub const GATE_PREFIX: &str = "workmate-gate:";
+pub const GATE_ALLOW: &str = "allow";
+pub const GATE_DENY: &str = "deny";
+
+/// Something Pi told us.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PiEvent {
+    /// The agent began working on a prompt.
+    AgentStart,
+    /// More reply text arrived.
+    TextDelta(String),
+    /// One assistant message finished; `text` is its authoritative text, `error` a provider failure.
+    MessageEnd { text: String, error: Option<String> },
+    ToolStart { id: String, tool: String, args: Value },
+    ToolEnd { id: String, tool: String, is_error: bool, output: String },
+    /// Pi has nothing left to do for this prompt.
+    Settled { aborted: bool },
+    /// The gate extension wants a verdict on a tool call; answer with [`Pi::answer_gate`].
+    Gate { request_id: String, tool: String, input: Value },
+    /// A message an extension wants shown.
+    Notify { message: String, level: String },
+    /// A command was rejected (bad model, no key, malformed input...).
+    CommandFailed { command: String, error: String },
+    /// A line Pi wrote to stderr.
+    Diagnostic(String),
+    /// The process ended.
+    Exited(Option<i32>),
+}
+
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn s(record: &Value, key: &str) -> String {
+    record.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// Turns one stdout line into an event. Records Workmate has no use for return `None`.
+pub fn parse_record(line: &str) -> Option<PiEvent> {
+    let record: Value = serde_json::from_str(line.trim()).ok()?;
+    match record.get("type")?.as_str()? {
+        "agent_start" => Some(PiEvent::AgentStart),
+        "agent_settled" => Some(PiEvent::Settled { aborted: record.get("aborted").and_then(Value::as_bool).unwrap_or(false) }),
+        "message_update" => {
+            let update = record.get("assistantMessageEvent")?;
+            (update.get("type")?.as_str()? == "text_delta").then(|| PiEvent::TextDelta(s(update, "delta")))
+        }
+        "message_end" => {
+            let message = record.get("message")?;
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                return None;
+            }
+            let failed = matches!(message.get("stopReason").and_then(Value::as_str), Some("error"));
+            let error = message.get("errorMessage").and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_owned);
+            Some(PiEvent::MessageEnd {
+                text: text_of(message.get("content").unwrap_or(&Value::Null)),
+                error: if failed { Some(error.unwrap_or_else(|| "The model request failed.".into())) } else { error },
+            })
+        }
+        "tool_execution_start" => Some(PiEvent::ToolStart {
+            id: s(&record, "toolCallId"),
+            tool: s(&record, "toolName"),
+            args: record.get("args").cloned().unwrap_or(Value::Null),
+        }),
+        "tool_execution_end" => Some(PiEvent::ToolEnd {
+            id: s(&record, "toolCallId"),
+            tool: s(&record, "toolName"),
+            is_error: record.get("isError").and_then(Value::as_bool).unwrap_or(false),
+            output: record.get("result").map(|r| text_of(r.get("content").unwrap_or(&Value::Null))).unwrap_or_default(),
+        }),
+        "extension_ui_request" => {
+            let id = s(&record, "id");
+            match record.get("method")?.as_str()? {
+                "select" => {
+                    let title = s(&record, "title");
+                    let payload: Value = serde_json::from_str(title.strip_prefix(GATE_PREFIX)?).ok()?;
+                    Some(PiEvent::Gate { request_id: id, tool: s(&payload, "tool"), input: payload.get("input").cloned().unwrap_or(Value::Null) })
+                }
+                "notify" => Some(PiEvent::Notify {
+                    message: s(&record, "message"),
+                    level: record.get("notifyType").and_then(Value::as_str).unwrap_or("info").to_owned(),
+                }),
+                _ => None,
+            }
+        }
+        "response" if record.get("success").and_then(Value::as_bool) == Some(false) => {
+            Some(PiEvent::CommandFailed { command: s(&record, "command"), error: s(&record, "error") })
+        }
+        "extension_error" => Some(PiEvent::Diagnostic(format!("extension error: {}", s(&record, "error")))),
+        _ => None,
+    }
+}
+
+/// Whether a dialog request is one Workmate doesn't answer itself and must cancel, so the
+/// extension that asked isn't left waiting forever.
+fn unanswered_dialog(line: &str) -> Option<String> {
+    let record: Value = serde_json::from_str(line.trim()).ok()?;
+    if record.get("type")?.as_str()? != "extension_ui_request" {
+        return None;
+    }
+    let method = record.get("method")?.as_str()?;
+    let ours = method == "select" && s(&record, "title").starts_with(GATE_PREFIX);
+    (matches!(method, "select" | "confirm" | "input" | "editor") && !ours).then(|| s(&record, "id"))
+}
+
+/// How to start Pi.
+#[derive(Clone, Debug, Default)]
+pub struct PiConfig {
+    /// The `pi` program (see [`find_pi`]).
+    pub program: PathBuf,
+    /// Pi's config/auth/session root, separate from the user's own Pi.
+    pub agent_dir: PathBuf,
+    /// Folder the agent works in.
+    pub cwd: PathBuf,
+    /// Extensions to load, the approval gate first.
+    pub extensions: Vec<PathBuf>,
+    pub provider: String,
+    pub model: String,
+    /// Extra environment, e.g. the provider's API key variable.
+    pub env: Vec<(String, String)>,
+    /// A file whose contents are appended to Pi's system prompt. A file, not inline text, so the
+    /// prompt never has to survive command-line quoting (Pi is a `.cmd` shim on Windows).
+    pub persona_file: Option<PathBuf>,
+}
+
+impl PiConfig {
+    /// The command-line arguments for this configuration.
+    pub fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["--mode", "rpc", "--continue", "--no-context-files", "--no-approve"].map(String::from).into();
+        args.extend(["--agent-dir".to_owned(), self.agent_dir.to_string_lossy().into_owned()]);
+        for ext in &self.extensions {
+            args.extend(["--extension".to_owned(), ext.to_string_lossy().into_owned()]);
+        }
+        if !self.model.trim().is_empty() {
+            if !self.provider.trim().is_empty() {
+                args.extend(["--provider".to_owned(), self.provider.trim().to_owned()]);
+            }
+            args.extend(["--model".to_owned(), self.model.trim().to_owned()]);
+        }
+        if let Some(file) = &self.persona_file {
+            args.extend(["--append-system-prompt".to_owned(), file.to_string_lossy().into_owned()]);
+        }
+        args
+    }
+}
+
+/// Finds the `pi` program: an explicit path, then `WORKMATE_PI`, then `PATH`, then a copy
+/// installed beside the app (`pi/node_modules/.bin`).
+pub fn find_pi(explicit: &str, near: &[PathBuf]) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["pi.cmd", "pi.exe", "pi.bat"] } else { &["pi"] };
+    let explicit = explicit.trim();
+    if !explicit.is_empty() {
+        return Some(PathBuf::from(explicit)).filter(|p| p.is_file());
+    }
+    if let Some(path) = std::env::var_os("WORKMATE_PI").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(path);
+    }
+    let on_path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    let local = near.iter().map(|root| root.join("pi").join("node_modules").join(".bin"));
+    on_path.into_iter().chain(local).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
+}
+
+/// A running Pi process.
+pub struct Pi {
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    next_id: AtomicU64,
+}
+
+impl Pi {
+    /// Starts Pi and delivers its events to `on_event` from background threads.
+    pub fn spawn(config: &PiConfig, on_event: impl Fn(PiEvent) + Send + Sync + 'static) -> std::io::Result<Arc<Pi>> {
+        std::fs::create_dir_all(&config.agent_dir)?;
+        std::fs::create_dir_all(&config.cwd)?;
+        let mut command = Command::new(&config.program);
+        command
+            .args(config.args())
+            .current_dir(&config.cwd)
+            .envs(config.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes up.
+        }
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let pi = Arc::new(Pi { child: Mutex::new(child), stdin: Mutex::new(stdin), next_id: AtomicU64::new(1) });
+        let on_event = Arc::new(on_event);
+
+        let (reader_pi, reader_cb) = (pi.clone(), on_event.clone());
+        std::thread::Builder::new().name("pi-stdout".into()).spawn(move || {
+            // `split(b'\n')` frames on LF only, as the protocol requires; U+2028 stays inside a record.
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(bytes) = line else { break };
+                let line = String::from_utf8_lossy(&bytes);
+                if let Some(id) = unanswered_dialog(&line) {
+                    reader_pi.send(&json!({"type": "extension_ui_response", "id": id, "cancelled": true})).ok();
+                }
+                if let Some(event) = parse_record(&line) {
+                    reader_cb(event);
+                }
+            }
+            let code = reader_pi.child.lock().ok().and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
+            reader_cb(PiEvent::Exited(code));
+        })?;
+        std::thread::Builder::new().name("pi-stderr".into()).spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    on_event(PiEvent::Diagnostic(line));
+                }
+            }
+        })?;
+        Ok(pi)
+    }
+
+    fn send(&self, record: &Value) -> std::io::Result<()> {
+        let mut guard = self.stdin.lock().map_err(|_| std::io::Error::other("pi stdin poisoned"))?;
+        let stdin = guard.as_mut().ok_or_else(|| std::io::Error::other("pi is shutting down"))?;
+        let mut line = record.to_string();
+        line.push('\n');
+        stdin.write_all(line.as_bytes())?;
+        stdin.flush()
+    }
+
+    fn command(&self, mut record: Value) -> std::io::Result<()> {
+        record["id"] = json!(format!("wm-{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
+        self.send(&record)
+    }
+
+    /// Sends the user's words. If the agent is busy, the message steers the current run.
+    pub fn prompt(&self, message: &str) -> std::io::Result<()> {
+        self.command(json!({"type": "prompt", "message": message, "streamingBehavior": "steer"}))
+    }
+
+    /// Stops the current run.
+    pub fn abort(&self) -> std::io::Result<()> {
+        self.command(json!({"type": "abort"}))
+    }
+
+    /// Starts a fresh conversation.
+    pub fn new_session(&self) -> std::io::Result<()> {
+        self.command(json!({"type": "new_session"}))
+    }
+
+    /// Answers a [`PiEvent::Gate`].
+    pub fn answer_gate(&self, request_id: &str, allow: bool) -> std::io::Result<()> {
+        self.send(&json!({"type": "extension_ui_response", "id": request_id, "value": if allow { GATE_ALLOW } else { GATE_DENY }}))
+    }
+
+    /// Asks Pi to finish and exit by closing its stdin, then kills it if it lingers.
+    pub fn shutdown(&self) {
+        if let Ok(mut stdin) = self.stdin.lock() {
+            stdin.take();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            match self.child.try_lock() {
+                Ok(mut child) => match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => {}
+                },
+                // The reader thread holds the lock while it waits: the process is already ending.
+                Err(_) => return,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Ok(mut child) = self.child.try_lock() {
+            child.kill().ok();
+        }
+    }
+}
+
+/// Writes Pi's MCP config so the agent can reach Workmate's journal through `workmate mcp` and,
+/// when `computer_use` is on, other apps through `workmate computer`.
+pub fn write_mcp_config(agent_dir: &Path, workmate_exe: &Path, data_dir: &Path, computer_use: bool) -> std::io::Result<()> {
+    std::fs::create_dir_all(agent_dir)?;
+    let config = json!({ "mcpServers": mcp_servers(workmate_exe, data_dir, computer_use) });
+    std::fs::write(agent_dir.join("mcp.json"), serde_json::to_string_pretty(&config).map_err(std::io::Error::other)?)
+}
+
+fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool) -> Value {
+    let mut servers = json!({
+        "workmate": {
+            "command": workmate_exe.to_string_lossy(),
+            "args": ["mcp"],
+            "env": { "WORKMATE_HOME": data_dir.to_string_lossy() }
+        }
+    });
+    if computer_use {
+        let mut env = json!({});
+        // The driver reads native Wayland windows only when asked to; without this it sees just
+        // the X11 apps running under XWayland.
+        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.eq_ignore_ascii_case("wayland")) {
+            env["CUA_DRIVER_RS_ENABLE_WAYLAND"] = json!("1");
+        }
+        servers["computer"] = json!({
+            "command": workmate_exe.to_string_lossy(),
+            "args": ["computer"],
+            "env": env,
+            "description": "See and control the apps on the user's computer: list windows, read a window's controls and screenshot, click, type and press keys.",
+            // Declared to the model directly, so screenshots come back as images it can see.
+            "exposure": "direct"
+        });
+    }
+    servers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_text_and_final_message() {
+        let delta = r#"{"type":"message_update","usage":{},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello "}}"#;
+        assert_eq!(parse_record(delta), Some(PiEvent::TextDelta("Hello ".into())));
+        let thinking = r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}"#;
+        assert_eq!(parse_record(thinking), None);
+        let end = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"Hello "},{"type":"text","text":"there"}],"stopReason":"stop"}}"#;
+        assert_eq!(parse_record(end), Some(PiEvent::MessageEnd { text: "Hello there".into(), error: None }));
+        let user = r#"{"type":"message_end","message":{"role":"user","content":"hi"}}"#;
+        assert_eq!(parse_record(user), None);
+        let failed = r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"401 invalid key"}}"#;
+        assert_eq!(parse_record(failed), Some(PiEvent::MessageEnd { text: String::new(), error: Some("401 invalid key".into()) }));
+    }
+
+    #[test]
+    fn tool_lifecycle() {
+        let start = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls -la"}}"#;
+        assert_eq!(parse_record(start), Some(PiEvent::ToolStart { id: "c1".into(), tool: "bash".into(), args: json!({"command": "ls -la"}) }));
+        let end = r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"out"}],"details":{}},"isError":false}"#;
+        assert_eq!(parse_record(end), Some(PiEvent::ToolEnd { id: "c1".into(), tool: "bash".into(), is_error: false, output: "out".into() }));
+    }
+
+    #[test]
+    fn gate_requests_are_recognised_and_other_dialogs_cancelled() {
+        let title = format!("{GATE_PREFIX}{}", json!({"tool": "bash", "input": {"command": "rm x"}}));
+        let gate = json!({"type": "extension_ui_request", "id": "u1", "method": "select", "title": title, "options": ["allow", "deny"]}).to_string();
+        assert_eq!(parse_record(&gate), Some(PiEvent::Gate { request_id: "u1".into(), tool: "bash".into(), input: json!({"command": "rm x"}) }));
+        assert_eq!(unanswered_dialog(&gate), None);
+        let other = r#"{"type":"extension_ui_request","id":"u2","method":"confirm","title":"Clear session?"}"#;
+        assert_eq!(parse_record(other), None);
+        assert_eq!(unanswered_dialog(other), Some("u2".into()));
+        let notify = r#"{"type":"extension_ui_request","id":"u3","method":"notify","message":"blocked","notifyType":"warning"}"#;
+        assert_eq!(parse_record(notify), Some(PiEvent::Notify { message: "blocked".into(), level: "warning".into() }));
+        assert_eq!(unanswered_dialog(notify), None);
+    }
+
+    #[test]
+    fn the_computer_server_is_configured_only_when_turned_on() {
+        let off = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), false);
+        assert_eq!(off.as_object().unwrap().keys().collect::<Vec<_>>(), ["workmate"]);
+        let on = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), true);
+        assert_eq!(on["computer"]["args"], json!(["computer"]));
+        assert_eq!(on["computer"]["exposure"], "direct");
+        assert_eq!(on["workmate"], off["workmate"]);
+    }
+
+    #[test]
+    fn lifecycle_failures_and_noise() {
+        assert_eq!(parse_record(r#"{"type":"agent_start"}"#), Some(PiEvent::AgentStart));
+        assert_eq!(parse_record(r#"{"type":"agent_settled","aborted":true}"#), Some(PiEvent::Settled { aborted: true }));
+        let failed = r#"{"id":"wm-3","type":"response","command":"set_model","success":false,"error":"Model not found"}"#;
+        assert_eq!(parse_record(failed), Some(PiEvent::CommandFailed { command: "set_model".into(), error: "Model not found".into() }));
+        assert_eq!(parse_record(r#"{"type":"response","command":"prompt","success":true}"#), None);
+        assert_eq!(parse_record("not json"), None);
+        assert_eq!(parse_record(r#"{"type":"turn_start"}"#), None);
+    }
+
+    #[test]
+    fn args_isolate_pi_and_only_name_a_model_when_one_is_set() {
+        let mut config = PiConfig { agent_dir: "/d/pi".into(), extensions: vec!["/app/gate.ts".into()], provider: "openai".into(), ..Default::default() };
+        let args = config.args();
+        assert!(args.windows(2).any(|w| w == ["--mode", "rpc"]));
+        assert!(args.windows(2).any(|w| w == ["--agent-dir", "/d/pi"]));
+        assert!(args.windows(2).any(|w| w == ["--extension", "/app/gate.ts"]));
+        assert!(args.contains(&"--no-context-files".to_owned()));
+        assert!(!args.contains(&"--provider".to_owned()), "--provider requires --model");
+        config.model = "gpt-x".into();
+        config.persona_file = Some("/d/pi/persona.md".into());
+        let args = config.args();
+        assert!(args.windows(2).any(|w| w == ["--provider", "openai"]));
+        assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "/d/pi/persona.md"]));
+    }
+}

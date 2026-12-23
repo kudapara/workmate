@@ -1,0 +1,8 @@
+{
+  "name": "workmate-pi",
+  "private": true,
+  "description": "Pinned Pi agent used by Workmate as its sidecar, plus the approval-gate extension.",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0"
+  }
+}

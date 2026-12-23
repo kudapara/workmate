@@ -1,0 +1,8 @@
+//! Lets this crate's own test binary find the Swift runtime on macOS (see `crates/app/build.rs`).
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
+}

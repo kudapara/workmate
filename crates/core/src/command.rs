@@ -1,0 +1,172 @@
+//! The quest parser: turns what the user typed or said into something Workmate can do.
+//!
+//! These rules work with no AI key and no network. Anything they don't recognise becomes
+//! [`Command::Ask`] and goes to the agent.
+
+use crate::pomodoro::{DEFAULT_BREAK_MIN, DEFAULT_FOCUS_MIN};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Focus { minutes: u32, topic: String },
+    Break { minutes: u32 },
+    StopTimer,
+    Note(String),
+    Sticky(String),
+    Todo(String),
+    /// Mark the open todo best matching this text as done.
+    Done(String),
+    Search(String),
+    Today,
+    Yesterday,
+    Todos,
+    Help,
+    /// Stop whatever the agent is doing.
+    Cancel,
+    /// Turn session-only auto-approval on or off.
+    Yolo(bool),
+    /// Free-form request for the agent.
+    Ask(String),
+    Empty,
+}
+
+/// Splits `input` into a lowercase first word and the rest, treating `:` after the word as a space.
+fn head_tail(input: &str) -> (String, &str) {
+    let input = input.trim();
+    let end = input.find(|c: char| c.is_whitespace() || c == ':').unwrap_or(input.len());
+    let tail = input[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+    (input[..end].to_lowercase(), tail.trim())
+}
+
+/// Reads a leading duration such as `25`, `25m`, `25 min` or `1h`; returns minutes and the rest.
+fn leading_minutes(text: &str) -> (Option<u32>, &str) {
+    let text = text.trim_start();
+    let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return (None, text);
+    }
+    let Ok(n) = text[..digits].parse::<u32>() else { return (None, text) };
+    let rest = text[digits..].trim_start();
+    for (unit, scale) in [("minutes", 1), ("minute", 1), ("mins", 1), ("min", 1), ("hours", 60), ("hour", 60), ("hrs", 60), ("hr", 60), ("h", 60), ("m", 1)] {
+        if let Some(after) = rest.strip_prefix(unit) {
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return (Some(n.saturating_mul(scale)), after.trim_start());
+            }
+        }
+    }
+    // A bare number counts only when it stands alone as a word.
+    if text[digits..].is_empty() || text[digits..].starts_with(char::is_whitespace) {
+        (Some(n), rest)
+    } else {
+        (None, text)
+    }
+}
+
+fn strip_word<'a>(text: &'a str, words: &[&str]) -> &'a str {
+    let (head, tail) = head_tail(text);
+    if words.contains(&head.as_str()) { tail } else { text.trim() }
+}
+
+pub fn parse(input: &str) -> Command {
+    let input = input.trim();
+    if input.is_empty() {
+        return Command::Empty;
+    }
+    let lower = input.to_lowercase();
+    match lower.trim_end_matches(['.', '!', '?']) {
+        "today" | "what did i do today" | "summary" | "summarise today" | "summarize today" => return Command::Today,
+        "yesterday" | "what did i do yesterday" => return Command::Yesterday,
+        "todos" | "todo" | "tasks" | "what's open" | "whats open" => return Command::Todos,
+        "help" | "commands" | "what can you do" => return Command::Help,
+        "stop" | "stop timer" | "cancel timer" | "end pomodoro" | "stop pomodoro" => return Command::StopTimer,
+        "cancel" | "abort" | "never mind" | "nevermind" => return Command::Cancel,
+        "yolo" | "yolo on" | "auto approve" | "auto-approve" | "auto approve on" | "auto-approve on" => return Command::Yolo(true),
+        "yolo off" | "auto approve off" | "auto-approve off" => return Command::Yolo(false),
+        "break" | "take a break" => return Command::Break { minutes: DEFAULT_BREAK_MIN },
+        _ => {}
+    }
+    let (head, tail) = head_tail(input);
+    match head.as_str() {
+        "pomodoro" | "pomo" | "focus" | "timer" => {
+            let tail = strip_word(tail, &["start", "for"]);
+            let (minutes, rest) = leading_minutes(tail);
+            let topic = strip_word(rest, &["on", "for"]);
+            // "focus" with words but no number is more likely a sentence for the agent.
+            if head == "focus" && minutes.is_none() && !topic.is_empty() && !tail.to_lowercase().starts_with("on ") {
+                return Command::Ask(input.to_owned());
+            }
+            Command::Focus { minutes: minutes.unwrap_or(DEFAULT_FOCUS_MIN), topic: topic.to_owned() }
+        }
+        "start" if matches!(head_tail(tail).0.as_str(), "pomodoro" | "pomo" | "focus" | "timer") => parse(tail),
+        "break" => match leading_minutes(strip_word(tail, &["for"])) {
+            (Some(minutes), "") => Command::Break { minutes },
+            _ => Command::Ask(input.to_owned()),
+        },
+        "note" | "n" | "jot" if !tail.is_empty() => Command::Note(tail.to_owned()),
+        "sticky" | "stick" | "pin" if !tail.is_empty() => Command::Sticky(tail.to_owned()),
+        "todo" | "task" | "t" if !tail.is_empty() => Command::Todo(tail.to_owned()),
+        "done" | "finished" | "complete" if !tail.is_empty() => Command::Done(tail.to_owned()),
+        "find" | "search" | "recall" | "lookup" if !tail.is_empty() => Command::Search(tail.to_owned()),
+        _ => Command::Ask(input.to_owned()),
+    }
+}
+
+/// The cheat sheet shown for [`Command::Help`].
+pub const HELP: &str = "pomodoro 25 on <topic> · break 5 · stop\n\
+note: <text> · todo: <text> · done <text> · sticky: <text>\n\
+find <words> · today · yesterday · todos\n\
+yolo · yolo off (approve agent actions without asking, until restart)\n\
+Anything else goes to the agent.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn focus(minutes: u32, topic: &str) -> Command {
+        Command::Focus { minutes, topic: topic.into() }
+    }
+
+    #[test]
+    fn pomodoro_forms() {
+        assert_eq!(parse("pomodoro"), focus(25, ""));
+        assert_eq!(parse("pomodoro 25 on the auth bug"), focus(25, "the auth bug"));
+        assert_eq!(parse("Pomo 50m"), focus(50, ""));
+        assert_eq!(parse("start pomodoro for 15 min on email"), focus(15, "email"));
+        assert_eq!(parse("focus 1h on writing"), focus(60, "writing"));
+        assert_eq!(parse("focus on writing"), focus(25, "writing"));
+        assert_eq!(parse("timer 10"), focus(10, ""));
+        assert_eq!(parse("pomodoro 3d printer notes"), focus(25, "3d printer notes"));
+    }
+
+    #[test]
+    fn capture_forms() {
+        assert_eq!(parse("note: API key rotates Friday"), Command::Note("API key rotates Friday".into()));
+        assert_eq!(parse("note API key"), Command::Note("API key".into()));
+        assert_eq!(parse("Sticky: call Sam at 3"), Command::Sticky("call Sam at 3".into()));
+        assert_eq!(parse("todo: ship it"), Command::Todo("ship it".into()));
+        assert_eq!(parse("done ship"), Command::Done("ship".into()));
+        assert_eq!(parse("find api key"), Command::Search("api key".into()));
+    }
+
+    #[test]
+    fn bare_words_and_recall() {
+        assert_eq!(parse("  "), Command::Empty);
+        assert_eq!(parse("Today?"), Command::Today);
+        assert_eq!(parse("yesterday"), Command::Yesterday);
+        assert_eq!(parse("todos"), Command::Todos);
+        assert_eq!(parse("stop"), Command::StopTimer);
+        assert_eq!(parse("cancel"), Command::Cancel);
+        assert_eq!(parse("yolo"), Command::Yolo(true));
+        assert_eq!(parse("YOLO off"), Command::Yolo(false));
+        assert_eq!(parse("yolo is a silly word"), Command::Ask("yolo is a silly word".into()));
+        assert_eq!(parse("break"), Command::Break { minutes: 5 });
+        assert_eq!(parse("break 10"), Command::Break { minutes: 10 });
+        assert_eq!(parse("help"), Command::Help);
+    }
+
+    #[test]
+    fn everything_else_goes_to_the_agent() {
+        for text in ["what's the weather", "note", "break the build into steps", "focus groups are overrated", "noteworthy things today", "find"] {
+            assert_eq!(parse(text), Command::Ask(text.into()), "{text}");
+        }
+    }
+}
