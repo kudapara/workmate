@@ -22,6 +22,10 @@ pub enum Command {
     Help,
     /// Stop whatever the agent is doing.
     Cancel,
+    /// Show the agent's model (`None`) or switch to one by id or by part of a saved name.
+    Model(Option<String>),
+    /// Show (`None`) or set the decisions model; `Some("")` turns it off.
+    Decider(Option<String>),
     /// Turn session-only auto-approval on or off.
     Yolo(bool),
     /// Free-form request for the agent.
@@ -106,6 +110,12 @@ pub fn parse(input: &str) -> Command {
         "todo" | "task" | "t" if !tail.is_empty() => Command::Todo(tail.to_owned()),
         "done" | "finished" | "complete" if !tail.is_empty() => Command::Done(tail.to_owned()),
         "find" | "search" | "recall" | "lookup" if !tail.is_empty() => Command::Search(tail.to_owned()),
+        // One word only, so a question that happens to start with "model" still reaches the agent.
+        "model" if tail.is_empty() => Command::Model(None),
+        "model" if !tail.contains(char::is_whitespace) => Command::Model(Some(tail.to_owned())),
+        "decider" if tail.is_empty() => Command::Decider(None),
+        "decider" if matches!(tail.to_lowercase().as_str(), "off" | "none") => Command::Decider(Some(String::new())),
+        "decider" if !tail.contains(char::is_whitespace) => Command::Decider(Some(tail.to_owned())),
         _ => Command::Ask(input.to_owned()),
     }
 }
@@ -115,6 +125,8 @@ pub const HELP: &str = "pomodoro 25 on <topic> · break 5 · stop\n\
 note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
+model · model <name> (show or switch the chat model)\n\
+decider · decider <name> · decider off (the decisions model that finds things on screen)\n\
 Anything else goes to the agent.";
 
 #[cfg(test)]
@@ -155,6 +167,13 @@ mod tests {
         assert_eq!(parse("todos"), Command::Todos);
         assert_eq!(parse("stop"), Command::StopTimer);
         assert_eq!(parse("cancel"), Command::Cancel);
+        assert_eq!(parse("model"), Command::Model(None));
+        assert_eq!(parse("decider"), Command::Decider(None));
+        assert_eq!(parse("decider jev"), Command::Decider(Some("jev".into())));
+        assert_eq!(parse("Decider off"), Command::Decider(Some(String::new())));
+        assert!(matches!(parse("decider models are odd, no?"), Command::Ask(_)));
+        assert_eq!(parse("Model: jev"), Command::Model(Some("jev".into())));
+        assert_eq!(parse("model the churn data for me"), Command::Ask("model the churn data for me".into()));
         assert_eq!(parse("yolo"), Command::Yolo(true));
         assert_eq!(parse("YOLO off"), Command::Yolo(false));
         assert_eq!(parse("yolo is a silly word"), Command::Ask("yolo is a silly word".into()));
@@ -170,3 +189,4 @@ mod tests {
         }
     }
 }
+

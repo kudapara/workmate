@@ -2,3 +2,4 @@
 node_modules
 *.png.tmp
 .DS_Store
+/dist

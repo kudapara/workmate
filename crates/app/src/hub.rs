@@ -20,6 +20,7 @@ use crate::ui::Ui;
 
 /// The approval gate, shipped inside the binary and written next to Pi's config at start-up.
 const GATE_EXTENSION: &str = include_str!("../../../pi/workmate-gate.ts");
+const SCREENS_EXTENSION: &str = include_str!("../../../pi/workmate-screens.ts");
 const KEYCHAIN_SERVICE: &str = "dev.workmate.api-key";
 const NOTIFY_ID: &str = "dev.workmate";
 
@@ -36,6 +37,9 @@ pub struct Hub {
     generation: AtomicU64,
     surfaces: Mutex<Surfaces>,
     voice: Mutex<Option<mpsc::Sender<String>>>,
+    /// Voice input: the microphone and the speech model.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub ear: crate::ear::State,
     /// Rendering for a snapshot or test: no agent, no timers, nothing written to disk.
     pub headless: bool,
 }
@@ -82,6 +86,7 @@ pub fn install(headless: bool) -> Arc<Hub> {
         generation: AtomicU64::new(0),
         surfaces: Mutex::new(Surfaces::default()),
         voice: Mutex::new(None),
+        ear: crate::ear::State::default(),
         headless,
     });
     HUB.set(hub.clone()).ok();
@@ -178,9 +183,45 @@ impl Hub {
         self.nudge();
     }
 
+    /// Handles something the user said aloud: as if typed, and answered aloud.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub fn submit_spoken(self: &Arc<Self>, text: &str) {
+        let effects = self.session().submit_spoken(text, now_ms());
+        self.run(effects);
+        self.nudge();
+    }
+
+    /// Something the pet tells the user on its own account.
+    pub fn note(&self, text: impl Into<String>) {
+        self.session().note(text, now_ms());
+        self.nudge();
+    }
+
+    /// Stops the pet talking, mid-word if need be.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub fn hush(&self) {
+        if let Some(voice) = lock(&self.voice).as_ref() {
+            voice.send(String::new()).ok();
+        }
+    }
+
     /// The user's verdict on the pending approval.
     pub fn resolve_gate(self: &Arc<Self>, allow: bool, always: bool) {
         let effects = self.session().resolve_gate(allow, always, now_ms());
+        self.run(effects);
+        self.nudge();
+    }
+
+    /// Switches the agent's model and restarts it.
+    pub fn set_model(self: &Arc<Self>, model: &str) {
+        let effects = self.session().set_model(model, now_ms());
+        self.run(effects);
+        self.nudge();
+    }
+
+    /// Sets the decisions model (empty turns it off) and restarts the agent.
+    pub fn set_decision_model(self: &Arc<Self>, model: &str) {
+        let effects = self.session().set_decision_model(model, now_ms());
         self.run(effects);
         self.nudge();
     }
@@ -240,6 +281,7 @@ impl Hub {
                 Effect::Speak(text) => self.speak(text),
                 Effect::Notify { title, body } => notify(&title, &body),
                 Effect::SaveSettings => self.save_settings(),
+                Effect::RestartAgent => self.start_agent(),
             }
         }
     }
@@ -272,7 +314,10 @@ impl Hub {
                     for text in rx {
                         if speech.is_available() {
                             speech.stop();
-                            speech.speak(text, &options);
+                            // An empty text is the request to be quiet.
+                            if !text.is_empty() {
+                                speech.speak(text, &options);
+                            }
                         }
                     }
                 })
@@ -308,7 +353,40 @@ impl Hub {
             }
             _ => {}
         }
-        let near: Vec<std::path::PathBuf> = [std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)), std::env::current_dir().ok()]
+        // A decisions model in the chat model's place is refused by the provider on every
+        // message, so say what is wrong here, and likewise for a chat model set to decide.
+        let model = settings.model.trim();
+        if pi::model_kind(&paths::pi_agent_dir(), &provider, model).as_deref() == Some("classifier") {
+            return self.set_agent_off(format!(
+                "{model} is a decisions model: it answers set questions and cannot hold a conversation. Pick a chat model with \"model <name>\", and set this one with \"decider {model}\"."
+            ));
+        }
+        let decider = settings.decision_model.trim();
+        if pi::model_kind(&paths::pi_agent_dir(), "openrouter", decider).as_deref() == Some("chat") {
+            self.session().note(format!("{decider} is a chat model, not a decisions model, so finding things on screen with it will fail. Change it with \"decider <name>\" or \"decider off\"."), now_ms());
+        }
+        // The decisions model is reached on OpenRouter whatever the chat provider is. Its key goes
+        // to Pi's environment only, and from there to `workmate computer` by reference.
+        let deciding = settings.computer_use && crate::COMPUTER_USE_BUILT && !settings.decision_model.trim().is_empty();
+        if deciding && !env.iter().any(|(var, _)| var == workmate_core::decisions::KEY_ENV) {
+            if let Some(key) = stored_key("openrouter") {
+                env.push((workmate_core::decisions::KEY_ENV.to_owned(), key));
+            }
+        }
+        let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        // In a macOS app bundle the agent ships in Contents/Resources, next to Contents/MacOS.
+        let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
+        // The driver never prompts when it is linked into an app; the app asks. macOS shows its
+        // prompt once per app, so asking on every start is quiet once the user has answered.
+        if settings.computer_use && crate::COMPUTER_USE_BUILT {
+            use rune::privacy::{Permission, PermissionStatus, request, status};
+            for permission in [Permission::Accessibility, Permission::ScreenRecording] {
+                if matches!(status(permission), PermissionStatus::Denied | PermissionStatus::NotDetermined) {
+                    request(permission, |_| {});
+                }
+            }
+        }
+        let near: Vec<std::path::PathBuf> = [beside, resources, std::env::current_dir().ok()]
             .into_iter()
             .flatten()
             .collect();
@@ -319,12 +397,14 @@ impl Hub {
         };
         let agent_dir = paths::pi_agent_dir();
         let gate = agent_dir.join("workmate-gate.ts");
+        let screens = agent_dir.join("workmate-screens.ts");
         let totem = totems::totem(&settings.pet);
         let persona_file = agent_dir.join("workmate-persona.md");
         let prepared = std::fs::create_dir_all(&agent_dir)
             .and_then(|_| std::fs::write(&gate, GATE_EXTENSION))
+            .and_then(|_| std::fs::write(&screens, SCREENS_EXTENSION))
             .and_then(|_| std::fs::write(&persona_file, persona(totem.name, totem.animal)))
-            .and_then(|_| pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT));
+            .and_then(|_| pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model));
         if let Err(e) = prepared {
             return self.set_agent_off(format!("Could not prepare the agent's files: {e}"));
         }
@@ -332,8 +412,9 @@ impl Hub {
             program,
             agent_dir,
             cwd: agent_cwd(&settings),
-            // The gate must load or nothing is checked, so it is the only extension passed.
-            extensions: vec![gate],
+            // The gate goes first: it must load or nothing is checked. The second only trims old
+            // screenshots out of what is sent to the model.
+            extensions: vec![gate, screens],
             provider,
             model: settings.model.clone(),
             env,

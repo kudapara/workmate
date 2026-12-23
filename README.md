@@ -33,10 +33,37 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
 - **Computer use (opt-in build).** The agent can list your windows, read one as a screenshot plus
   its controls, and click, type and press keys in it, in the background where the platform allows.
   See [Computer use](#computer-use).
-- **Voice out.** The pet can read its replies aloud with the system voice (Setup, then Voice).
+- **Two models, set apart.** The *chat model* is the agent: `model` shows it and your saved ones,
+  `model <name>` switches (part of a saved name is enough: `model savant`). The *decisions model*
+  is a different kind of model (TypeSafe Jev, Subquadratic SubQ Snap): it never converses, it answers
+  set questions about some state with probabilities, through OpenRouter's `/api/v1/decisions`
+  endpoint, and the chat endpoint refuses it. Workmate uses it only inside computer use, as two
+  extra tools the chat model can call: `locate` (a `box` question over a fresh screenshot: where
+  to click) and `judge_screen` (a `noul` or `choice` question: is this so, which screen is this).
+  With one set, screen decisions go to it by rule, because it is quicker and cheaper than a chat
+  turn: `click` takes a `target` description instead of x,y; every action takes `expect`, a
+  sentence checked on a fresh screenshot afterwards (Yes at 90%+, No at 10% or less, else Unsure);
+  `wait_until` replaces sleep-and-reread; and window reads carry no screenshot unless asked for.
+  Set it with `decider <name>`, turn it off with `decider off`, or use Setup. It needs an
+  OpenRouter key in Setup even when the chat model is on another provider. Only Jev 1.14 and
+  later answer `box`; with another decisions model `locate` says so and `judge_screen` still works.
+- **macOS app.** `scripts/bundle-macos.sh` builds `dist/Workmate.app` (computer use and the Pi
+  agent included), so Accessibility, Screen Recording and keychain access are granted to Workmate
+  itself. Without a signing certificate (`CODESIGN_IDENTITY`) it is signed ad hoc and macOS asks
+  for those permissions again after every rebuild.
+- **Computer use.** With a `--features computer-use` build and the switch in Setup on, the agent can
+  see and control other apps. On macOS it needs Accessibility and Screen Recording granted to
+  Workmate, or to the terminal that launched it; without Accessibility the tools refuse and say so.
+  Only the two newest screenshots are sent to the model, so long tasks stay within request limits.
+- **Voice.** Hold the talk key (`Ctrl+Alt+Space`, `talk_hotkey` in settings), speak, let go.
+  The recording is turned into text on this machine by Whisper (`--features voice`; needs CMake
+  and a C++ compiler to build) and handled as if typed: "Note, call Tariro" saves a note, "Start a
+  pomodoro for 25 minutes" starts one, anything else goes to the agent. What you say aloud is
+  answered aloud, and holding the key stops the pet mid-sentence. The speech model (about 148 MB)
+  is downloaded once from Setup; after that no audio leaves the computer and none is saved.
+  Typed replies are spoken only if you switch that on in Setup.
 
-Not built yet: voice input (push-to-talk with local speech-to-text), stickies as separate floating
-windows, sync between machines, launch at login.
+Not built yet: stickies as separate floating windows, sync between machines, launch at login.
 
 ## Run it
 

@@ -41,8 +41,11 @@ const SHELL_TOOLS: &[&str] = &["bash", "powershell"];
 pub const COMPUTER_PREFIX: &str = "mcp__computer__";
 
 /// Computer-use tools that only look: lists, window contents, screenshots.
-pub const COMPUTER_OBSERVE: &[&str] =
-    &["check_permissions", "list_apps", "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "verify_state"];
+pub const COMPUTER_OBSERVE: &[&str] = &[
+    "check_permissions", "list_apps", "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "verify_state",
+    // Workmate's own, answered by the decisions model from a fresh screenshot.
+    "locate", "judge_screen", "wait_until",
+];
 
 /// Computer-use tools that change something on the user's desktop.
 pub const COMPUTER_ACT: &[&str] = &[
@@ -236,7 +239,7 @@ pub fn describe(tool: &str, input: &serde_json::Value) -> String {
         Some(action) => (format!("computer {}", action.replace('_', " ")), chord(input).join("+")),
         None => (tool.to_owned(), String::new()),
     };
-    let detail = str_field(input, &["command", "script", "path", "file_path", "pattern", "query", "text", "value", "element_token", "app"]).unwrap_or(&keys);
+    let detail = str_field(input, &["command", "script", "path", "file_path", "pattern", "query", "text", "value", "target", "element_token", "app"]).unwrap_or(&keys);
     let detail = detail.lines().next().unwrap_or("").trim();
     let foreground = input.get("delivery_mode").and_then(|m| m.as_str()) == Some("foreground");
     let mut out = if detail.is_empty() { tool } else { format!("{tool}: {detail}") };
@@ -361,6 +364,7 @@ mod tests {
     fn computer_actions_are_described_in_plain_words() {
         assert_eq!(describe("mcp__computer__type_text", &json!({"text": "hello"})), "computer type text: hello");
         assert_eq!(describe("mcp__computer__hotkey", &json!({"keys": ["cmd", "s"]})), "computer hotkey: cmd+s");
+        assert_eq!(describe("mcp__computer__click", &json!({"pid": 1, "target": "the Render button"})), "computer click: the Render button");
         assert_eq!(
             describe("mcp__computer__click", &json!({"x": 10, "y": 20, "delivery_mode": "foreground"})),
             "computer click (takes over your mouse and keyboard)"

@@ -12,6 +12,7 @@
 
 pub mod approval;
 pub mod command;
+pub mod decisions;
 pub mod journal;
 pub mod mcp;
 pub mod paths;
@@ -20,6 +21,7 @@ pub mod pomodoro;
 pub mod roam;
 pub mod session;
 pub mod settings;
+pub mod voice;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {

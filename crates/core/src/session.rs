@@ -81,6 +81,8 @@ pub enum Effect {
     Speak(String),
     Notify { title: String, body: String },
     SaveSettings,
+    /// The agent's configuration changed; start it again with the new settings.
+    RestartAgent,
 }
 
 const MAX_LINES: usize = 200;
@@ -95,6 +97,10 @@ pub struct Session {
     pub transcript: Vec<Line>,
     /// Reply text that has streamed in so far for the message being written.
     pub streaming: String,
+    /// What voice input is doing right now.
+    pub ear: crate::voice::Ear,
+    /// The current request was spoken, so its answer is spoken back whatever the setting says.
+    spoken: bool,
     pub activity: Activity,
     pub gates: VecDeque<PendingGate>,
     pub agent: AgentStatus,
@@ -118,6 +124,8 @@ impl Session {
             pomodoro: Pomodoro::default(),
             transcript: Vec::new(),
             streaming: String::new(),
+            ear: crate::voice::Ear::Idle,
+            spoken: false,
             activity: Activity::Idle,
             gates: VecDeque::new(),
             agent: AgentStatus::Off("The agent has not started yet.".into()),
@@ -125,6 +133,11 @@ impl Session {
             last_input_at: now_ms,
             happy_until: 0,
         }
+    }
+
+    /// Something the pet says on its own account, such as a warning about the setup.
+    pub fn note(&mut self, text: impl Into<String>, now_ms: i64) {
+        self.say(Role::Pet, text, now_ms);
     }
 
     fn say(&mut self, role: Role, text: impl Into<String>, now_ms: i64) {
@@ -225,6 +238,23 @@ impl Session {
         }
     }
 
+    /// Handles something the user said aloud: the same as typing it, except that the answer is
+    /// spoken back. A voice conversation should not need the screen.
+    pub fn submit_spoken(&mut self, heard: &str, now_ms: i64) -> Vec<Effect> {
+        let lines_before = self.transcript.len();
+        self.spoken = false;
+        let mut effects = self.submit(&crate::voice::as_typed(heard), now_ms);
+        if self.is_busy() {
+            // The agent has it: its reply is spoken when it arrives.
+            self.spoken = true;
+        } else if !effects.iter().any(|e| matches!(e, Effect::Speak(_))) {
+            // Answered on the spot (a note saved, a timer started): say that.
+            let answer = self.transcript.iter().skip(lines_before).rev().find(|line| line.role == Role::Pet).map(|line| line.text.clone());
+            effects.extend(answer.map(Effect::Speak));
+        }
+        effects
+    }
+
     /// Handles something the user typed or said.
     pub fn submit(&mut self, input: &str, now_ms: i64) -> Vec<Effect> {
         let mut effects = Vec::new();
@@ -233,6 +263,7 @@ impl Session {
         if parsed == Command::Empty {
             return effects;
         }
+        self.spoken = false;
         self.say(Role::User, input.trim(), now_ms);
         match parsed {
             Command::Empty => {}
@@ -313,6 +344,36 @@ impl Session {
                     self.say(Role::Pet, "Nothing to cancel.", now_ms);
                 }
             }
+            Command::Model(None) => {
+                let current = if self.settings.model.is_empty() { "the provider's default" } else { self.settings.model.as_str() };
+                let saved = if self.settings.models.is_empty() { String::new() } else { format!("\nSaved: {}", self.settings.models.join(" · ")) };
+                self.say(Role::Pet, format!("Model: {current}.{saved}\nSwitch with: model <name>"), now_ms);
+            }
+            Command::Model(Some(wanted)) => {
+                let chosen = pick(&self.settings.models, wanted);
+                if self.is_busy() {
+                    self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then switch.", now_ms);
+                } else if chosen == self.settings.model {
+                    self.say(Role::Pet, format!("Already on {chosen}."), now_ms);
+                } else {
+                    effects.extend(self.set_model(&chosen, now_ms));
+                }
+            }
+            Command::Decider(None) => {
+                let current = if self.settings.decision_model.is_empty() { "none (the chat model reads screenshots itself)" } else { self.settings.decision_model.as_str() };
+                let saved = if self.settings.decision_models.is_empty() { String::new() } else { format!("\nSaved: {}", self.settings.decision_models.join(" · ")) };
+                self.say(Role::Pet, format!("Decisions model: {current}.{saved}\nSwitch with: decider <name> · decider off"), now_ms);
+            }
+            Command::Decider(Some(wanted)) => {
+                let chosen = if wanted.is_empty() { wanted } else { pick(&self.settings.decision_models, wanted) };
+                if self.is_busy() {
+                    self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then switch.", now_ms);
+                } else if chosen == self.settings.decision_model {
+                    self.say(Role::Pet, if chosen.is_empty() { "No decisions model is set.".to_owned() } else { format!("Already deciding with {chosen}.") }, now_ms);
+                } else {
+                    effects.extend(self.set_decision_model(&chosen, now_ms));
+                }
+            }
             Command::Yolo(on) => {
                 if on == self.policy.yolo {
                     self.say(Role::Pet, if on { "Yolo mode is already on." } else { "Yolo mode is already off." }, now_ms);
@@ -360,6 +421,39 @@ impl Session {
                 Effect::AnswerGate { request_id: gate.request_id, allow: false }
             })
             .collect()
+    }
+
+    /// Switches the agent's model, remembers it as a saved choice and restarts the agent.
+    pub fn set_model(&mut self, model: &str, now_ms: i64) -> Vec<Effect> {
+        let model = model.trim();
+        if !model.is_empty() && (model == self.settings.decision_model || self.settings.decision_models.iter().any(|m| m == model)) {
+            self.say(Role::Pet, format!("{model} is a decisions model: it answers set questions and cannot hold a conversation. Set it with: decider {model}"), now_ms);
+            return Vec::new();
+        }
+        self.settings.model = model.to_owned();
+        if !model.is_empty() && !self.settings.models.iter().any(|m| m == model) {
+            self.settings.models.push(model.to_owned());
+        }
+        self.say(Role::Pet, if model.is_empty() { "Using the provider's default model.".to_owned() } else { format!("Switching to {model}.") }, now_ms);
+        vec![Effect::SaveSettings, Effect::RestartAgent]
+    }
+
+    /// Sets the decisions model (empty turns it off), remembers it and restarts the agent so the
+    /// computer-use tools pick it up. The chat model is not touched.
+    pub fn set_decision_model(&mut self, model: &str, now_ms: i64) -> Vec<Effect> {
+        let model = model.trim();
+        if !model.is_empty() && model == self.settings.model {
+            self.say(Role::Pet, format!("{model} is the chat model. A decisions model is a different kind of model; pick another."), now_ms);
+            return Vec::new();
+        }
+        self.settings.decision_model = model.to_owned();
+        if !model.is_empty() && !self.settings.decision_models.iter().any(|m| m == model) {
+            self.settings.decision_models.push(model.to_owned());
+        }
+        // It is not a chat model, so it must not sit among them.
+        self.settings.models.retain(|m| m != model);
+        self.say(Role::Pet, if model.is_empty() { "Decisions model off. I'll read screenshots myself.".to_owned() } else { format!("Deciding with {model}.") }, now_ms);
+        vec![Effect::SaveSettings, Effect::RestartAgent]
     }
 
     /// Turns session-only auto-approval on or off. Not saved: it resets when Workmate restarts.
@@ -426,7 +520,7 @@ impl Session {
                 if !text.is_empty() {
                     self.log(Kind::Reply, &text, json!({}), now_ms);
                     self.say(Role::Pet, text.clone(), now_ms);
-                    if self.settings.speak {
+                    if self.settings.speak || self.spoken {
                         effects.push(Effect::Speak(text));
                     }
                 }
@@ -569,6 +663,16 @@ Never claim you did something you did not do."
     )
 }
 
+/// Part of a saved model's name picks it; anything else is taken as a model id.
+fn pick(saved: &[String], wanted: String) -> String {
+    let lower = wanted.to_lowercase();
+    let mut matches = saved.iter().filter(|m| m.to_lowercase().contains(&lower));
+    match (matches.next(), matches.next()) {
+        (Some(only), None) => only.clone(),
+        _ => saved.iter().find(|m| m.to_lowercase() == lower).cloned().unwrap_or(wanted),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +761,68 @@ mod tests {
         assert_eq!(s.on_agent(again, T0 + 2), vec![Effect::AnswerGate { request_id: "g3".into(), allow: true }], "now on the allow list");
         let action = &s.journal.of_kind(Kind::Action, false, 1).unwrap()[0];
         assert_eq!(action.meta["verdict"], "approved");
+    }
+
+    #[test]
+    fn what_is_said_aloud_is_answered_aloud() {
+        let mut s = session();
+        assert!(!s.settings.speak, "speaking is off by default");
+        // Handled on the spot: the confirmation is spoken.
+        let effects = s.submit_spoken("note: call Tariro", T0);
+        let said = effects.iter().find_map(|e| if let Effect::Speak(text) = e { Some(text.clone()) } else { None }).expect("a spoken answer");
+        assert_eq!(Some(&said), s.transcript.last().map(|l| &l.text));
+        // Typed: silent, as before.
+        assert!(!s.submit("note: and Rudo", T0).iter().any(|e| matches!(e, Effect::Speak(_))));
+        // For the agent: spoken when the reply arrives, and only that once.
+        s.agent = AgentStatus::Ready;
+        let effects = s.submit_spoken("who should I call about the invoice?", T0);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Speak(_))));
+        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "You called Tariro.".into(), error: None }, T0 + 5), vec![Effect::Speak("You called Tariro.".into())]);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 6);
+        s.submit("and yesterday?", T0 + 7);
+        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "Nothing logged.".into(), error: None }, T0 + 9), vec![]);
+    }
+
+    #[test]
+    fn the_chat_and_decisions_models_are_set_apart() {
+        let mut s = session();
+        s.settings.model = "deepseek/deepseek-flash-latest".into();
+        s.settings.models = vec!["deepseek/deepseek-flash-latest".into(), "typesafe/jev-1.14".into()];
+        s.settings.decision_models = vec!["subquadratic/subq-savant-1.5".into()];
+        assert_eq!(s.submit("decider jev-1.14", T0), vec![Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!((s.settings.decision_model.as_str(), s.settings.model.as_str()), ("jev-1.14", "deepseek/deepseek-flash-latest"));
+        assert_eq!(s.set_decision_model("typesafe/jev-1.14", T0), vec![Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.models, ["deepseek/deepseek-flash-latest"], "a decisions model leaves the chat list");
+        assert_eq!(s.submit("decider savant", T0), vec![Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.decision_model, "subquadratic/subq-savant-1.5");
+        // Neither kind can be put in the other's place.
+        assert_eq!(s.submit("model typesafe/jev-1.14", T0), vec![]);
+        assert!(s.transcript.last().unwrap().text.contains("is a decisions model"));
+        assert_eq!(s.submit("decider deepseek/deepseek-flash-latest", T0), vec![]);
+        assert_eq!((s.settings.decision_model.as_str(), s.settings.model.as_str()), ("subquadratic/subq-savant-1.5", "deepseek/deepseek-flash-latest"));
+        assert_eq!(s.submit("decider off", T0), vec![Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.decision_model, "");
+        s.submit("decider", T0);
+        assert!(s.transcript.last().unwrap().text.starts_with("Decisions model: none"));
+    }
+
+    #[test]
+    fn the_model_can_be_shown_and_switched_by_saved_name_or_id() {
+        let mut s = session();
+        s.settings.models = vec!["~typesafe/jev-latest".into(), "subquadratic/subq-savant-1.5".into(), "subquadratic/subq-snap-1.3".into()];
+        assert_eq!(s.submit("model savant", T0), vec![Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.model, "subquadratic/subq-savant-1.5");
+        assert_eq!(s.submit("model jev", T0), vec![Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.model, "~typesafe/jev-latest");
+        assert_eq!(s.submit("model jev", T0), vec![], "already on it");
+        // Ambiguous or unknown words are taken as an id, and the id is remembered.
+        s.submit("model subq", T0);
+        assert_eq!(s.settings.model, "subq");
+        s.submit("model vendor/new-model", T0);
+        assert_eq!(s.settings.model, "vendor/new-model");
+        assert_eq!(s.settings.models.last().map(String::as_str), Some("vendor/new-model"));
+        assert_eq!(s.submit("model", T0), vec![]);
+        assert!(s.transcript.last().unwrap().text.contains("vendor/new-model"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! `workmate` starts the app. `workmate mcp` runs the journal's MCP server on stdio and
 //! `workmate computer` the computer-use one; the agent starts those itself, you never need to.
 
+mod ear;
 mod hub;
 mod pet;
 mod theme;
@@ -62,6 +63,10 @@ fn run_computer() -> std::process::ExitCode {
 
 fn on_hotkey(ui: &mut Ui, _: &mut Tx) {
     ui.hub.toggle_companion();
+}
+
+fn on_talk(ui: &mut Ui, event: rune::GlobalShortcutEvent, _: &mut Tx) {
+    ear::talk(&ui.hub, event.phase == rune::ShortcutPhase::Pressed);
 }
 
 fn on_quit(ui: &mut Ui, _: &mut Tx) {
@@ -175,6 +180,10 @@ fn main() -> std::process::ExitCode {
     let mut app = App::new(spec).keep_running().on_quit(on_quit);
     if !headless {
         app = app.windowless().accessory().global_shortcut_named(&hotkey, "workmate.quest-bar", "Open the Workmate quest bar", on_hotkey);
+        let talk = hub.session().settings.talk_hotkey.trim().to_owned();
+        if !talk.is_empty() {
+            app = app.global_shortcut_hold_named(&talk, "workmate.talk", "Hold to talk to Workmate", on_talk);
+        }
     }
     hub.attach_console(app.handle());
 

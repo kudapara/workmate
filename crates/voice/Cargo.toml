@@ -1,0 +1,19 @@
+[package]
+name = "workmate-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Voice input for Workmate: the microphone, and speech to text on this machine with Whisper."
+
+[dependencies]
+workmate-core.workspace = true
+# The microphone, on every desktop platform.
+cpal = "0.18"
+# whisper.cpp, built from source (needs CMake and a C++ compiler).
+whisper-rs = "0.16"
+# Fetching the speech model, once, when the user asks for it.
+ureq = "2"
+
+# On Apple hardware Whisper runs on the GPU, which makes a short sentence near instant.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }

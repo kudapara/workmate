@@ -12,6 +12,9 @@ serde_json.workspace = true
 # so users install nothing else. It is not on crates.io; pin one revision (see README).
 cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "58d9b5ff3f8092ace10f395e5d345b0507bacf19" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# For the decisions endpoint only (finding things in a screenshot).
+ureq = "2"
+base64 = "0.22"
 
 [features]
 # GNOME and KDE on Wayland: input and capture through the desktop portals (asks the user once).

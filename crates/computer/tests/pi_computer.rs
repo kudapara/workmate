@@ -50,7 +50,7 @@ fn the_agent_reads_a_window_and_the_model_sees_the_screenshot() {
     });
     std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
     // The same config the app writes, pointed at this crate's own server binary.
-    write_mcp_config(&agent_dir, Path::new(env!("CARGO_BIN_EXE_workmate-computer")), &dir, true).unwrap();
+    write_mcp_config(&agent_dir, Path::new(env!("CARGO_BIN_EXE_workmate-computer")), &dir, true, "").unwrap();
     let mut config: Value = serde_json::from_str(&std::fs::read_to_string(agent_dir.join("mcp.json")).unwrap()).unwrap();
     config["mcpServers"].as_object_mut().unwrap().remove("workmate");
     config["mcpServers"]["computer"]["args"] = json!([]);

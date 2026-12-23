@@ -173,6 +173,47 @@ impl PiConfig {
     }
 }
 
+/// The `PATH` to look for programs on and to give to Pi.
+///
+/// An app opened from the Finder or the Dock gets a bare `PATH` (`/usr/bin:/bin:...`) without
+/// the places Node.js usually lives (Homebrew, nvm, `~/.local/bin`). When `node` is not on the
+/// app's own `PATH`, the user's login shell is asked for its `PATH`, once, and that is added.
+pub fn search_path() -> &'static std::ffi::OsStr {
+    static PATH: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        let has_node = |path: &std::ffi::OsStr| std::env::split_paths(path).any(|dir| dir.join(if cfg!(windows) { "node.exe" } else { "node" }).is_file());
+        if cfg!(windows) || has_node(&own) {
+            return own;
+        }
+        match login_shell_path() {
+            Some(shell) => std::env::join_paths(std::env::split_paths(&own).chain(std::env::split_paths(&shell))).unwrap_or(own),
+            None => own,
+        }
+    })
+}
+
+/// What `PATH` is in the user's login shell, or `None` if the shell cannot be asked in time.
+fn login_shell_path() -> Option<std::ffi::OsString> {
+    let shell = std::env::var_os("SHELL").filter(|s| Path::new(s).is_file()).unwrap_or_else(|| "/bin/sh".into());
+    // Interactive and login, so both kinds of startup file are read. Markers fence the value off
+    // from anything those files print.
+    let mut child = Command::new(shell).args(["-ilc", "printf '<<%s>>' \"$PATH\""]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut text).ok();
+        send.send(text).ok();
+    });
+    let text = receive.recv_timeout(std::time::Duration::from_secs(5)).ok();
+    child.kill().ok();
+    child.wait().ok();
+    let text = text?;
+    let path = text.rsplit_once("<<")?.1.split_once(">>")?.0;
+    (!path.is_empty()).then(|| path.into())
+}
+
 /// Finds the `pi` program: an explicit path, then `WORKMATE_PI`, then `PATH`, then a copy
 /// installed beside the app (`pi/node_modules/.bin`).
 pub fn find_pi(explicit: &str, near: &[PathBuf]) -> Option<PathBuf> {
@@ -184,7 +225,7 @@ pub fn find_pi(explicit: &str, near: &[PathBuf]) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("WORKMATE_PI").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(path);
     }
-    let on_path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    let on_path: Vec<PathBuf> = std::env::split_paths(search_path()).collect();
     let local = near.iter().map(|root| root.join("pi").join("node_modules").join(".bin"));
     on_path.into_iter().chain(local).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
 }
@@ -205,6 +246,8 @@ impl Pi {
         command
             .args(config.args())
             .current_dir(&config.cwd)
+            // Pi is a Node.js script and starts `node` by name.
+            .env("PATH", search_path())
             .envs(config.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -304,15 +347,24 @@ impl Pi {
     }
 }
 
+/// What Pi's model list (`models-store.json` in the agent dir) says a model is: `"chat"`, or
+/// `"classifier"` for a decisions model, which the chat endpoint refuses. `None` when the list
+/// or the model is not there, which is no reason to refuse anything.
+pub fn model_kind(agent_dir: &Path, provider: &str, model: &str) -> Option<String> {
+    let store: Value = serde_json::from_str(&std::fs::read_to_string(agent_dir.join("models-store.json")).ok()?).ok()?;
+    let listed = store.get(provider)?.get("models")?.as_array()?;
+    listed.iter().find(|m| m["id"].as_str() == Some(model))?.get("type")?.as_str().map(str::to_owned)
+}
+
 /// Writes Pi's MCP config so the agent can reach Workmate's journal through `workmate mcp` and,
 /// when `computer_use` is on, other apps through `workmate computer`.
-pub fn write_mcp_config(agent_dir: &Path, workmate_exe: &Path, data_dir: &Path, computer_use: bool) -> std::io::Result<()> {
+pub fn write_mcp_config(agent_dir: &Path, workmate_exe: &Path, data_dir: &Path, computer_use: bool, decision_model: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(agent_dir)?;
-    let config = json!({ "mcpServers": mcp_servers(workmate_exe, data_dir, computer_use) });
+    let config = json!({ "mcpServers": mcp_servers(workmate_exe, data_dir, computer_use, decision_model) });
     std::fs::write(agent_dir.join("mcp.json"), serde_json::to_string_pretty(&config).map_err(std::io::Error::other)?)
 }
 
-fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool) -> Value {
+fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool, decision_model: &str) -> Value {
     let mut servers = json!({
         "workmate": {
             "command": workmate_exe.to_string_lossy(),
@@ -326,6 +378,12 @@ fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool) -> Valu
         // the X11 apps running under XWayland.
         if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.eq_ignore_ascii_case("wayland")) {
             env["CUA_DRIVER_RS_ENABLE_WAYLAND"] = json!("1");
+        }
+        if !decision_model.trim().is_empty() {
+            env[crate::decisions::MODEL_ENV] = json!(decision_model.trim());
+            // A reference Pi fills in from its own environment when it starts the server, so the
+            // key itself is never written to this file.
+            env[crate::decisions::KEY_ENV] = json!(format!("${{{}}}", crate::decisions::KEY_ENV));
         }
         servers["computer"] = json!({
             "command": workmate_exe.to_string_lossy(),
@@ -342,6 +400,19 @@ fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool) -> Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_models_kind_comes_from_pis_own_list() {
+        let dir = std::env::temp_dir().join(format!("workmate-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(model_kind(&dir, "openrouter", "a/chat"), None, "no list yet");
+        std::fs::write(dir.join("models-store.json"), r#"{"openrouter":{"models":[{"type":"chat","id":"a/chat"},{"type":"classifier","id":"~t/jev-latest"}]}}"#).unwrap();
+        assert_eq!(model_kind(&dir, "openrouter", "a/chat").as_deref(), Some("chat"));
+        assert_eq!(model_kind(&dir, "openrouter", "~t/jev-latest").as_deref(), Some("classifier"));
+        assert_eq!(model_kind(&dir, "openrouter", "unknown"), None);
+        assert_eq!(model_kind(&dir, "other", "a/chat"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn streaming_text_and_final_message() {
@@ -381,9 +452,13 @@ mod tests {
 
     #[test]
     fn the_computer_server_is_configured_only_when_turned_on() {
-        let off = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), false);
+        let off = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), false, "typesafe/jev-1.14");
         assert_eq!(off.as_object().unwrap().keys().collect::<Vec<_>>(), ["workmate"]);
-        let on = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), true);
+        let on = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), true, "");
+        assert!(on["computer"]["env"].get("OPENROUTER_API_KEY").is_none());
+        let deciding = mcp_servers(Path::new("/app/workmate"), Path::new("/data"), true, " typesafe/jev-1.14 ");
+        assert_eq!(deciding["computer"]["env"]["WORKMATE_DECISION_MODEL"], "typesafe/jev-1.14");
+        assert_eq!(deciding["computer"]["env"]["OPENROUTER_API_KEY"], "${OPENROUTER_API_KEY}", "a reference, never the key");
         assert_eq!(on["computer"]["args"], json!(["computer"]));
         assert_eq!(on["computer"]["exposure"], "direct");
         assert_eq!(on["workmate"], off["workmate"]);

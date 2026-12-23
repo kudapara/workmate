@@ -52,6 +52,7 @@ pub struct Ui {
     pub input: TextEdit,
     pub key_input: TextEdit,
     pub model_input: TextEdit,
+    pub decider_input: TextEdit,
     /// Feedback from the last Setup action.
     pub setup_note: String,
     /// Bumped by the hub to request a redraw.
@@ -69,6 +70,7 @@ pub struct Ui {
 impl Ui {
     pub fn new(hub: Arc<Hub>, surface: Surface) -> Ui {
         let model = hub.session().settings.model.clone();
+        let decider = hub.session().settings.decision_model.clone();
         Ui {
             hub,
             surface,
@@ -77,6 +79,7 @@ impl Ui {
             input: TextEdit::new(""),
             key_input: TextEdit::new(""),
             model_input: TextEdit::new(model),
+            decider_input: TextEdit::new(decider),
             setup_note: String::new(),
             rev: 0,
             roam: Roam::new(now_ms() as u64),
@@ -335,7 +338,9 @@ fn bubble(l: &Line, tint: Color) -> El {
 /// Nothing when it is simply idle.
 fn status_tag(s: &Session, now: i64) -> Option<El> {
     let tint = accent(s.mood(now));
-    let words = if s.is_busy() || !s.gates.is_empty() {
+    let words = if let Some(hearing) = crate::ear::status(&s.ear) {
+        text(hearing).font(theme::LABEL).color(theme::c(theme::GREEN))
+    } else if s.is_busy() || !s.gates.is_empty() {
         text(s.status(now)).font(theme::LABEL).color(tint)
     } else if s.pomodoro.is_running() {
         text(s.pomodoro.clock(now)).font(theme::CLOCK).color(tint)
@@ -508,9 +513,15 @@ fn save_key(ui: &mut Ui) {
     ui.hub.start_agent();
 }
 
+fn save_decider(ui: &mut Ui) {
+    let model = ui.decider_input.text.trim().to_owned();
+    ui.hub.set_decision_model(&model);
+    ui.setup_note = if model.is_empty() { "Decisions model off.".into() } else { "Decisions model saved.".into() };
+}
+
 fn save_model(ui: &mut Ui) {
     let model = ui.model_input.text.trim().to_owned();
-    ui.hub.update_settings(|s| s.model = model);
+    ui.hub.set_model(&model);
     ui.setup_note = "Model saved.".into();
 }
 
@@ -596,6 +607,37 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 })
             }))
     }));
+    let current_model = s.settings.model.clone();
+    let models = row().w_full().gap(8.0).flex_wrap().children(s.settings.models.iter().enumerate().map(|(i, model)| {
+        let active = *model == current_model;
+        let id = model.clone();
+        button(format!("model-{i}"), model, if active { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| {
+            ui.model_input = TextEdit::new(id.clone());
+            ui.hub.set_model(&id);
+        })
+    }));
+    let voice_ready = workmate_core::voice::model_ready(&crate::ear::model());
+    let talk_key = s.settings.talk_hotkey.clone();
+    let voice_note = if !crate::ear::BUILT {
+        "This build cannot listen. Rebuild with: cargo build --release -p workmate --features voice".to_owned()
+    } else if let Some(busy) = crate::ear::status(&s.ear) {
+        busy
+    } else if !voice_ready {
+        format!("To talk to me, download the speech model first (about {} MB, once, from huggingface.co). After that nothing you say leaves this computer.", workmate_core::voice::MODEL_MEGABYTES)
+    } else if talk_key.trim().is_empty() {
+        "No talk key is set (talk_hotkey in settings.json).".to_owned()
+    } else {
+        format!("Hold {talk_key}, speak, and let go. What you say is turned into text on this computer and answered aloud. Holding the key also stops me talking.")
+    };
+    let current_decider = s.settings.decision_model.clone();
+    let deciders = row().w_full().gap(8.0).flex_wrap().children(s.settings.decision_models.iter().enumerate().map(|(i, model)| {
+        let active = *model == current_decider;
+        let id = model.clone();
+        button(format!("decider-{i}"), model, if active { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| {
+            ui.decider_input = TextEdit::new(id.clone());
+            ui.hub.set_decision_model(&id);
+        })
+    }));
     let content = col()
         .w_full()
         .gap(18.0)
@@ -604,6 +646,10 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
             section("Agent · bring your own key", tint)
                 .child(providers)
                 .child(row().w_full().gap(8.0).child(field("model", "Model", &ui.model_input, "Model id (optional; blank uses the provider default)", |ui| &mut ui.model_input, false)).child(button("model-save", "Save", tint).on_press(save_model)))
+                .child(models)
+                .child(text("Decisions model: not a chat model. Used only with computer use, on OpenRouter, to find things on screen and check what it shows. Blank turns it off.").font(theme::BODY).color(dim()).wrap())
+                .child(row().w_full().gap(8.0).child(field("decider", "Decisions model", &ui.decider_input, "Decisions model id, e.g. typesafe/jev-1.14 (optional)", |ui| &mut ui.decider_input, false)).child(button("decider-save", "Save", tint).on_press(save_decider)))
+                .child(deciders)
                 .child(row().w_full().gap(8.0).child(field("api-key", "API key", &ui.key_input, "Paste API key (stored in the system keychain, never on disk)", |ui| &mut ui.key_input, true)).child(button("key-save", "Save key", tint).on_press(save_key)))
                 .child(text(agent_text).font(theme::BODY).color(agent_color).wrap().grow(1.0).shrink())
                 .child(text(ui.setup_note.clone()).font(theme::BODY).color(dim()).wrap()),
@@ -616,9 +662,12 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 .child(text("The pet strolls along the screen when you are not talking to it. Drag it anywhere to move it; it keeps to the level you put it down at.").font(theme::BODY).color(dim()).wrap()),
         )
         .child(
-            section("Voice", tint).child(
-                row().gap(10.0).items_center().child(button("speak", if speak { "Speaking replies: on" } else { "Speaking replies: off" }, if speak { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.speak = !speak))),
-            ),
+            section("Voice", tint)
+                .child(row().gap(10.0).items_center().child(button("speak", if speak { "Speaking typed replies: on" } else { "Speaking typed replies: off" }, if speak { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.speak = !speak))))
+                .child(row().gap(10.0).items_center().child(
+                    button("voice-model", if voice_ready { "Speech model: ready" } else { "Download speech model" }, if voice_ready { theme::c(theme::GREEN) } else { tint }).on_press(|ui: &mut Ui| crate::ear::download(&ui.hub)),
+                ))
+                .child(text(voice_note).font(theme::BODY).color(dim()).wrap()),
         )
         .child(
             section("Computer use", tint)

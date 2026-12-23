@@ -14,10 +14,19 @@ pub struct Settings {
     pub provider: String,
     /// Pi model pattern or id. Empty lets Pi choose the provider's default.
     pub model: String,
+    /// Models kept for quick switching (`model <name>` or a press in Setup).
+    pub models: Vec<String>,
+    /// The decisions model: not a chat model, used only through OpenRouter's decisions endpoint to
+    /// find things on screen and answer yes/no questions about it. Empty turns that off.
+    pub decision_model: String,
+    /// Decisions models kept for quick switching (`decider <name>`).
+    pub decision_models: Vec<String>,
     /// Shell command prefixes the agent may run without asking.
     pub always_allow: Vec<String>,
     /// Global hotkey that opens the quest bar.
     pub hotkey: String,
+    /// Global hotkey held down to talk to the pet. Empty turns voice input off.
+    pub talk_hotkey: String,
     /// Whether the pet reads its replies aloud.
     pub speak: bool,
     pub focus_minutes: u32,
@@ -40,8 +49,12 @@ impl Default for Settings {
             pet: "mhofu".into(),
             provider: String::new(),
             model: String::new(),
+            models: Vec::new(),
+            decision_model: String::new(),
+            decision_models: Vec::new(),
             always_allow: vec!["git status".into(), "git log".into(), "git diff".into(), "pwd".into(), "date".into()],
             hotkey: "Alt+Space".into(),
+            talk_hotkey: "Ctrl+Alt+Space".into(),
             speak: false,
             focus_minutes: crate::pomodoro::DEFAULT_FOCUS_MIN,
             break_minutes: crate::pomodoro::DEFAULT_BREAK_MIN,

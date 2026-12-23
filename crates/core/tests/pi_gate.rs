@@ -27,7 +27,8 @@ struct FakeModel {
 
 impl FakeModel {
     fn start(command: &str) -> FakeModel {
-        let mut child = Command::new("node")
+        let node = std::env::split_paths(workmate_core::pi::search_path()).map(|dir| dir.join("node")).find(|p| p.is_file()).expect("node is installed");
+        let mut child = Command::new(node)
             .arg(repo_root().join("pi/test/fake-openai.mjs"))
             .env("FAKE_COMMAND", command)
             .stdout(Stdio::piped())
@@ -71,7 +72,7 @@ fn run(allow: bool) -> (Vec<PiEvent>, PathBuf) {
         program: find_pi("", &[root.clone()]).expect("Pi is installed in pi/node_modules (cd pi && npm install --ignore-scripts)"),
         agent_dir,
         cwd,
-        extensions: vec![root.join("pi/workmate-gate.ts")],
+        extensions: vec![root.join("pi/workmate-gate.ts"), root.join("pi/workmate-screens.ts")],
         provider: "fake".into(),
         model: "fake-model".into(),
         env: vec![("PI_OFFLINE".into(), "1".into())],
@@ -130,6 +131,8 @@ fn an_allowed_command_runs_and_the_reply_arrives() {
     let (events, marker) = run(true);
     assert_eq!(gate_requests(&events).len(), 1, "{events:#?}");
     assert!(marker.exists(), "the allowed command ran");
+    let trouble: Vec<_> = events.iter().filter(|e| matches!(e, PiEvent::Diagnostic(text) if text.to_lowercase().contains("extension"))).collect();
+    assert!(trouble.is_empty(), "both extensions load cleanly: {trouble:#?}");
     assert!(events.iter().any(|e| matches!(e, PiEvent::ToolEnd { tool, is_error: false, .. } if tool == "bash")), "{events:#?}");
     assert!(events.iter().any(|e| matches!(e, PiEvent::MessageEnd { text, error: None } if text == "All done.")), "{events:#?}");
 }
