@@ -16,15 +16,30 @@ use crate::sprite::Pose;
 use crate::theme::{self, accent, button, dim, ink, label, panel, rule};
 use crate::totems;
 
-/// How long the pet's last words stay in the speech bubble while the quest bar is closed.
+/// How long the pet's last words stay in the speech bubble while the quest bar is closed, at
+/// minimum. Longer messages stay longer: see [`bubble_ms`].
 pub const BUBBLE_MS: i64 = 9_000;
+
+/// How long a particular line stays in the speech bubble: 9 seconds plus 50 ms per character,
+/// up to 2 minutes, so a long reply can be read and scrolled before it fades.
+pub fn bubble_ms(l: &Line) -> i64 {
+    (BUBBLE_MS + l.text.chars().count() as i64 * 50).min(120_000)
+}
 /// Screen points per art pixel.
 const SPRITE_SCALE: f32 = 3.0;
 /// The pet's box on screen.
 pub const PET_BOX: [f32; 2] = [crate::sprite::W as f32 * SPRITE_SCALE, crate::sprite::H as f32 * SPRITE_SCALE];
-/// Width of the column of panels that follows the pet.
+/// Default width of the column of panels that follows the pet, and the range it can be resized to.
 const PANEL_W: f32 = 400.0;
+const PANEL_MIN_W: f32 = 320.0;
+const PANEL_MAX_W: f32 = 960.0;
+/// Default height of the quest bar's scrolling conversation, and its range.
+const TRANSCRIPT_H: f32 = 300.0;
+const TRANSCRIPT_MIN_H: f32 = 120.0;
+const TRANSCRIPT_MAX_H: f32 = 720.0;
 pub const CONSOLE_SIZE: (f32, f32) = (900.0, 720.0);
+/// The smallest the console window can be resized to.
+pub const CONSOLE_MIN_SIZE: (f32, f32) = (760.0, 520.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -40,6 +55,9 @@ pub enum Surface {
 pub enum Tab {
     Link,
     Journal,
+    Agents,
+    Sessions,
+    Skills,
     Setup,
 }
 
@@ -53,24 +71,34 @@ pub struct Ui {
     pub key_input: TextEdit,
     pub model_input: TextEdit,
     pub decider_input: TextEdit,
-    /// Feedback from the last Setup action.
+    pub summary_input: TextEdit,
+    pub skill_input: TextEdit,
+    /// Feedback from the last Setup or skill action.
     pub setup_note: String,
+    pub skills_note: String,
     /// Bumped by the hub to request a redraw.
     pub rev: u64,
     /// Where the pet is on the desktop and what it is doing.
     pub roam: Roam,
     /// The overlay's size, noted by the view for the roaming step.
     pub bounds: Cell<[f32; 2]>,
+    /// Width of the quest bar (and long-text bubble) in points; dragged wider or narrower.
+    pub panel_w: f32,
+    /// Height of the quest bar's scrolling conversation in points; dragged taller or shorter.
+    pub transcript_h: f32,
     /// Where the pet was when the pointer went down on it.
     grab_from: [f32; 2],
     /// Whether this press has turned into a drag.
     dragging: bool,
+    /// Panel width and transcript height when a resize drag started.
+    resize_from: [f32; 2],
 }
 
 impl Ui {
     pub fn new(hub: Arc<Hub>, surface: Surface) -> Ui {
         let model = hub.session().settings.model.clone();
         let decider = hub.session().settings.decision_model.clone();
+        let summary = hub.session().settings.summary_model.clone();
         Ui {
             hub,
             surface,
@@ -80,12 +108,18 @@ impl Ui {
             key_input: TextEdit::new(""),
             model_input: TextEdit::new(model),
             decider_input: TextEdit::new(decider),
+            summary_input: TextEdit::new(summary),
+            skill_input: TextEdit::new(""),
             setup_note: String::new(),
+            skills_note: String::new(),
             rev: 0,
             roam: Roam::new(now_ms() as u64),
             bounds: Cell::new([0.0; 2]),
+            panel_w: PANEL_W,
+            transcript_h: TRANSCRIPT_H,
             grab_from: [0.0; 2],
             dragging: false,
+            resize_from: [PANEL_W, TRANSCRIPT_H],
         }
     }
 
@@ -98,7 +132,7 @@ impl Ui {
         let (wish, saved) = {
             let s = self.hub.session();
             let mood = s.mood(now);
-            let speaking = s.last_reply().is_some_and(|l| now - l.at < BUBBLE_MS);
+            let speaking = s.last_reply().is_some_and(|l| now - l.at < bubble_ms(l));
             // It keeps still whenever it has the user's attention or is working for them.
             let may_walk = s.settings.roam && !self.open && !speaking && matches!(mood, Mood::Calm | Mood::Happy);
             (Wish { may_walk, sleepy: mood == Mood::Sleeping && !self.open }, s.settings.pet_at)
@@ -139,6 +173,24 @@ fn drag_pet(ui: &mut Ui, drag: &mut Drag, _: &mut Tx) {
     }
 }
 
+/// Drags the quest bar's corner handle: the panel gets wider or narrower and its conversation
+/// viewport taller or shorter, within what fits on screen.
+fn resize_panel(ui: &mut Ui, drag: &mut Drag, _: &mut Tx) {
+    let [screen_w, screen_h] = ui.bounds.get();
+    match drag.phase {
+        Phase::Down => {
+            ui.resize_from = [ui.panel_w, ui.transcript_h];
+        }
+        Phase::Move => {
+            let max_w = PANEL_MAX_W.min((screen_w - 16.0).max(PANEL_MIN_W));
+            let max_h = TRANSCRIPT_MAX_H.min((screen_h - 260.0).max(TRANSCRIPT_MIN_H));
+            ui.panel_w = (ui.resize_from[0] + drag.dx).clamp(PANEL_MIN_W, max_w);
+            ui.transcript_h = (ui.resize_from[1] + drag.dy).clamp(TRANSCRIPT_MIN_H, max_h);
+        }
+        Phase::Up => {}
+    }
+}
+
 pub fn init_console() -> Ui {
     Ui::new(hub::hub(), Surface::Console)
 }
@@ -152,8 +204,9 @@ fn send(ui: &mut Ui, tx: &mut Tx) {
     tx.focus("input", false);
 }
 
-/// One transcript line: a role mark in the gutter, then the words.
-fn line(l: &Line, tint: Color, clamp: impl Fn(El) -> El) -> El {
+/// One transcript line: a role mark in the gutter, then the words. Never clamped: a long
+/// reply is shown in full and the surrounding viewport scrolls.
+fn line(l: &Line, tint: Color) -> El {
     let (mark, mark_color, body_color, style) = match l.role {
         Role::User => ("›", ink(), ink(), theme::BODY),
         Role::Pet => ("◆", tint, tint.alpha(0.95), theme::BODY),
@@ -165,30 +218,40 @@ fn line(l: &Line, tint: Color, clamp: impl Fn(El) -> El) -> El {
         .gap(8.0)
         .items_start()
         .child(text(mark).font(theme::CODE).color(mark_color).w(12.0))
-        .child(clamp(text(l.text.clone()).font(style).color(body_color).wrap().selectable(true).grow(1.0).shrink()))
+        .child(text(l.text.clone()).font(style).color(body_color).wrap().selectable(true).grow(1.0).shrink())
 }
 
-fn transcript_lines(s: &Session, tint: Color, keep: usize, max_lines: Option<usize>) -> El {
+fn transcript_lines(s: &Session, tint: Color, keep: usize) -> El {
+    let live = s.progress.live_line();
+    let keep = keep.saturating_sub(usize::from(live.is_some()));
     let lines = &s.transcript[s.transcript.len().saturating_sub(keep)..];
-    let clamp = |l: El| match max_lines {
-        Some(n) => l.max_lines(n),
-        None => l,
-    };
-    let mut list = col().w_full().gap(7.0).children(lines.iter().map(|l| line(l, tint, clamp)));
+    let mut list = col().w_full().gap(7.0).children(lines.iter().map(|l| line(l, tint)));
+    if let Some(text) = live {
+        // All of the current turn's tool calls collapse into this one periodically refreshed line.
+        // Above the counts, the summary model's latest sentence on the work so far, once there is one.
+        let text = match s.progress.live_note() {
+            Some(note) => format!("{note}\n{text}"),
+            None => text.to_owned(),
+        };
+        let live_line = Line { role: Role::Tool, text, at: 0 };
+        list = list.child(line(&live_line, tint));
+    }
     if !s.streaming.is_empty() {
         let partial = Line { role: Role::Pet, text: format!("{}▍", s.streaming), at: 0 };
-        list = list.child(line(&partial, tint, clamp));
+        list = list.child(line(&partial, tint));
     }
     list
 }
 
-/// The whole conversation in a scrolling viewport that follows the newest line.
+/// The whole conversation in a scrolling viewport that follows the newest line. Scrolling up
+/// stays where the user put it until they scroll back to the bottom; the window itself resizes.
 fn transcript(s: &Session, tint: Color) -> El {
-    col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript_lines(s, tint, 200, None))
+    col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript_lines(s, tint, 200))
 }
 
-/// The approval card: what the agent wants to run, and the three answers.
-fn gate_card(gate: &PendingGate, waiting: usize) -> El {
+/// The approval card: what the agent wants to run, and the three answers. `agent_id` is `None`
+/// for the main agent and `Some(id)` for a delegated worker agent.
+fn gate_card(agent_id: Option<String>, gate: &PendingGate, waiting: usize) -> El {
     let red = theme::c(theme::RED);
     let shell = matches!(gate.tool.as_str(), "bash" | "powershell");
     let detail = gate
@@ -198,21 +261,26 @@ fn gate_card(gate: &PendingGate, waiting: usize) -> El {
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| gate.input.to_string());
-    let mut actions = row().gap(8.0).child(button("gate-allow", "Allow once", theme::c(theme::GREEN)).on_press(|ui: &mut Ui| ui.hub.resolve_gate(true, false)));
+    let tag = agent_id.as_deref().map(|id| format!("-{id}")).unwrap_or_default();
+    let id_allow = agent_id.clone();
+    let id_always = agent_id.clone();
+    let id_deny = agent_id.clone();
+    let mut actions = row()
+        .gap(8.0)
+        .child(button(format!("gate-allow{tag}"), "Allow once", theme::c(theme::GREEN)).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_allow.as_deref(), true, false)));
     if shell {
-        actions = actions.child(button("gate-always", "Always allow", theme::c(theme::CYAN)).on_press(|ui: &mut Ui| ui.hub.resolve_gate(true, true)));
+        actions = actions.child(button(format!("gate-always{tag}"), "Always allow", theme::c(theme::CYAN)).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_always.as_deref(), true, true)));
     }
-    actions = actions.child(button("gate-deny", "Deny", red).on_press(|ui: &mut Ui| ui.hub.resolve_gate(false, false)));
-    // On its own line: four buttons do not fit the quest bar's width, and Deny must never be the one cut off.
-    let yolo = row()
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .child(button("gate-yolo", "Stop asking this session", theme::c(theme::AMBER)).on_press(|ui: &mut Ui| ui.hub.set_yolo(true)))
-        .child(text("Approves this and everything after it, until restart.").font(theme::LABEL).color(dim()).wrap().grow(1.0).shrink());
-    let more = if waiting > 1 { format!("AUTHORIZATION REQUIRED · {} WAITING", waiting) } else { "AUTHORIZATION REQUIRED".to_owned() };
-    col()
-        .key("gate")
+    actions = actions.child(button(format!("gate-deny{tag}"), "Deny", red).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_deny.as_deref(), false, false)));
+    let more = if agent_id.is_some() {
+        if waiting > 1 { format!("SUBAGENT AUTHORIZATION REQUIRED · {} WAITING", waiting) } else { "SUBAGENT AUTHORIZATION REQUIRED".to_owned() }
+    } else if waiting > 1 {
+        format!("AUTHORIZATION REQUIRED · {} WAITING", waiting)
+    } else {
+        "AUTHORIZATION REQUIRED".to_owned()
+    };
+    let mut card = col()
+        .key(format!("gate{tag}"))
         .w_full()
         .padding(12.0)
         .gap(9.0)
@@ -223,11 +291,23 @@ fn gate_card(gate: &PendingGate, waiting: usize) -> El {
         .child(text(format!("The agent wants to use {}:", gate.tool)).font(theme::BODY).color(ink()))
         .child(
             el().w_full().padding(8.0).radius(2.0).fill(theme::c(0x000000).alpha(0.45)).child(
-                text(detail).font(theme::CODE).color(ink()).wrap().wrap_anywhere().max_lines(8).selectable(true).grow(1.0).shrink(),
+                text(detail).font(theme::CODE).color(ink()).wrap().wrap_anywhere().selectable(true).grow(1.0).shrink(),
             ),
         )
-        .child(actions)
-        .child(yolo)
+        .child(actions);
+    if agent_id.is_none() {
+        // On its own line: four buttons do not fit the quest bar's width, and Deny must never be the one cut off.
+        let yolo = row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(button("gate-yolo", "Stop asking this session", theme::c(theme::AMBER)).on_press(|ui: &mut Ui| ui.hub.set_yolo(true)))
+            .child(text("Approves this and everything after it, until restart.").font(theme::LABEL).color(dim()).wrap().grow(1.0).shrink());
+        card = card.child(yolo);
+    } else {
+        card = card.child(text("A worker agent is paused until you answer. Auto-approve, when on, covers workers too.").font(theme::LABEL).color(dim()).wrap());
+    }
+    card
 }
 
 fn input_row(ui: &Ui, tint: Color, busy: bool) -> El {
@@ -267,12 +347,31 @@ fn header(name: &str, status: &str, tint: Color, extra: El) -> El {
         .child(extra)
 }
 
-/// The quest bar: header, conversation, any approval, and the input line.
-fn quest_bar(ui: &Ui, s: &Session, now: i64) -> El {
+/// The quest bar: header, a scrollable conversation, any approval, and the input line.
+/// `available` is the height of the space on this side of the pet.
+fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
     let mood = s.mood(now);
     let tint = accent(mood);
     let totem = totems::totem(&s.settings.pet);
     let console = button("open-console", "Console", tint).on_press(|ui: &mut Ui| ui.hub.open_console());
+    // Leave room for the header, input and approval card; the conversation scrolls inside what is left.
+    let transcript_h = ui.transcript_h.clamp(TRANSCRIPT_MIN_H, TRANSCRIPT_MAX_H.min((available - 190.0).max(TRANSCRIPT_MIN_H)));
+    let conversation = col()
+        .key("quest-transcript")
+        .w_full()
+        .h(transcript_h)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .child(transcript_lines(s, tint, usize::MAX));
+    let resize = row()
+        .w_full()
+        .hit()
+        .gap(8.0)
+        .items_center()
+        .justify_end()
+        .pt(2.0)
+        .child(text("◢ drag to resize").font(theme::LABEL).color(dim().alpha(0.85)))
+        .on_drag(resize_panel);
     let mut bar = panel(tint)
         .key("quest-bar")
         .hit()
@@ -284,14 +383,26 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64) -> El {
                 .gap(11.0)
                 .child(header(totem.name, &s.status(now), tint, console))
                 .child(rule(tint))
-                // The newest few lines; the console window has the full, scrolling conversation.
-                .child(transcript_lines(s, tint, if s.gates.is_empty() { 6 } else { 3 }, Some(4))),
+                // Every transcript line in full, scrolling inside the resizable viewport.
+                .child(conversation),
         );
     let mut body = col().w_full().px(14.0).pb(12.0).gap(10.0);
     if let Some(gate) = s.gates.front() {
-        body = body.child(gate_card(gate, s.gates.len()));
+        body = body.child(gate_card(None, gate, s.gates.len()));
     }
-    body = body.child(input_row(ui, tint, s.is_busy())).child(label("Enter send · Esc hide · \"help\" lists commands", dim().alpha(0.7)));
+    // A delegated worker's approval is never hidden behind the main conversation.
+    for agent in ui.hub.agent_snapshots().into_iter().filter(|a| !a.finished && a.gate.is_some()).take(2) {
+        if let Some(gate) = agent.gate {
+            let who = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
+            body = body
+                .child(label(format!("Subagent: {who}"), theme::c(theme::AMBER)))
+                .child(gate_card(Some(agent.id), &gate, 1));
+        }
+    }
+    body = body
+        .child(input_row(ui, tint, s.is_busy()))
+        .child(label("Enter send · Esc hide · \"help\" lists commands", dim().alpha(0.7)))
+        .child(resize);
     bar = bar.child(body);
     col().w_full().child(bar)
 }
@@ -325,13 +436,42 @@ fn sticky(entry: &Entry) -> El {
         )
 }
 
-/// The pet's last words, shown beside it while the quest bar is closed.
-fn bubble(l: &Line, tint: Color) -> El {
-    let shown: String = l.text.lines().take(4).collect::<Vec<_>>().join("\n");
-    panel(tint).key("bubble").hit().w(290.0).child(
-        row().w_full().padding(12.0).child(text(shown).font(theme::BODY).color(ink()).wrap().max_lines(5).grow(1.0).shrink()),
-    )
-    .on_press(|ui: &mut Ui| ui.hub.toggle_companion())
+/// Roughly how many wrapped lines `text` takes in a narrow column, for sizing a viewport.
+fn wrapped_line_count(text: &str, chars_per_line: usize) -> usize {
+    let per = chars_per_line.max(1);
+    text.lines()
+        .map(|line| {
+            let n = line.chars().count();
+            if n == 0 { 1 } else { n.div_ceil(per) }
+        })
+        .sum::<usize>()
+        .max(1)
+}
+
+/// The pet's last words, shown beside it while the quest bar is closed. Long replies are shown
+/// in full in a scrolling viewport that fits beside the pet.
+fn bubble(ui: &Ui, l: &Line, tint: Color) -> El {
+    let width = ui.panel_w.clamp(PANEL_MIN_W, 480.0);
+    // About 44 characters fit on a wrapped line at the narrowest width; leaves room to scroll longer ones.
+    let chars_per_line = (((width - 48.0) / 8.0).max(20.0)) as usize;
+    let lines = wrapped_line_count(&l.text, chars_per_line) as f32;
+    let height = (lines * 22.0).clamp(40.0, 320.0);
+    panel(tint)
+        .key("bubble")
+        .hit()
+        .w(width)
+        .child(
+            row().w_full().padding(12.0).child(
+                col()
+                    .w_full()
+                    .h(height)
+                    .min_h(0.0)
+                    // One reply, read from its first word: it opens at the top, not the end.
+                    .scroll(ScrollSpec::default())
+                    .child(text(l.text.clone()).font(theme::BODY).color(ink()).wrap().selectable(true).grow(1.0).shrink()),
+            ),
+        )
+        .on_press(|ui: &mut Ui| ui.hub.toggle_companion())
 }
 
 /// What the pet is up to, as a small tag: the timer while one runs, otherwise what it is doing.
@@ -396,14 +536,22 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(sprite(&s.settings.pet, pose, roam.frame(now), roam.facing_left, SPRITE_SCALE))
         .on_drag(drag_pet);
 
+    // The panel can be dragged wider or narrower by its corner handle; keep it on screen.
+    let panel_w = ui.panel_w.clamp(PANEL_MIN_W, PANEL_MAX_W.min((w - 16.0).max(PANEL_MIN_W)));
+    let overlap = PET_BOX[1] * 0.08;
+    let above = roam.y + overlap;
+    let top = roam.y + PET_BOX[1] + 6.0;
+    let fits_above = above >= 380.0 || above >= h - (roam.y + PET_BOX[1]);
+    let available = if fits_above { (above - 8.0).max(0.0) } else { (h - top - 8.0).max(0.0) };
+
     let mut panels: Vec<El> = Vec::new();
     if !show_bar {
         panels.extend(s.stickies().iter().rev().take(3).rev().map(sticky));
     }
     if show_bar {
-        panels.push(quest_bar(ui, &s, now));
-    } else if let Some(reply) = s.last_reply().filter(|l| now - l.at < BUBBLE_MS) {
-        panels.push(bubble(reply, tint));
+        panels.push(quest_bar(ui, &s, now, available));
+    } else if let Some(reply) = s.last_reply().filter(|l| now - l.at < bubble_ms(l)) {
+        panels.push(bubble(ui, reply, tint));
     }
     if s.policy.yolo {
         panels.push(yolo_tag());
@@ -411,16 +559,13 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     panels.extend(status_tag(&s, now));
 
     // The column is centred on the pet and pushed back on screen at the edges.
-    let left = (roam.x + PET_BOX[0] / 2.0 - PANEL_W / 2.0).clamp(8.0, (w - PANEL_W - 8.0).max(8.0));
+    let left = (roam.x + PET_BOX[0] / 2.0 - panel_w / 2.0).clamp(8.0, (w - panel_w - 8.0).max(8.0));
     // The art leaves room above the animal's back, so the column may dip into the pet's box.
-    let overlap = PET_BOX[1] * 0.08;
-    let above = roam.y + overlap;
-    let column = if above >= 380.0 || above >= h - (roam.y + PET_BOX[1]) {
-        col().absolute(left, 8.0).size(PANEL_W, (above - 8.0).max(0.0)).justify_end().items_center().gap(8.0).children(panels)
+    let column = if fits_above {
+        col().absolute(left, 8.0).size(panel_w, (above - 8.0).max(0.0)).justify_end().items_center().gap(8.0).children(panels)
     } else {
-        let top = roam.y + PET_BOX[1] + 6.0;
         panels.reverse();
-        col().absolute(left, top).size(PANEL_W, (h - top - 8.0).max(0.0)).items_center().gap(8.0).children(panels)
+        col().absolute(left, top).size(panel_w, (h - top - 8.0).max(0.0)).items_center().gap(8.0).children(panels)
     };
     el().w_full().h_full().child(column).child(pet)
 }
@@ -489,6 +634,244 @@ fn journal_tab(s: &Session) -> El {
     col().key("journal").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
 }
 
+/// Delegated worker agents: what each was asked, what it is doing, its approvals, and its
+/// whole conversation.
+fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
+    let agents = ui.hub.agent_snapshots();
+    let mut list = col().w_full().gap(14.0);
+    if agents.is_empty() {
+        list = list.child(
+            text("No delegated agents yet. The main agent can call delegate_task through Workmate's MCP tools to start workers; each gets its own conversation, tools and approval prompts.")
+                .font(theme::BODY)
+                .color(dim())
+                .wrap(),
+        );
+    }
+    for agent in agents {
+        let color = if agent.error.is_some() {
+            theme::c(theme::RED)
+        } else if agent.gate.is_some() && !agent.finished {
+            theme::c(theme::AMBER)
+        } else if agent.finished {
+            theme::c(theme::GREEN)
+        } else {
+            tint
+        };
+        let title = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
+        let mut card = col()
+            .key(format!("agent-{}", agent.id))
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(2.0)
+            .fill(theme::c(0x000000).alpha(0.3))
+            .border(1.0, color.alpha(0.5))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(text(title).font(theme::BODY).color(ink()).wrap().grow(1.0).shrink())
+                    .child(label(agent.status.clone(), color)),
+            )
+            .child(label(format!("depth {} · parent {}", agent.depth, agent.parent_id), dim()));
+        if let Some(live) = &agent.live {
+            card = card.child(text(live.clone()).font(theme::CODE).color(tint).wrap());
+        }
+        if let Some(worktree) = &agent.worktree {
+            card = card.child(label(format!("isolated worktree: {worktree}"), dim()));
+        }
+        if let Some(error) = &agent.error {
+            card = card.child(text(format!("Error: {error}")).font(theme::BODY).color(theme::c(theme::RED)).wrap());
+        }
+        if let Some(gate) = &agent.gate {
+            if !agent.finished {
+                card = card.child(gate_card(Some(agent.id.clone()), gate, 1));
+            }
+        }
+        for entry_line in &agent.transcript {
+            // Full lines, never clamped: the agents tab scrolls.
+            card = card.child(line(entry_line, color));
+        }
+        if !agent.finished {
+            let id = agent.id.clone();
+            card = card.child(button(format!("agent-stop-{}", agent.id), "Stop agent", theme::c(theme::RED)).on_press(move |ui: &mut Ui| ui.hub.stop_agent(&id)));
+        }
+        list = list.child(card);
+    }
+    let _ = s;
+    col().key("agents").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
+}
+
+/// Previous conversations, newest first: open one to continue it, or start a new one.
+fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
+    let history = ui.hub.history();
+    let current_id = s.session_id.clone();
+    let mut list = col().w_full().gap(8.0);
+    if history.is_empty() {
+        list = list.child(text("No saved sessions yet. Every conversation is saved automatically.").font(theme::BODY).color(dim()).wrap());
+    }
+    for entry in history.iter() {
+        let id = entry.id.clone();
+        let current = id == current_id;
+        let stamp = workmate_core::format_stamp(entry.updated_at, s.utc_offset_secs);
+        let meta = format!(
+            "{stamp} · {} message{}{}{}",
+            entry.message_count,
+            if entry.message_count == 1 { "" } else { "s" },
+            if entry.parent_id.is_some() { " · worker session" } else { "" },
+            if entry.imported { " · found in Pi's history" } else { "" }
+        );
+        let mut card = col()
+            .key(format!("session-{id}"))
+            .w_full()
+            .gap(4.0)
+            .py(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(text(entry.title.clone()).font(theme::BODY).color(if current { tint } else { ink() }).wrap().grow(1.0).shrink())
+                    .child(label(if current { "CURRENT" } else { "" }, tint)),
+            )
+            .child(row().w_full().gap(10.0).items_center().child(label(meta, dim()).grow(1.0).shrink()));
+        if !current {
+            card = card.child(
+                button(format!("session-open-{id}"), "Continue this session", tint).on_press(move |ui: &mut Ui| {
+                    ui.hub.open_session(&id);
+                    ui.tab = Tab::Link;
+                }),
+            );
+        }
+        list = list.child(card);
+    }
+    let top = row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(button("session-new", "New session", tint).on_press(|ui: &mut Ui| {
+            ui.hub.new_session();
+            ui.tab = Tab::Link;
+        }))
+        .child(
+            text("Opening a session restores its conversation and continues it with the agent. Type \"sessions\" in the quest bar for the same list.")
+                .font(theme::BODY)
+                .color(dim())
+                .wrap()
+                .grow(1.0)
+                .shrink(),
+        );
+    col().key("sessions").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(
+        col().w_full().gap(14.0).child(top).child(section("Previous sessions", tint)).child(list),
+    )
+}
+
+fn skills_tab(ui: &Ui, s: &Session, tint: Color) -> El {
+    let installed = ui.hub.skills(&s.skills_dir);
+    // Workmate's own installs first; the shared folder can be long and is not managed here, so
+    // it goes last, below the registry.
+    let mut installed_list = col().w_full().gap(8.0);
+    let mut shared_list = col().w_full().gap(8.0);
+    if !installed.iter().any(|s| s.source == "workmate") {
+        installed_list = installed_list.child(text("Nothing installed here yet. Pick one from the trusted registry below, or add a local skill folder.").font(theme::BODY).color(dim()).wrap());
+    }
+    for skill in installed.iter() {
+        let id = skill.id.clone();
+        let managed = skill.source == "workmate";
+        let where_from = if managed { "installed in Workmate" } else { "shared · ~/.agents/skills" };
+        let mut item = row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(text(skill.name.clone()).font(theme::BODY).color(ink()))
+                    .child(text(skill.description.clone()).font(theme::BODY).color(dim()).wrap().max_lines(2))
+                    .child(label(where_from, dim())),
+            );
+        if !managed {
+            shared_list = shared_list.child(item);
+            continue;
+        }
+        if managed {
+            item = item.child(button(format!("skill-remove-{}", skill.id), "Remove", theme::c(theme::RED)).on_press(move |ui: &mut Ui| {
+                ui.skills_note.clear();
+                ui.hub.submit(&format!("skill remove {id}"));
+            }));
+        }
+        installed_list = installed_list.child(item);
+    }
+
+    let mut registry_list = col().w_full().gap(8.0);
+    for entry in workmate_core::skills::REGISTRY {
+        let already = installed.iter().any(|s| s.id == entry.id || s.name.eq_ignore_ascii_case(entry.name));
+        let id = entry.id;
+        let action = if s.skill_downloads.iter().any(|d| d == id) {
+            label("Downloading…", tint)
+        } else if already {
+            label("Installed", theme::c(theme::GREEN))
+        } else {
+            button(format!("skill-install-{id}"), "Install", tint).on_press(move |ui: &mut Ui| {
+                ui.skills_note.clear();
+                ui.hub.install_skill(id);
+            })
+        };
+        let item = row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(3.0)
+                    .child(row().gap(8.0).items_center().child(text(entry.name.to_owned()).font(theme::BODY).color(ink())).child(label(entry.source, dim())))
+                    .child(text(entry.description.to_owned()).font(theme::BODY).color(dim()).wrap().max_lines(2)),
+            )
+            .child(action);
+        registry_list = registry_list.child(item);
+    }
+
+    let mut content = col()
+        .w_full()
+        .gap(18.0)
+        .child(text("Skills are folders of instructions and scripts the agent loads only when a task needs them. Install from the trusted registry below, from a local folder, or paste a GitHub link: a repository installs every skill in it, a link to one folder installs just that skill. Skills from a link are not vetted and can include scripts I may run, so add only ones you trust. Installing needs git and an internet connection.").font(theme::BODY).color(dim()).wrap());
+    // The tab's own complaint if there is one, else how the last install or removal went.
+    let note = if ui.skills_note.is_empty() { s.skill_note.as_str() } else { ui.skills_note.as_str() };
+    if !note.is_empty() {
+        content = content.child(text(note.to_owned()).font(theme::BODY).color(tint).wrap().max_lines(4));
+    }
+    content = content
+        .child(section("Installed", tint).child(installed_list))
+        .child(
+            section("Add a skill from a folder or GitHub", tint).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(field("skill-path", "Skill folder or GitHub repo", &ui.skill_input, "Paste a GitHub URL, or a folder path, e.g. https://github.com/user/repo", |ui| &mut ui.skill_input, false))
+                    .child(button("skill-add", "Add", tint).on_press(|ui: &mut Ui| {
+                        let source = ui.skill_input.text.trim().to_owned();
+                        if source.is_empty() {
+                            ui.skills_note = "Enter a GitHub URL or a skill folder first.".into();
+                            return;
+                        }
+                        ui.skill_input.clear();
+                        ui.skills_note.clear();
+                        ui.hub.install_skill(&source);
+                    })),
+            ),
+        )
+        .child(section("Trusted registry", tint).child(registry_list));
+    if installed.iter().any(|s| s.source != "workmate") {
+        content = content.child(section("Shared with other agents", tint).child(text("Already available to me from ~/.agents/skills. Manage them there.").font(theme::BODY).color(dim()).wrap()).child(shared_list));
+    }
+    col().key("skills").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
+}
+
 fn field(key: &'static str, name: &str, edit: &TextEdit, hint: &str, bind: fn(&mut Ui) -> &mut TextEdit, secret: bool) -> El {
     let mut input = text_input(edit, theme::CODE).key(key).label(name.to_owned()).single_line().color(ink()).placeholder(hint.to_owned(), dim()).grow(1.0).shrink().on_edit(bind);
     if secret {
@@ -511,6 +894,12 @@ fn save_key(ui: &mut Ui) {
         Err(e) => format!("Could not save the key: {e}"),
     };
     ui.hub.start_agent();
+}
+
+fn save_summary(ui: &mut Ui) {
+    let model = ui.summary_input.text.trim().to_owned();
+    ui.hub.set_summary_model(&model);
+    ui.setup_note = "Summary model saved.".into();
 }
 
 fn save_decider(ui: &mut Ui) {
@@ -578,6 +967,10 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     let computer = s.settings.computer_use;
     let yolo = s.policy.yolo;
     let roam = s.settings.roam;
+    let max_children = s.settings.max_children.max(1);
+    let max_depth = s.settings.max_depth.max(1);
+    let workers_caption = format!("Workers at once: {max_children}");
+    let depth_caption = format!("Delegation depth: {max_depth}");
     // macOS asks for these two; other platforms report "unsupported" and need neither.
     let ungranted: Vec<&str> = [(rune::privacy::Permission::Accessibility, "Accessibility"), (rune::privacy::Permission::ScreenRecording, "Screen Recording")]
         .into_iter()
@@ -647,6 +1040,8 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 .child(providers)
                 .child(row().w_full().gap(8.0).child(field("model", "Model", &ui.model_input, "Model id (optional; blank uses the provider default)", |ui| &mut ui.model_input, false)).child(button("model-save", "Save", tint).on_press(save_model)))
                 .child(models)
+                .child(text("Summary model: writes one sentence on what I did after a task with several steps. Blank uses the chat model; a small, cheap chat model is a good choice. \"off\" shows plain counts.").font(theme::BODY).color(dim()).wrap())
+                .child(row().w_full().gap(8.0).child(field("summary", "Summary model", &ui.summary_input, "Summary model id (blank: the chat model; off: none)", |ui| &mut ui.summary_input, false)).child(button("summary-save", "Save", tint).on_press(save_summary)))
                 .child(text("Decisions model: not a chat model. Used only with computer use, on OpenRouter, to find things on screen and check what it shows. Blank turns it off.").font(theme::BODY).color(dim()).wrap())
                 .child(row().w_full().gap(8.0).child(field("decider", "Decisions model", &ui.decider_input, "Decisions model id, e.g. typesafe/jev-1.14 (optional)", |ui| &mut ui.decider_input, false)).child(button("decider-save", "Save", tint).on_press(save_decider)))
                 .child(deciders)
@@ -689,6 +1084,27 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                     button("yolo", if yolo { "Auto-approving this session: on" } else { "Auto-approving this session: off" }, if yolo { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.set_yolo(!yolo)),
                 ))
                 .child(text("While on, every tool call is approved without asking. Not saved: it resets when Workmate restarts. Catastrophic commands and dangerous key combinations are still refused.").font(theme::BODY).color(dim()).wrap()),
+        )
+        .child(
+            section("Delegation", tint)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .child(
+                            button("max-children", &workers_caption, tint).on_press(move |ui: &mut Ui| {
+                                let next = if max_children >= 5 { 1 } else { max_children + 1 };
+                                ui.hub.update_settings(|s| s.max_children = next);
+                            }),
+                        )
+                        .child(
+                            button("max-depth", &depth_caption, tint).on_press(move |ui: &mut Ui| {
+                                let next = if max_depth >= 3 { 1 } else { max_depth + 1 };
+                                ui.hub.update_settings(|s| s.max_depth = next);
+                            }),
+                        ),
+                )
+                .child(text("Workers get a fresh conversation, the same tools, and their own approval prompts (auto-approve, when on, covers them too); only their final report and a receipt return. Depth 1 means workers cannot delegate again. Each further worker counts against the limit; changing this restarts the agent.").font(theme::BODY).color(dim()).wrap()),
         )
         .child(
             section("Commands the agent may run without asking", tint)
@@ -744,16 +1160,46 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(el().grow(1.0))
         .child(stats);
 
-    let tabs = row().gap(6.0).child(tab_button(ui, Tab::Link, "Link", tint)).child(tab_button(ui, Tab::Journal, "Journal", tint)).child(tab_button(ui, Tab::Setup, "Setup", tint));
+    let agents = ui.hub.agent_snapshots();
+    let active_agents = agents.iter().filter(|a| !a.finished).count();
+    let waiting_gates = agents.iter().filter(|a| !a.finished && a.gate.is_some()).count();
+    let tabs = row()
+        .gap(6.0)
+        .child(tab_button(ui, Tab::Link, "Link", tint))
+        .child(tab_button(ui, Tab::Journal, "Journal", tint))
+        .child(tab_button(ui, Tab::Agents, "Agents", if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint }))
+        .child(tab_button(ui, Tab::Sessions, "Sessions", tint))
+        .child(tab_button(ui, Tab::Skills, "Skills", tint))
+        .child(tab_button(ui, Tab::Setup, "Setup", tint));
     let body = match ui.tab {
         Tab::Link => {
             let mut link = col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(transcript(&s, tint));
+            if active_agents > 0 || waiting_gates > 0 {
+                let color = if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint };
+                link = link.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(label(format!("Subagents: {active_agents} active · {waiting_gates} waiting for approval"), color).grow(1.0).shrink())
+                        .child(button("open-agents", "View agents", tint).on_press(|ui: &mut Ui| ui.tab = Tab::Agents)),
+                );
+            }
             if let Some(gate) = s.gates.front() {
-                link = link.child(gate_card(gate, s.gates.len()));
+                link = link.child(gate_card(None, gate, s.gates.len()));
+            }
+            for agent in agents.iter().filter(|a| !a.finished && a.gate.is_some()) {
+                if let Some(gate) = &agent.gate {
+                    let who = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
+                    link = link.child(label(format!("Subagent: {who}"), theme::c(theme::AMBER))).child(gate_card(Some(agent.id.clone()), gate, 1));
+                }
             }
             link.child(input_row(ui, tint, s.is_busy()))
         }
         Tab::Journal => journal_tab(&s),
+        Tab::Agents => agents_tab(ui, &s, tint),
+        Tab::Sessions => sessions_tab(ui, &s, tint),
+        Tab::Skills => skills_tab(ui, &s, tint),
         Tab::Setup => setup_tab(ui, &s, tint),
     };
     let main = panel(tint).grow(1.0).min_w(0.0).h_full().child(
@@ -796,6 +1242,20 @@ pub fn demo_long(ui: &mut Ui) {
     s.submit("find staging", now - 100);
 }
 
+/// A reply far longer than the bubble or the quest bar, in a transcript at its full length:
+/// to check that it reads from the top, scrolls, and still draws quickly.
+pub fn demo_long_reply(ui: &mut Ui) {
+    demo(ui);
+    let now = now_ms();
+    let mut s = ui.hub.session();
+    let reply = (1..=40).map(|i| format!("{i}. This is point number {i} of a long answer, written out at enough length that it wraps onto a second line in the narrow panel beside the pet.")).collect::<Vec<_>>().join("\n");
+    for i in 0..66 {
+        s.submit(&format!("explain everything, part {i}"), now - 9_000 + i);
+        s.on_agent(workmate_core::pi::PiEvent::MessageEnd { text: reply.clone(), error: None }, now - 8_999 + i);
+        s.on_agent(workmate_core::pi::PiEvent::Settled { aborted: false }, now - 8_999 + i);
+    }
+}
+
 pub fn demo_yolo(ui: &mut Ui) {
     demo(ui);
     ui.hub.session().set_yolo(true, now_ms());
@@ -823,4 +1283,22 @@ fn sheet() -> El {
         grid = grid.child(line.child(crate::pet::sprite(totem.id, Pose::Stand, 0, true, 2.0)));
     }
     grid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_replies_get_more_bubble_time_and_a_taller_scroll_viewport() {
+        let short = Line { role: Role::Pet, text: "Done.".into(), at: 0 };
+        let long = Line { role: Role::Pet, text: "word ".repeat(700), at: 0 };
+        assert_eq!(bubble_ms(&short), BUBBLE_MS + 5 * 50);
+        assert!(bubble_ms(&long) > bubble_ms(&short));
+        assert_eq!(bubble_ms(&long), 120_000, "capped at two minutes");
+        assert_eq!(wrapped_line_count("one\ntwo", 40), 2);
+        assert_eq!(wrapped_line_count(&"x".repeat(85), 40), 3);
+        assert_eq!(wrapped_line_count("", 40), 1);
+        assert!(wrapped_line_count(&"word ".repeat(400), 40) > 10);
+    }
 }

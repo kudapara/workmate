@@ -55,6 +55,21 @@ pub fn pi_agent_dir() -> PathBuf {
     data_dir().join("pi")
 }
 
+/// Saved conversations, one JSON file per session.
+pub fn sessions_dir() -> PathBuf {
+    data_dir().join("sessions")
+}
+
+/// Skills installed for Workmate's agent; Pi discovers them automatically at start-up.
+pub fn skills_dir() -> PathBuf {
+    pi_agent_dir().join("skills")
+}
+
+/// Skills shared with any Pi the user runs, at `~/.agents/skills`.
+pub fn global_skills_dir() -> PathBuf {
+    home_dir().join(".agents").join("skills")
+}
+
 /// The folder the agent works in by default: a scratch workspace, not the user's home.
 pub fn workspace_dir() -> PathBuf {
     data_dir().join("workspace")

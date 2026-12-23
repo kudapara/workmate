@@ -243,9 +243,6 @@ pub fn describe(tool: &str, input: &serde_json::Value) -> String {
     let detail = detail.lines().next().unwrap_or("").trim();
     let foreground = input.get("delivery_mode").and_then(|m| m.as_str()) == Some("foreground");
     let mut out = if detail.is_empty() { tool } else { format!("{tool}: {detail}") };
-    if out.chars().count() > 160 {
-        out = out.chars().take(157).collect::<String>() + "...";
-    }
     if foreground {
         out.push_str(" (takes over your mouse and keyboard)");
     }
@@ -372,9 +369,10 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_are_one_short_line() {
+    fn descriptions_keep_the_whole_call_on_one_line() {
         assert_eq!(describe("bash", &json!({"command": "git status\necho hi"})), "bash: git status");
         assert_eq!(describe("mystery", &json!({})), "mystery");
-        assert_eq!(describe("write", &json!({"path": "x".repeat(400)})).chars().count(), 160);
+        let long = describe("write", &json!({"path": "x".repeat(400)}));
+        assert_eq!(long, format!("write: {}", "x".repeat(400)), "never cut short");
     }
 }

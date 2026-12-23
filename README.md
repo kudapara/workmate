@@ -22,6 +22,16 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   timestamped entry in a local SQLite file with full-text search.
 - **The agent.** Anything that is not a built-in command goes to Pi with your chosen provider and
   key. It can search and write the journal, start the timer, read files and run commands.
+- **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
+  lists previous conversations to open and continue; `sessions`, `open session <number>` and
+  `new session` work from the quest bar too.
+- **Delegated workers.** The agent can call the `delegate_task` MCP tool to start worker agents,
+  each with a fresh conversation, the same tools and its own approval prompts (auto-approve, when on, covers workers too, and what
+  they run unasked is logged in the journal). Only a worker's final
+  report and a runtime receipt (tool calls, failures, files changed) come back. Console → Agents
+  shows every worker's status, approvals and conversation; Setup → Delegation sets how many may run
+  at once and how deep delegation may nest, and `worktree: true` isolates parallel writers in a git
+  worktree.
 - **Approval gate.** Every tool call is checked before it runs. Reading is free unless it touches
   a path that usually holds secrets; writing and shell commands ask first; a few catastrophic
   commands are always refused. You can put a command on an always-allow list.

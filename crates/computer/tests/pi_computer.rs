@@ -65,6 +65,7 @@ fn the_agent_reads_a_window_and_the_model_sees_the_screenshot() {
         model: "fake-model".into(),
         env: vec![("PI_OFFLINE".into(), "1".into())],
         persona_file: None,
+        session: Default::default(),
     };
     let (tx, rx) = mpsc::channel();
     let pi = Pi::spawn(&config, move |event| {

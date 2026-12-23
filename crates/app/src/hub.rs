@@ -3,17 +3,19 @@
 //! It owns the [`Session`], the agent process, the voice and the timers, carries out the
 //! session's [`Effect`]s, and nudges the overlay and the console to redraw when something changes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use rune::{AppHandle, OverlayHandle};
-use workmate_core::journal::Journal;
-use workmate_core::pi::{self, Pi, PiConfig, PiEvent};
-use workmate_core::session::{AgentStatus, Effect, Mood, Role, Session, persona};
+use workmate_core::delegation;
+use workmate_core::journal::{Delegation, Journal};
+use workmate_core::pi::{self, Pi, PiConfig, PiEvent, PiSession};
+use workmate_core::session::{AgentStatus, Effect, Line, Mood, PendingGate, Role, Session, persona};
 use workmate_core::settings::{self, Settings};
-use workmate_core::{now_ms, paths};
+use workmate_core::{now_ms, paths, sessions};
 
 use crate::totems;
 use crate::ui::Ui;
@@ -30,13 +32,62 @@ struct Surfaces {
     companion: Option<OverlayHandle<Ui>>,
 }
 
+/// One delegated worker agent: its own conversation, Pi process, approvals and progress.
+pub struct Agent {
+    pub id: String,
+    pub parent_id: String,
+    pub depth: u32,
+    pub role: String,
+    pub goal: String,
+    pub delegation_id: String,
+    pub worktree: Option<PathBuf>,
+    session: Mutex<Session>,
+    pi: Mutex<Option<Arc<Pi>>>,
+    generation: AtomicU64,
+    outcome: Mutex<Option<Result<(), String>>>,
+    /// The last model error reported by the worker's Pi, if any.
+    model_error: Mutex<Option<String>>,
+    finished: AtomicBool,
+}
+
+impl Agent {
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+}
+
+/// A read-only view of one delegated agent, for the Agents tab and approval prompts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentSnapshot {
+    pub id: String,
+    pub parent_id: String,
+    pub depth: u32,
+    pub role: String,
+    pub goal: String,
+    pub status: String,
+    pub live: Option<String>,
+    pub gate: Option<PendingGate>,
+    pub transcript: Vec<Line>,
+    pub error: Option<String>,
+    pub finished: bool,
+    pub worktree: Option<String>,
+}
+
 pub struct Hub {
     session: Mutex<Session>,
     pi: Mutex<Option<Arc<Pi>>>,
+    /// Worker agents started for delegated tasks.
+    children: Mutex<Vec<Arc<Agent>>>,
     /// Bumped each time the agent is (re)started, so a dying process can't speak for its successor.
     generation: AtomicU64,
     surfaces: Mutex<Surfaces>,
     voice: Mutex<Option<mpsc::Sender<String>>>,
+    /// How the agent was last started: the program, provider and keys a one-off question needs.
+    launch: Mutex<Option<PiConfig>>,
+    /// The skills on disk as last read, and when: the Skills tab draws often, the disk changes rarely.
+    skills: Mutex<Option<(std::time::Instant, Arc<Vec<workmate_core::skills::Skill>>)>>,
+    /// Previous conversations as last read, and when.
+    history: Mutex<Option<(std::time::Instant, Arc<Vec<sessions::SessionSummary>>)>>,
     /// Voice input: the microphone and the speech model.
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub ear: crate::ear::State,
@@ -74,21 +125,41 @@ pub fn install(headless: bool) -> Arc<Hub> {
     };
     let workspace = agent_cwd(&settings);
     let mut session = Session::new(journal, settings, workspace, utc_offset_secs(), now);
-    let totem = totems::totem(&session.settings.pet);
-    session.transcript.push(workmate_core::session::Line {
-        role: Role::Pet,
-        text: format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name),
-        at: now,
-    });
+    if headless {
+        session.start_new_session(now);
+    } else {
+        // Pick up where the user left off; Pi sessions found on disk but not yet saved are
+        // imported so older work stays reachable too.
+        match sessions::most_recent(&paths::sessions_dir(), &paths::pi_agent_dir()) {
+            Some(stored) => session.restore_session(&stored, now),
+            None => session.start_new_session(now),
+        }
+    }
+    if session.transcript.is_empty() {
+        let totem = totems::totem(&session.settings.pet);
+        session.transcript.push(workmate_core::session::Line {
+            role: Role::Pet,
+            text: format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name),
+            at: now,
+        });
+    }
     let hub = Arc::new(Hub {
         session: Mutex::new(session),
         pi: Mutex::new(None),
+        children: Mutex::new(Vec::new()),
         generation: AtomicU64::new(0),
         surfaces: Mutex::new(Surfaces::default()),
         voice: Mutex::new(None),
+        launch: Mutex::new(None),
+        skills: Mutex::new(None),
+        history: Mutex::new(None),
         ear: crate::ear::State::default(),
         headless,
     });
+    // No worker outlives the app, so anything still open in the journal is from an earlier run.
+    if !headless {
+        let _ = hub.session().journal.abandon_delegations("Workmate was restarted before this worker finished.", now);
+    }
     HUB.set(hub.clone()).ok();
     hub
 }
@@ -176,10 +247,38 @@ impl Hub {
         });
     }
 
+    /// Brings every running worker's auto-approval in line with the main agent's. Turning it
+    /// off reaches them as surely as turning it on. A call a worker runs unasked is put on
+    /// record in the user's journal, since nobody saw it.
+    fn sync_yolo(self: &Arc<Self>) {
+        let on = self.session().policy.yolo;
+        let children: Vec<Arc<Agent>> = lock(&self.children).iter().filter(|c| !c.is_finished()).cloned().collect();
+        for child in children {
+            let (effects, approved) = {
+                let mut session = lock(&child.session);
+                if session.policy.yolo == on {
+                    continue;
+                }
+                session.inherit_yolo(on)
+            };
+            for gate in &approved {
+                self.record_worker_auto_approval(&gate.tool, &gate.summary);
+            }
+            self.run_for(&child, effects);
+        }
+    }
+
+    fn record_worker_auto_approval(&self, tool: &str, summary: &str) {
+        let _ = self.session().journal.add(workmate_core::journal::Kind::Action, summary, serde_json::json!({"tool": tool, "verdict": "approved (session auto, worker)"}), now_ms());
+    }
+
     /// Handles something the user typed or said.
     pub fn submit(self: &Arc<Self>, text: &str) {
         let effects = self.session().submit(text, now_ms());
         self.run(effects);
+        // "yolo on" and "yolo off" can be typed.
+        self.sync_yolo();
+        self.save_session();
         self.nudge();
     }
 
@@ -188,7 +287,172 @@ impl Hub {
     pub fn submit_spoken(self: &Arc<Self>, text: &str) {
         let effects = self.session().submit_spoken(text, now_ms());
         self.run(effects);
+        self.sync_yolo();
+        self.save_session();
         self.nudge();
+    }
+
+    /// Previous conversations, newest first, including Pi sessions not yet saved by Workmate.
+    pub fn history(&self) -> Arc<Vec<sessions::SessionSummary>> {
+        // Screenshots and demos never show the real history.
+        if self.headless {
+            return Arc::new(Vec::new());
+        }
+        let mut cached = lock(&self.history);
+        if let Some((read, list)) = cached.as_ref() {
+            if read.elapsed() < Duration::from_secs(2) {
+                return list.clone();
+            }
+        }
+        let list = Arc::new(sessions::summaries(&paths::sessions_dir(), &paths::pi_agent_dir()));
+        *cached = Some((std::time::Instant::now(), list.clone()));
+        list
+    }
+
+    /// Saves the current conversation to disk, so it can be reopened later.
+    pub fn save_session(&self) {
+        if self.headless {
+            return;
+        }
+        let now = now_ms();
+        let stored = {
+            let mut session = self.session();
+            // A conversation nobody has said anything in yet is not worth a file: otherwise every
+            // "New session" and every launch leaves an empty one in the list.
+            if !session.transcript.iter().any(|l| l.role == workmate_core::session::Role::User) {
+                return;
+            }
+            session.session_updated_at = now;
+            session.stored_session(now)
+        };
+        if let Err(e) = sessions::save(&paths::sessions_dir(), &stored) {
+            eprintln!("workmate: could not save session: {e}");
+        }
+        *lock(&self.history) = None;
+    }
+
+    /// Starts a brand-new conversation with a fresh agent session.
+    pub fn new_session(self: &Arc<Self>) {
+        let now = now_ms();
+        let effects = {
+            let mut session = self.session();
+            let effects = session.new_session(now);
+            if !effects.is_empty() {
+                let totem = totems::totem(&session.settings.pet);
+                session.note(format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name), now);
+            }
+            effects
+        };
+        self.run(effects);
+        self.save_session();
+        self.nudge();
+    }
+
+    /// Opens a previous conversation and continues it with its agent context.
+    pub fn open_session(self: &Arc<Self>, id: &str) {
+        let effects = self.session().open_session(id, now_ms());
+        self.run(effects);
+        self.save_session();
+        self.nudge();
+    }
+
+    /// Read-only views of every delegated worker agent, for the Agents tab and approval prompts.
+    pub fn agent_snapshots(&self) -> Vec<AgentSnapshot> {
+        let children = lock(&self.children).clone();
+        children
+            .iter()
+            .map(|child| {
+                let session = lock(&child.session);
+                let outcome = lock(&child.outcome).clone();
+                let gate = session.gates.front().cloned();
+                let error = outcome.as_ref().and_then(|o| o.clone().err());
+                let status = match (&outcome, &gate) {
+                    (Some(Ok(())), _) => "Finished".to_owned(),
+                    (Some(Err(_)), _) => "Failed".to_owned(),
+                    (None, Some(_)) => "Waiting for approval".to_owned(),
+                    (None, None) => match &session.agent {
+                        AgentStatus::Ready if session.is_busy() => "Working".to_owned(),
+                        AgentStatus::Ready => {
+                            if session.progress.live_line().is_some() { "Working".to_owned() } else { "Starting".to_owned() }
+                        }
+                        AgentStatus::Off(reason) => {
+                            if child.is_finished() { "Finished".to_owned() } else { format!("Starting: {reason}") }
+                        }
+                    },
+                };
+                AgentSnapshot {
+                    id: child.id.clone(),
+                    parent_id: child.parent_id.clone(),
+                    depth: child.depth,
+                    role: child.role.clone(),
+                    goal: child.goal.clone(),
+                    status,
+                    live: session.progress.live_line().map(str::to_owned),
+                    gate,
+                    transcript: session.transcript.clone(),
+                    error,
+                    finished: child.is_finished(),
+                    worktree: child.worktree.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                }
+            })
+            .collect()
+    }
+
+    /// Answers the pending approval of the main agent (`agent_id` is `None` or the main session's
+    /// id) or of one delegated worker agent.
+    pub fn resolve_gate_for(self: &Arc<Self>, agent_id: Option<&str>, allow: bool, always: bool) {
+        let now = now_ms();
+        let primary_id = self.session().session_id.clone();
+        let child = match agent_id {
+            None => None,
+            Some(id) if id == primary_id => None,
+            Some(id) => lock(&self.children).iter().find(|c| c.id == id).cloned(),
+        };
+        let Some(child) = child else {
+            let effects = self.session().resolve_gate(allow, always, now);
+            self.run(effects);
+            self.save_session();
+            self.nudge();
+            return;
+        };
+        let mut guard = lock(&child.session);
+        let command = if allow && always {
+            guard.gates.front().and_then(|g| g.input.get("command").and_then(|v| v.as_str())).map(|c| c.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        // A worker's approvals never silently widen its own policy; "always allow" updates the
+        // user's main allow-list instead.
+        let effects = guard.resolve_gate(allow, false, now);
+        if let Some(command) = &command {
+            guard.settings.always_allow.push(command.clone());
+            guard.policy.always_allow = guard.settings.always_allow.clone();
+        }
+        drop(guard);
+        if let Some(command) = command {
+            self.update_settings(|s| {
+                if !s.always_allow.contains(&command) {
+                    s.always_allow.push(command);
+                }
+            });
+        }
+        self.run_for(&child, effects);
+        self.nudge();
+    }
+
+    /// Stops a running delegated worker.
+    pub fn stop_agent(self: &Arc<Self>, id: &str) {
+        let child = lock(&self.children).iter().find(|c| c.id == id).cloned();
+        let Some(child) = child else { return };
+        if child.is_finished() {
+            return;
+        }
+        let steps = {
+            let session = lock(&child.session);
+            session.progress.steps().to_vec()
+        };
+        let receipt = delegation::receipt(&steps, None);
+        self.complete_agent(&child, "cancelled", "", "Stopped by the user.", &receipt);
     }
 
     /// Something the pet tells the user on its own account.
@@ -205,11 +469,63 @@ impl Hub {
         }
     }
 
-    /// The user's verdict on the pending approval.
-    pub fn resolve_gate(self: &Arc<Self>, allow: bool, always: bool) {
-        let effects = self.session().resolve_gate(allow, always, now_ms());
-        self.run(effects);
-        self.nudge();
+    /// Installs a skill by path, shared name or registry name. A local one is copied at once; a
+    /// registry one is downloaded in the background and reported when it lands.
+    pub fn install_skill(self: &Arc<Self>, source: &str) {
+        if !source.trim().is_empty() {
+            self.submit(&format!("skill add {}", source.trim()));
+        }
+    }
+
+    /// Downloads a registry skill off the UI thread and without holding the session.
+    fn fetch_skill(self: &Arc<Self>, id: &'static str) {
+        let hub = self.clone();
+        let spawned = std::thread::Builder::new().name("skill".into()).spawn(move || {
+            let fetched = match workmate_core::skills::find_registry(id) {
+                Some(entry) => workmate_core::skills::fetch(entry),
+                None => Err(format!("\"{id}\" is not in the registry.")),
+            };
+            let effects = hub.session().skill_fetched(id, fetched.as_ref().map(|f| f.dir.as_path()).map_err(Clone::clone), now_ms());
+            *lock(&hub.skills) = None;
+            hub.run(effects);
+            hub.nudge();
+        });
+        if let Err(why) = spawned {
+            let effects = self.session().skill_fetched(id, Err(why.to_string()), now_ms());
+            self.run(effects);
+        }
+    }
+
+    /// Downloads a whole repository (GitHub or any git URL) off the UI thread and installs every
+    /// skill it holds.
+    fn fetch_repo(self: &Arc<Self>, url: String) {
+        let hub = self.clone();
+        let asked = url.clone();
+        let spawned = std::thread::Builder::new().name("skill".into()).spawn(move || {
+            let url = asked;
+            let fetched = workmate_core::skills::fetch_repo(&url);
+            let effects = hub.session().repo_fetched(&url, fetched.as_ref().map(|f| f.dir.as_path()).map_err(Clone::clone), now_ms());
+            *lock(&hub.skills) = None;
+            hub.run(effects);
+            hub.nudge();
+        });
+        if let Err(why) = spawned {
+            let effects = self.session().repo_fetched(&url, Err(why.to_string()), now_ms());
+            self.run(effects);
+        }
+    }
+
+    /// The skills the agent can see, read from disk at most every few seconds.
+    pub fn skills(&self, workmate_root: &std::path::Path) -> Arc<Vec<workmate_core::skills::Skill>> {
+        let mut cached = lock(&self.skills);
+        if let Some((read, skills)) = cached.as_ref() {
+            if read.elapsed() < Duration::from_secs(3) {
+                return skills.clone();
+            }
+        }
+        let skills = Arc::new(workmate_core::skills::list_all(workmate_root, &workmate_core::paths::global_skills_dir()));
+        *cached = Some((std::time::Instant::now(), skills.clone()));
+        skills
     }
 
     /// Switches the agent's model and restarts it.
@@ -226,10 +542,19 @@ impl Hub {
         self.nudge();
     }
 
+    /// Sets the model that sums up each turn: empty for the chat model, "off" for none.
+    pub fn set_summary_model(self: &Arc<Self>, model: &str) {
+        let effects = self.session().set_summary_model(model, now_ms());
+        self.run(effects);
+        self.nudge();
+    }
+
     /// Turns session-only auto-approval on or off (not saved; resets on restart).
     pub fn set_yolo(self: &Arc<Self>, on: bool) {
         let effects = self.session().set_yolo(on, now_ms());
         self.run(effects);
+        self.sync_yolo();
+        self.save_session();
         self.nudge();
     }
 
@@ -246,8 +571,13 @@ impl Hub {
             change(&mut session.settings);
             session.policy.always_allow = session.settings.always_allow.clone();
             let s = &session.settings;
-            (s.provider.as_str(), s.model.as_str(), s.pet.as_str(), s.pi_path.as_str(), s.agent_cwd.as_str(), s.computer_use)
-                != (before.provider.as_str(), before.model.as_str(), before.pet.as_str(), before.pi_path.as_str(), before.agent_cwd.as_str(), before.computer_use)
+            (
+                s.provider.as_str(), s.model.as_str(), s.pet.as_str(), s.pi_path.as_str(), s.agent_cwd.as_str(), s.computer_use,
+                s.max_children, s.max_depth, s.child_model.as_str(),
+            ) != (
+                before.provider.as_str(), before.model.as_str(), before.pet.as_str(), before.pi_path.as_str(), before.agent_cwd.as_str(), before.computer_use,
+                before.max_children, before.max_depth, before.child_model.as_str(),
+            )
         };
         self.save_settings();
         if restart {
@@ -276,12 +606,26 @@ impl Hub {
         for effect in effects {
             match effect {
                 Effect::Prompt(text) => self.to_agent(|pi| pi.prompt(&text)),
-                Effect::Abort => self.to_agent(|pi| pi.abort()),
+                Effect::Abort => {
+                    self.to_agent(|pi| pi.abort());
+                    // Cancelling the main agent cancels the workers it is waiting on: otherwise
+                    // they would carry on, and keep asking for approvals, with nobody to report to.
+                    let running: Vec<String> = lock(&self.children).iter().filter(|c| !c.is_finished()).map(|c| c.id.clone()).collect();
+                    for id in running {
+                        self.stop_agent(&id);
+                    }
+                }
                 Effect::AnswerGate { request_id, allow } => self.to_agent(|pi| pi.answer_gate(&request_id, allow)),
                 Effect::Speak(text) => self.speak(text),
                 Effect::Notify { title, body } => notify(&title, &body),
                 Effect::SaveSettings => self.save_settings(),
-                Effect::RestartAgent => self.start_agent(),
+                Effect::RestartAgent => {
+                    *lock(&self.skills) = None;
+                    self.start_agent()
+                }
+                Effect::FetchSkill(id) => self.fetch_skill(id),
+                Effect::FetchRepo(url) => self.fetch_repo(url),
+                Effect::Summarise { model, system, prompt, target } => self.summarise(model, system, prompt, target),
             }
         }
     }
@@ -296,6 +640,33 @@ impl Hub {
             self.say_system(format!("Could not reach the agent: {e}"));
             self.session().activity = workmate_core::session::Activity::Idle;
         }
+    }
+
+    /// Asks the summary model for a sentence on the turn that just ended and puts it in front of
+    /// the counts line. Best effort: if the model cannot be asked, the counts stay as they are.
+    fn summarise(self: &Arc<Self>, model: String, system: &'static str, prompt: String, target: workmate_core::session::SummaryFor) {
+        let config = lock(&self.launch).clone();
+        // A decisions model cannot write a sentence; the counts stand.
+        let usable = config.filter(|c| !self.headless && pi::model_kind(&c.agent_dir, &c.provider, &model).as_deref() != Some("classifier"));
+        let Some(config) = usable else {
+            self.session().summary_answered(&target, None);
+            return;
+        };
+        let hub = self.clone();
+        std::thread::Builder::new()
+            .name("summary".into())
+            .spawn(move || {
+                let reply = pi::one_shot(&config, &model, system, &prompt, Duration::from_secs(45));
+                if let Err(why) = &reply {
+                    eprintln!("workmate: summary: {why}");
+                }
+                // Always answered, even with nothing, so the next question can be asked.
+                if hub.session().summary_answered(&target, reply.as_deref().ok()) {
+                    hub.save_session();
+                    hub.nudge();
+                }
+            })
+            .ok();
     }
 
     /// Reads text aloud with the system voice. The synthesizer lives on its own thread.
@@ -373,6 +744,12 @@ impl Hub {
                 env.push((workmate_core::decisions::KEY_ENV.to_owned(), key));
             }
         }
+        // Tells the MCP server which agent is calling and how deep delegation may go.
+        let primary_session = self.session().session_id.clone();
+        env.push(("WORKMATE_AGENT_SESSION".to_owned(), primary_session));
+        env.push(("WORKMATE_AGENT_DEPTH".to_owned(), "0".to_owned()));
+        env.push(("WORKMATE_MAX_DEPTH".to_owned(), settings.max_depth.max(1).to_string()));
+        env.push(("WORKMATE_MAX_CHILDREN".to_owned(), settings.max_children.max(1).to_string()));
         let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         // In a macOS app bundle the agent ships in Contents/Resources, next to Contents/MacOS.
         let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
@@ -408,6 +785,12 @@ impl Hub {
         if let Err(e) = prepared {
             return self.set_agent_off(format!("Could not prepare the agent's files: {e}"));
         }
+        // Resume the conversation's own Pi session when there is one; otherwise start fresh
+        // rather than silently continuing some other conversation.
+        let pi_session = match self.session().pi_session.as_deref() {
+            Some(path) if !path.trim().is_empty() && std::path::Path::new(path).is_file() => PiSession::Resume(std::path::PathBuf::from(path)),
+            _ => PiSession::New,
+        };
         let config = PiConfig {
             program,
             agent_dir,
@@ -419,10 +802,15 @@ impl Hub {
             model: settings.model.clone(),
             env,
             persona_file: Some(persona_file),
+            session: pi_session,
         };
+        *lock(&self.launch) = Some(config.clone());
         let hub = self.clone();
         match Pi::spawn(&config, move |event| hub.on_agent(generation, event)) {
             Ok(pi) => {
+                // Ask which session file Pi opened, so the conversation remembers where its
+                // agent context lives (a new session gets a new file).
+                pi.get_state().ok();
                 *lock(&self.pi) = Some(pi);
                 self.session().agent = AgentStatus::Ready;
             }
@@ -438,16 +826,384 @@ impl Hub {
         if let PiEvent::Diagnostic(line) = &event {
             eprintln!("pi: {line}");
         }
+        let changed = !matches!(event, PiEvent::TextDelta(_) | PiEvent::AgentStart | PiEvent::ToolStart { .. } | PiEvent::ToolEnd { .. } | PiEvent::Diagnostic(_));
         let effects = self.session().on_agent(event, now_ms());
         self.run(effects);
+        if changed {
+            self.save_session();
+        }
+        self.nudge();
+    }
+
+    /// Starts a worker agent for a delegation request left in the journal by an MCP tool.
+    fn dispatch_delegation(self: &Arc<Self>, d: Delegation) {
+        let now = now_ms();
+        let primary_id = self.session().session_id.clone();
+        let parent_depth = if d.parent_id == primary_id {
+            Some(0u32)
+        } else {
+            lock(&self.children).iter().find(|c| c.id == d.parent_id).map(|c| c.depth)
+        };
+        let Some(parent_depth) = parent_depth else {
+            self.fail_delegation(&d, "The agent that asked for this worker is no longer running.");
+            return;
+        };
+        let depth = parent_depth + 1;
+        let settings = self.session().settings.clone();
+        let max_depth = settings.max_depth.max(1);
+        if depth > max_depth {
+            self.fail_delegation(&d, &format!("Delegation depth limit reached (depth {depth}, limit {max_depth})."));
+            return;
+        }
+        let max_children = settings.max_children.max(1) as usize;
+        let active = lock(&self.children).iter().filter(|c| !c.is_finished()).count();
+        if active >= max_children {
+            self.fail_delegation(&d, &format!("Too many worker agents are running right now (limit {max_children}). Wait for one to finish."));
+            return;
+        }
+        match self.session().journal.claim_delegation(&d.id, now) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                self.fail_delegation(&d, &format!("Could not record the worker request: {e}"));
+                return;
+            }
+        }
+        let mut child_settings = settings.clone();
+        // Workers never speak aloud and never ask the summary model; they report once at the end.
+        child_settings.speak = false;
+        child_settings.summary_model = "off".to_owned();
+        if !child_settings.child_model.trim().is_empty() {
+            child_settings.model = child_settings.child_model.trim().to_owned();
+        }
+        let cwd = if d.worktree.as_deref() == Some("requested") {
+            match self.make_worktree(&d, &settings, now) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.fail_delegation(&d, &e);
+                    return;
+                }
+            }
+        } else {
+            agent_cwd(&settings)
+        };
+        // The worker's own conversation uses its own in-memory journal: its briefing and replies
+        // must not mix with the user's journal. Tools it runs still reach the shared journal.
+        let journal = Journal::in_memory().expect("in-memory journal");
+        let mut child_session = Session::new(journal, child_settings.clone(), cwd.clone(), utc_offset_secs(), now);
+        child_session.start_new_session(now);
+        child_session.parent_id = Some(d.parent_id.clone());
+        // Auto-approval carries over from the main agent, and follows it if it changes.
+        child_session.policy.yolo = self.session().policy.yolo;
+        child_session.role = d.role.clone();
+        let prompt = delegation::worker_prompt(&d.role, &d.goal, &d.context);
+        child_session.begin_delegation(prompt.clone(), now);
+        let child_id = child_session.session_id.clone();
+        let child = Arc::new(Agent {
+            id: child_id.clone(),
+            parent_id: d.parent_id.clone(),
+            depth,
+            role: d.role.clone(),
+            goal: d.goal.clone(),
+            delegation_id: d.id.clone(),
+            worktree: d.worktree.as_deref().filter(|w| *w != "requested").map(PathBuf::from),
+            session: Mutex::new(child_session),
+            pi: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            outcome: Mutex::new(None),
+            model_error: Mutex::new(None),
+            finished: AtomicBool::new(false),
+        });
+        let generation = child.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.children).push(child.clone());
+        self.nudge();
+        let config = match self.child_config(&child_settings, cwd, &child_id, depth) {
+            Ok(config) => config,
+            Err(e) => {
+                self.complete_agent(&child, "failed", "", &e, "");
+                return;
+            }
+        };
+        let hub = self.clone();
+        let child_for_events = child.clone();
+        match Pi::spawn(&config, move |event| hub.on_child_agent(child_for_events.clone(), generation, event)) {
+            Ok(pi) => {
+                pi.get_state().ok();
+                match pi.prompt(&prompt) {
+                    Ok(()) => {
+                        *lock(&child.pi) = Some(pi);
+                        lock(&child.session).agent = AgentStatus::Ready;
+                    }
+                    Err(e) => {
+                        *lock(&child.pi) = Some(pi);
+                        self.complete_agent(&child, "failed", "", &format!("Could not send the task to the worker: {e}"), "");
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                self.complete_agent(&child, "failed", "", &format!("Could not start the worker agent: {e}"), "");
+                return;
+            }
+        }
+        self.nudge();
+    }
+
+    /// Builds the Pi configuration for a worker agent: same provider, keys and tools as the
+    /// parent, but its own fresh session and its own depth.
+    fn child_config(&self, settings: &Settings, cwd: PathBuf, session_id: &str, depth: u32) -> Result<PiConfig, String> {
+        let provider = settings.provider.trim().to_lowercase();
+        if provider.is_empty() {
+            return Err("No AI provider is set up yet.".to_owned());
+        }
+        let mut env = Vec::new();
+        match (settings::api_key_env(&provider), stored_key(&provider)) {
+            (Some(var), Some(key)) => env.push((var.to_owned(), key)),
+            (Some(var), None) if std::env::var_os(var).is_none() => return Err(format!("No API key is stored for {provider}.")),
+            _ => {}
+        }
+        let deciding = settings.computer_use && crate::COMPUTER_USE_BUILT && !settings.decision_model.trim().is_empty();
+        if deciding && !env.iter().any(|(var, _)| var == workmate_core::decisions::KEY_ENV) {
+            if let Some(key) = stored_key("openrouter") {
+                env.push((workmate_core::decisions::KEY_ENV.to_owned(), key));
+            }
+        }
+        env.push(("WORKMATE_AGENT_SESSION".to_owned(), session_id.to_owned()));
+        env.push(("WORKMATE_AGENT_DEPTH".to_owned(), depth.to_string()));
+        env.push(("WORKMATE_MAX_DEPTH".to_owned(), settings.max_depth.max(1).to_string()));
+        env.push(("WORKMATE_MAX_CHILDREN".to_owned(), settings.max_children.max(1).to_string()));
+
+        let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
+        let near: Vec<std::path::PathBuf> = [beside, resources, std::env::current_dir().ok()].into_iter().flatten().collect();
+        let program = pi::find_pi(&settings.pi_path, &near).ok_or("The Pi agent is not installed.")?;
+        let agent_dir = paths::pi_agent_dir();
+        let gate = agent_dir.join("workmate-gate.ts");
+        let screens = agent_dir.join("workmate-screens.ts");
+        let totem = totems::totem(&settings.pet);
+        let persona_file = agent_dir.join("workmate-persona.md");
+        let prepare = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&agent_dir)?;
+            std::fs::write(&gate, GATE_EXTENSION)?;
+            std::fs::write(&screens, SCREENS_EXTENSION)?;
+            std::fs::write(&persona_file, persona(totem.name, totem.animal))?;
+            pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model)
+        };
+        prepare().map_err(|e| format!("Could not prepare the agent's files: {e}"))?;
+        Ok(PiConfig {
+            program,
+            agent_dir,
+            cwd,
+            extensions: vec![gate, screens],
+            provider,
+            model: settings.model.clone(),
+            env,
+            persona_file: Some(persona_file),
+            session: PiSession::New,
+        })
+    }
+
+    /// Makes an isolated git worktree for a worker so parallel writers do not step on each other.
+    fn make_worktree(&self, d: &Delegation, settings: &Settings, now: i64) -> Result<PathBuf, String> {
+        let base = agent_cwd(settings);
+        let run = |args: &[&str]| -> Result<std::process::Output, String> {
+            std::process::Command::new("git")
+                .args(args)
+                .env("PATH", pi::search_path())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("Could not run git: {e}"))
+        };
+        let base_str = base.to_string_lossy().into_owned();
+        let top = run(&["-C", &base_str, "rev-parse", "--show-toplevel"])?;
+        if !top.status.success() {
+            return Err(format!("The working folder {} is not a git repository, so an isolated worktree cannot be made. Ask again without worktree isolation.", base.display()));
+        }
+        let repo = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+        let dir = paths::data_dir().join("worktrees").join(&d.id);
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Could not make the worktree folder: {e}"))?;
+        }
+        let dir_str = dir.to_string_lossy().into_owned();
+        let out = run(&["-C", &repo, "worktree", "add", "--detach", &dir_str, "HEAD"])?;
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git worktree add failed").trim().to_owned();
+            return Err(format!("Could not make an isolated git worktree: {why}"));
+        }
+        {
+            let session = self.session();
+            let _ = session.journal.set_delegation_worktree(&d.id, &dir_str, now);
+        }
+        Ok(dir)
+    }
+
+    /// Records a delegation that could not start, and says so in the parent's transcript.
+    fn fail_delegation(&self, d: &Delegation, error: &str) {
+        let now = now_ms();
+        {
+            let mut primary = self.session();
+            let _ = primary.journal.finish_delegation(&d.id, "failed", "", error, "", None, now);
+            if d.parent_id == primary.session_id {
+                primary.transcript.push(Line { role: Role::Tool, text: format!("Subagent could not start: {} ({error})", d.goal), at: now });
+            }
+        }
+        self.nudge();
+    }
+
+    fn on_child_agent(self: &Arc<Self>, child: Arc<Agent>, generation: u64, event: PiEvent) {
+        if generation != child.generation.load(Ordering::SeqCst) || child.is_finished() {
+            return;
+        }
+        if let PiEvent::Diagnostic(line) = &event {
+            eprintln!("pi (subagent {}): {line}", child.goal);
+        }
+        let now = now_ms();
+        let fail_reason = match &event {
+            PiEvent::CommandFailed { command, error } if command == "prompt" => Some(format!("The worker rejected the task: {error}")),
+            PiEvent::Exited(code) => Some(format!(
+                "The worker's agent process stopped{} before finishing.",
+                code.map(|c| format!(" (exit code {c})")).unwrap_or_default()
+            )),
+            _ => None,
+        };
+        if let PiEvent::MessageEnd { error: Some(error), .. } = &event {
+            *lock(&child.model_error) = Some(error.clone());
+        }
+        let settled = matches!(event, PiEvent::Settled { .. });
+        let aborted = matches!(event, PiEvent::Settled { aborted: true });
+        // The worker's own journal is thrown away, so what it runs unasked is recorded in the user's.
+        let unasked = match &event {
+            PiEvent::Gate { tool, input, .. } if lock(&child.session).policy.allowed_by_yolo(tool, input) => Some((tool.clone(), workmate_core::approval::describe(tool, input))),
+            _ => None,
+        };
+        if let Some((tool, summary)) = unasked {
+            self.record_worker_auto_approval(&tool, &summary);
+        }
+        let (effects, snapshot) = {
+            let mut session = lock(&child.session);
+            let steps = session.progress.steps().to_vec();
+            let effects = session.on_agent(event, now);
+            let snapshot = if settled || fail_reason.is_some() {
+                let final_reply = session.transcript.iter().rev().find(|l| l.role == Role::Pet).map(|l| l.text.clone()).unwrap_or_default();
+                let summary_line = session.transcript.iter().rev().find(|l| l.role == Role::Tool).map(|l| l.text.clone());
+                Some((steps, final_reply, summary_line))
+            } else {
+                None
+            };
+            (effects, snapshot)
+        };
+        self.run_for(&child, effects);
+        if let Some((steps, final_reply, summary_line)) = snapshot {
+            let receipt = delegation::receipt(&steps, summary_line.as_deref());
+            let model_error = lock(&child.model_error).clone();
+            if let Some(why) = fail_reason {
+                self.complete_agent(&child, "failed", &final_reply, &why, &receipt);
+            } else if let (true, Some(why)) = (settled, model_error) {
+                self.complete_agent(&child, "failed", &final_reply, &why, &receipt);
+            } else if settled && !aborted {
+                self.complete_agent(&child, "done", &final_reply, "", &receipt);
+            } else if settled {
+                self.complete_agent(&child, "cancelled", "", "The worker stopped before finishing.", &receipt);
+            } else {
+                self.complete_agent(&child, "failed", "", "The worker did not finish.", &receipt);
+            }
+        } else {
+            self.nudge();
+        }
+    }
+
+    /// Carries out a worker agent's effects on that worker's own Pi process.
+    fn run_for(self: &Arc<Self>, child: &Arc<Agent>, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Prompt(text) => {
+                    if let Some(pi) = lock(&child.pi).clone() {
+                        if let Err(e) = pi.prompt(&text) {
+                            eprintln!("workmate: subagent prompt: {e}");
+                        }
+                    }
+                }
+                Effect::Abort => {
+                    if let Some(pi) = lock(&child.pi).clone() {
+                        pi.abort().ok();
+                    }
+                }
+                Effect::AnswerGate { request_id, allow } => {
+                    if let Some(pi) = lock(&child.pi).clone() {
+                        pi.answer_gate(&request_id, allow).ok();
+                    }
+                }
+                Effect::Notify { title, body } => notify(&format!("Subagent: {title}"), &body),
+                // Workers never speak aloud, save settings, summarise or manage skills.
+                Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } => {}
+            }
+        }
+    }
+
+    /// Finishes a worker agent: records the result in the shared journal, tells the parent's
+    /// transcript, shuts the worker's Pi down and saves the worker's conversation.
+    fn complete_agent(self: &Arc<Self>, child: &Arc<Agent>, status: &str, result: &str, error: &str, receipt: &str) {
+        if child.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let outcome = if status == "done" {
+            Ok(())
+        } else {
+            Err(if error.trim().is_empty() { "The worker did not finish.".to_owned() } else { error.trim().to_owned() })
+        };
+        *lock(&child.outcome) = Some(outcome);
+        let now = now_ms();
+        let primary_id = self.session().session_id.clone();
+        let note = format!("Subagent {}: {}", if status == "done" { "finished" } else { status }, child.goal);
+        {
+            let mut primary = self.session();
+            let _ = primary.journal.finish_delegation(&child.delegation_id, status, result, error, receipt, Some(&child.id), now);
+            if child.parent_id == primary_id {
+                primary.transcript.push(Line { role: Role::Tool, text: note.clone(), at: now });
+            }
+        }
+        if child.parent_id != primary_id {
+            let parent = lock(&self.children).iter().find(|c| c.id == child.parent_id).cloned();
+            if let Some(parent) = parent {
+                let mut p = lock(&parent.session);
+                p.transcript.push(Line { role: Role::Tool, text: note.clone(), at: now });
+            }
+        }
+        if let Some(pi) = lock(&child.pi).take() {
+            pi.shutdown();
+        }
+        if !self.headless {
+            let stored = {
+                let s = lock(&child.session);
+                let mut stored = s.stored_session(now);
+                let role = if child.role.trim().is_empty() { "Subagent".to_owned() } else { child.role.trim().to_owned() };
+                stored.title = format!("{role} · {}", child.goal);
+                stored
+            };
+            let _ = sessions::save(&paths::sessions_dir(), &stored);
+        }
+        if child.parent_id == primary_id {
+            self.save_session();
+        }
         self.nudge();
     }
 
     /// Stops the agent; called as the app quits.
     pub fn shutdown(&self) {
+        self.save_session();
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(pi) = lock(&self.pi).take() {
             pi.shutdown();
+        }
+        for child in lock(&self.children).clone() {
+            child.generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(pi) = lock(&child.pi).take() {
+                pi.shutdown();
+            }
+        }
+        if !self.headless {
+            let _ = self.session().journal.abandon_delegations("Workmate quit before this worker finished.", now_ms());
         }
     }
 
@@ -488,17 +1244,148 @@ impl Hub {
                         let mut session = hub.session();
                         session.utc_offset_secs = utc_offset_secs();
                         let (effects, changed) = session.tick(now);
-                        let fresh_reply = session.last_reply().is_some_and(|l| now - l.at < crate::ui::BUBBLE_MS);
+                        let fresh_reply = session.last_reply().is_some_and(|l| now - l.at < crate::ui::bubble_ms(l));
                         (effects, changed, (session.mood(now), session.status(now), fresh_reply))
                     };
                     hub.run(effects);
-                    if changed || last.as_ref() != Some(&face) {
+                    // Pick up tasks delegated by any agent and keep worker progress ticking.
+                    let requested = {
+                        let session = hub.session();
+                        session.journal.requested_delegations().unwrap_or_default()
+                    };
+                    let mut redraw = changed;
+                    for d in requested {
+                        hub.dispatch_delegation(d);
+                        redraw = true;
+                    }
+                    let children = lock(&hub.children).clone();
+                    for child in children {
+                        let mut session = lock(&child.session);
+                        if session.progress.heartbeat(now) {
+                            redraw = true;
+                        }
+                    }
+                    if redraw || last.as_ref() != Some(&face) {
                         hub.nudge();
                     }
                     last = Some(face);
                 }
             })
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn delegations_run_workers_in_isolated_sessions_and_report_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("workmate-hub-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Isolate Workmate's data files for this test before the hub is built.
+        unsafe {
+            std::env::set_var("WORKMATE_HOME", &tmp);
+        }
+        let hub = install(true);
+        let parent = hub.session().session_id.clone();
+
+        // 1. Without a provider the worker is never started, and the failure is reported clearly.
+        let id = hub.session().journal.add_delegation(&parent, "Fix the build", "error in main.rs", "coder", false, 1).unwrap();
+        let d = hub.session().journal.get_delegation(&id).unwrap().unwrap();
+        hub.dispatch_delegation(d);
+        let snaps = hub.agent_snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps[0].finished);
+        assert!(snaps[0].error.as_deref().unwrap_or("").contains("No AI provider"));
+        assert_eq!(hub.session().journal.get_delegation(&id).unwrap().unwrap().status, "failed");
+
+        // 2. With a Pi program, the worker gets its own session, runs, and reports its reply + receipt.
+        let session_file = tmp.join("fake-pi-session.jsonl");
+        std::fs::write(&session_file, "").unwrap();
+        let script = tmp.join("fake-pi.sh");
+        let body = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"get_state\"'*) printf '{{\"id\":\"wm-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"sessionFile\":\"{}\",\"sessionId\":\"fake-id\"}}}}\\n' ;;\n    *'\"prompt\"'*) printf '{{\"type\":\"agent_start\"}}\\n'; printf '{{\"type\":\"tool_execution_start\",\"toolCallId\":\"t1\",\"toolName\":\"bash\",\"args\":{{\"command\":\"echo hi\"}}}}\\n'; printf '{{\"type\":\"tool_execution_end\",\"toolCallId\":\"t1\",\"toolName\":\"bash\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}},\"isError\":false}}\\n'; printf '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Worker finished the job.\"}}],\"stopReason\":\"stop\"}}}}\\n'; printf '{{\"type\":\"agent_settled\",\"aborted\":false}}\\n' ;;\n  esac\ndone\n",
+            session_file.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        {
+            let mut s = hub.session();
+            s.settings.provider = "fake".into();
+            s.settings.model = "fake-model".into();
+            s.settings.pi_path = script.display().to_string();
+        }
+        let id2 = hub.session().journal.add_delegation(&parent, "Say hi", "Use the fake worker.", "tester", false, 2).unwrap();
+        let d2 = hub.session().journal.get_delegation(&id2).unwrap().unwrap();
+        hub.dispatch_delegation(d2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snaps = hub.agent_snapshots();
+            if snaps.iter().any(|a| a.goal == "Say hi" && a.finished) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the fake worker did not finish: {snaps:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let finished = hub.session().journal.get_delegation(&id2).unwrap().unwrap();
+        assert_eq!(finished.status, "done");
+        assert_eq!(finished.result, "Worker finished the job.");
+        assert!(finished.receipt.contains("Done in 0s · 1 command"), "{}", finished.receipt);
+        assert!(finished.receipt.contains("1. bash: echo hi"), "{}", finished.receipt);
+        assert!(finished.child_session.is_some());
+        let snaps = hub.agent_snapshots();
+        let worker = snaps.iter().find(|a| a.goal == "Say hi").unwrap();
+        assert!(worker.transcript.iter().any(|l| l.role == Role::Pet && l.text == "Worker finished the job."));
+        assert!(worker.transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Done in 0s · 1 command")));
+        assert!(
+            hub.session().transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Subagent finished: Say hi")),
+            "the parent conversation says the worker finished"
+        );
+        // 3. Cancelling the main agent stops a worker that is still going, and records it.
+        let slow = tmp.join("slow-pi.sh");
+        std::fs::write(&slow, "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"prompt\"'*) printf '{\"type\":\"agent_start\"}\\n' ;;\n  esac\ndone\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hub.session().settings.pi_path = slow.display().to_string();
+        let id3 = hub.session().journal.add_delegation(&parent, "Take for ever", "", "", false, 3).unwrap();
+        let d3 = hub.session().journal.get_delegation(&id3).unwrap().unwrap();
+        hub.dispatch_delegation(d3);
+        assert!(hub.agent_snapshots().iter().any(|a| a.goal == "Take for ever" && !a.finished));
+        assert_eq!(hub.session().journal.get_delegation(&id3).unwrap().unwrap().status, "running");
+        hub.run(vec![Effect::Abort]);
+        assert!(hub.agent_snapshots().iter().any(|a| a.goal == "Take for ever" && a.finished));
+        let stopped = hub.session().journal.get_delegation(&id3).unwrap().unwrap();
+        assert_eq!((stopped.status.as_str(), stopped.error.as_str()), ("cancelled", "Stopped by the user."));
+        // 4. Auto-approval carries over to a worker, follows the main agent when it changes, and
+        //    what the worker then runs unasked is on record in the user's journal.
+        hub.set_yolo(true);
+        let id4 = hub.session().journal.add_delegation(&parent, "Work unattended", "", "", false, 4).unwrap();
+        let d4 = hub.session().journal.get_delegation(&id4).unwrap().unwrap();
+        hub.dispatch_delegation(d4);
+        let worker = lock(&hub.children).iter().find(|c| c.goal == "Work unattended").cloned().unwrap();
+        assert!(lock(&worker.session).policy.yolo, "a worker starts with the main agent's auto-approval");
+        let generation = worker.generation.load(Ordering::SeqCst);
+        let gate = |id: &str, command: &str| PiEvent::Gate { request_id: id.into(), tool: "bash".into(), input: serde_json::json!({"command": command}) };
+        hub.on_child_agent(worker.clone(), generation, gate("g1", "make deploy"));
+        assert!(lock(&worker.session).gates.is_empty(), "approved without asking");
+        let logged = |body: &str| hub.session().journal.of_kind(workmate_core::journal::Kind::Action, false, 50).unwrap().iter().any(|e| e.body == body && e.meta["verdict"] == "approved (session auto, worker)");
+        assert!(logged("bash: make deploy"), "and recorded in the user's journal");
+        hub.set_yolo(false);
+        assert!(!lock(&worker.session).policy.yolo, "turning it off reaches the worker");
+        hub.on_child_agent(worker.clone(), generation, gate("g2", "rm -r build"));
+        assert_eq!(lock(&worker.session).gates.len(), 1, "now it asks");
+        assert!(!logged("bash: rm -r build"));
+        hub.submit("yolo on");
+        assert!(lock(&worker.session).gates.is_empty() && lock(&worker.session).policy.yolo, "turning it on by typing answers what was waiting");
+        assert!(logged("bash: rm -r build"));
+        hub.set_yolo(false);
+        hub.stop_agent(&worker.id);
+        // A worker's briefing and replies stay out of the user's journal.
+        assert!(hub.session().journal.recent(50).unwrap().iter().all(|e| !e.body.contains("delegated worker agent") && e.body != "Worker finished the job."));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

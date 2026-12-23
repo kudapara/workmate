@@ -43,6 +43,8 @@ pub enum PiEvent {
     CommandFailed { command: String, error: String },
     /// A line Pi wrote to stderr.
     Diagnostic(String),
+    /// Pi's answer to `get_state`: the session file it is writing and its id/name.
+    SessionState { session_file: Option<String>, session_id: Option<String>, session_name: Option<String> },
     /// The process ended.
     Exited(Option<i32>),
 }
@@ -112,8 +114,22 @@ pub fn parse_record(line: &str) -> Option<PiEvent> {
                 _ => None,
             }
         }
-        "response" if record.get("success").and_then(Value::as_bool) == Some(false) => {
-            Some(PiEvent::CommandFailed { command: s(&record, "command"), error: s(&record, "error") })
+        "response" => {
+            let command = s(&record, "command");
+            let success = record.get("success").and_then(Value::as_bool).unwrap_or(false);
+            if !success {
+                return Some(PiEvent::CommandFailed { command, error: s(&record, "error") });
+            }
+            if command == "get_state" {
+                let data = record.get("data").cloned().unwrap_or(Value::Null);
+                let field = |name: &str| data.get(name).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+                return Some(PiEvent::SessionState {
+                    session_file: field("sessionFile"),
+                    session_id: field("sessionId"),
+                    session_name: field("sessionName"),
+                });
+            }
+            None
         }
         "extension_error" => Some(PiEvent::Diagnostic(format!("extension error: {}", s(&record, "error")))),
         _ => None,
@@ -130,6 +146,18 @@ fn unanswered_dialog(line: &str) -> Option<String> {
     let method = record.get("method")?.as_str()?;
     let ours = method == "select" && s(&record, "title").starts_with(GATE_PREFIX);
     (matches!(method, "select" | "confirm" | "input" | "editor") && !ours).then(|| s(&record, "id"))
+}
+
+/// Which conversation Pi should start in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PiSession {
+    /// Continue the most recent session for the working directory (Pi's `--continue`).
+    #[default]
+    ContinueRecent,
+    /// Start a fresh session, with no earlier context.
+    New,
+    /// Resume a specific session file (Pi's `--session <path>`).
+    Resume(PathBuf),
 }
 
 /// How to start Pi.
@@ -150,12 +178,23 @@ pub struct PiConfig {
     /// A file whose contents are appended to Pi's system prompt. A file, not inline text, so the
     /// prompt never has to survive command-line quoting (Pi is a `.cmd` shim on Windows).
     pub persona_file: Option<PathBuf>,
+    /// Which conversation Pi should open, if not the most recent one.
+    pub session: PiSession,
 }
 
 impl PiConfig {
     /// The command-line arguments for this configuration.
     pub fn args(&self) -> Vec<String> {
-        let mut args: Vec<String> = ["--mode", "rpc", "--continue", "--no-context-files", "--no-approve"].map(String::from).into();
+        let mut args: Vec<String> = ["--mode", "rpc"].map(String::from).into();
+        match &self.session {
+            PiSession::ContinueRecent => args.push("--continue".to_owned()),
+            PiSession::New => {}
+            PiSession::Resume(path) => {
+                args.push("--session".to_owned());
+                args.push(path.to_string_lossy().into_owned());
+            }
+        }
+        args.extend(["--no-context-files".to_owned(), "--no-approve".to_owned()]);
         args.extend(["--agent-dir".to_owned(), self.agent_dir.to_string_lossy().into_owned()]);
         for ext in &self.extensions {
             args.extend(["--extension".to_owned(), ext.to_string_lossy().into_owned()]);
@@ -171,6 +210,54 @@ impl PiConfig {
         }
         args
     }
+}
+
+/// Asks a model one question and returns its answer, with no tools, no session and none of the
+/// agent's extensions: a separate, short-lived Pi beside the running one. Used for small jobs
+/// such as summing up a turn. `config` supplies the program, the agent dir (for the model list
+/// and keys), the provider and the environment; `model` overrides its model.
+pub fn one_shot(config: &PiConfig, model: &str, system: &str, prompt: &str, timeout: std::time::Duration) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut command = Command::new(&config.program);
+    command.args(["--print", "--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve", "--thinking", "off"]);
+    command.arg("--agent-dir").arg(&config.agent_dir);
+    if !model.trim().is_empty() {
+        if !config.provider.trim().is_empty() {
+            command.args(["--provider", config.provider.trim()]);
+        }
+        command.args(["--model", model.trim()]);
+    }
+    command.args(["--system-prompt", system]);
+    // The question goes in on stdin: it is long, and it must not have to survive command-line
+    // quoting (Pi is a `.cmd` shim on Windows).
+    command.current_dir(&config.cwd).env("PATH", search_path()).envs(config.env.iter().map(|(k, v)| (k, v))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    std::fs::create_dir_all(&config.cwd).map_err(|e| e.to_string())?;
+    let mut child = command.spawn().map_err(|e| format!("could not start Pi: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).ok();
+    }
+    let (mut stdout, mut stderr) = (child.stdout.take().ok_or("no output")?, child.stderr.take().ok_or("no output")?);
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut out, mut err) = (String::new(), String::new());
+        stdout.read_to_string(&mut out).ok();
+        stderr.read_to_string(&mut err).ok();
+        send.send((out, err)).ok();
+    });
+    let finished = receive.recv_timeout(timeout);
+    child.kill().ok();
+    let status = child.wait().ok();
+    let (out, err) = finished.map_err(|_| "the model took too long".to_owned())?;
+    if out.trim().is_empty() {
+        let why = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no answer").trim().to_owned();
+        return Err(format!("{why}{}", status.filter(|s| !s.success()).map(|s| format!(" ({s})")).unwrap_or_default()));
+    }
+    Ok(out.trim().to_owned())
 }
 
 /// The `PATH` to look for programs on and to give to Pi.
@@ -319,6 +406,11 @@ impl Pi {
         self.command(json!({"type": "new_session"}))
     }
 
+    /// Asks which session file Pi is using; answered as [`PiEvent::SessionState`].
+    pub fn get_state(&self) -> std::io::Result<()> {
+        self.command(json!({"type": "get_state"}))
+    }
+
     /// Answers a [`PiEvent::Gate`].
     pub fn answer_gate(&self, request_id: &str, allow: bool) -> std::io::Result<()> {
         self.send(&json!({"type": "extension_ui_response", "id": request_id, "value": if allow { GATE_ALLOW } else { GATE_DENY }}))
@@ -369,6 +461,10 @@ fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool, decisio
         "workmate": {
             "command": workmate_exe.to_string_lossy(),
             "args": ["mcp"],
+            // Delegated tasks can take minutes; the MCP client's default request timeout is 30s.
+            // Longer than the longest wait the tool itself allows, so the tool's own answer
+            // ("timed out, they may still be running") arrives instead of a dropped call.
+            "timeout": crate::mcp::MAX_DELEGATION_TIMEOUT_SECS + 100,
             "env": { "WORKMATE_HOME": data_dir.to_string_lossy() }
         }
     });
@@ -489,5 +585,28 @@ mod tests {
         let args = config.args();
         assert!(args.windows(2).any(|w| w == ["--provider", "openai"]));
         assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "/d/pi/persona.md"]));
+    }
+
+    #[test]
+    fn pi_can_continue_recent_start_new_or_resume_a_session_file() {
+        let base = PiConfig { agent_dir: "/d/pi".into(), ..Default::default() };
+        assert!(base.args().contains(&"--continue".to_owned()), "default keeps the old behaviour");
+        let new = PiConfig { session: PiSession::New, ..base.clone() };
+        let args = new.args();
+        assert!(!args.contains(&"--continue".to_owned()) && !args.contains(&"--session".to_owned()), "{args:?}");
+        let resume = PiConfig { session: PiSession::Resume("/data/pi/sessions/work/session-1.jsonl".into()), ..base.clone() };
+        let args = resume.args();
+        assert!(!args.contains(&"--continue".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["--session", "/data/pi/sessions/work/session-1.jsonl"]), "{args:?}");
+    }
+
+    #[test]
+    fn get_state_answers_with_the_current_session() {
+        let record = r#"{"type":"response","command":"get_state","success":true,"data":{"sessionFile":"/d/sessions/one.jsonl","sessionId":"abc123","sessionName":"trip"}}"#;
+        assert_eq!(parse_record(record), Some(PiEvent::SessionState { session_file: Some("/d/sessions/one.jsonl".into()), session_id: Some("abc123".into()), session_name: Some("trip".into()) }));
+        let minimal = r#"{"type":"response","command":"get_state","success":true,"data":{"sessionId":"abc123"}}"#;
+        assert_eq!(parse_record(minimal), Some(PiEvent::SessionState { session_file: None, session_id: Some("abc123".into()), session_name: None }));
+        let failed = r#"{"type":"response","command":"get_state","success":false,"error":"nope"}"#;
+        assert_eq!(parse_record(failed), Some(PiEvent::CommandFailed { command: "get_state".into(), error: "nope".into() }));
     }
 }

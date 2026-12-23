@@ -69,6 +69,29 @@ pub struct Request {
     pub payload: serde_json::Value,
 }
 
+/// A delegated task: asked for by an agent's MCP tool, picked up and run by the app as a child
+/// agent, and completed with the child's final report and receipt. Stored in the journal so the
+/// agent process and the app can hand work between them durably.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delegation {
+    pub id: String,
+    pub parent_id: String,
+    pub goal: String,
+    pub context: String,
+    pub role: String,
+    /// Path of the isolated git worktree, when one was made for this child.
+    pub worktree: Option<String>,
+    /// `requested`, `running`, `done`, `failed` or `cancelled`.
+    pub status: String,
+    pub result: String,
+    pub error: String,
+    /// Runtime-built receipt of the child's tool calls.
+    pub receipt: String,
+    pub child_session: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug)]
 pub struct JournalError(pub String);
 
@@ -116,6 +139,22 @@ CREATE TABLE IF NOT EXISTS requests (
     payload    TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS delegations (
+    id            TEXT PRIMARY KEY,
+    parent_id     TEXT NOT NULL,
+    goal          TEXT NOT NULL,
+    context       TEXT NOT NULL DEFAULT '',
+    role          TEXT NOT NULL DEFAULT '',
+    worktree      TEXT,
+    status        TEXT NOT NULL DEFAULT 'requested',
+    result        TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT '',
+    receipt       TEXT NOT NULL DEFAULT '',
+    child_session TEXT,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS delegations_status ON delegations(status, created_at);
 ";
 
 /// A time-sortable unique id: 12 hex digits of milliseconds, then 16 of per-process randomness.
@@ -300,6 +339,86 @@ impl Journal {
         requests.sort_by_key(|r| r.id);
         Ok(requests)
     }
+
+    /// Records a delegated task for the running app to pick up. `worktree` asks for an isolated
+    /// git worktree for the worker. Returns its id.
+    pub fn add_delegation(&self, parent_id: &str, goal: &str, context: &str, role: &str, worktree: bool, now_ms: i64) -> Result<String> {
+        let id = new_id(now_ms);
+        self.conn.execute(
+            "INSERT INTO delegations (id, parent_id, goal, context, role, worktree, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'requested', ?7, ?7)",
+            params![id, parent_id, goal.trim(), context.trim(), role.trim(), if worktree { Some("requested") } else { None }, now_ms],
+        )?;
+        Ok(id)
+    }
+
+    fn row_to_delegation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegation> {
+        Ok(Delegation {
+            id: row.get(0)?,
+            parent_id: row.get(1)?,
+            goal: row.get(2)?,
+            context: row.get(3)?,
+            role: row.get(4)?,
+            worktree: row.get(5)?,
+            status: row.get(6)?,
+            result: row.get(7)?,
+            error: row.get(8)?,
+            receipt: row.get(9)?,
+            child_session: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
+    }
+
+    const DELEGATION_COLUMNS: &'static str = "id, parent_id, goal, context, role, worktree, status, result, error, receipt, child_session, created_at, updated_at";
+
+    /// Gets a delegation by id.
+    pub fn get_delegation(&self, id: &str) -> Result<Option<Delegation>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM delegations WHERE id = ?1", Self::DELEGATION_COLUMNS), [id], Self::row_to_delegation)
+            .optional()?)
+    }
+
+    /// Delegations still waiting for the app to start them, oldest first.
+    pub fn requested_delegations(&self) -> Result<Vec<Delegation>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {} FROM delegations WHERE status = 'requested' ORDER BY created_at, id", Self::DELEGATION_COLUMNS))?;
+        let rows = stmt.query_map([], Self::row_to_delegation)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Claims a requested delegation so only one worker starts it. False if it was already taken.
+    pub fn claim_delegation(&self, id: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE delegations SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'requested'", params![id, now_ms])? > 0)
+    }
+
+    /// Records the isolated worktree made for a child, if any.
+    pub fn set_delegation_worktree(&self, id: &str, worktree: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute("UPDATE delegations SET worktree = ?2, updated_at = ?3 WHERE id = ?1", params![id, worktree, now_ms])?;
+        Ok(())
+    }
+
+    /// Finishes a delegation with its final report or error.
+    pub fn finish_delegation(&self, id: &str, status: &str, result: &str, error: &str, receipt: &str, child_session: Option<&str>, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE delegations SET status = ?2, result = ?3, error = ?4, receipt = ?5, child_session = COALESCE(?6, child_session), updated_at = ?7 WHERE id = ?1",
+            params![id, status, result, error, receipt, child_session, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Closes every delegation still requested or running, as cancelled with `why`. Their
+    /// workers live in the app's memory, so none survives a restart: left open they would count
+    /// against the limit for ever, and a waiting request would start unasked at the next launch.
+    /// Returns how many were closed.
+    pub fn abandon_delegations(&self, why: &str, now_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE delegations SET status = 'cancelled', error = ?1, updated_at = ?2 WHERE status IN ('requested', 'running')", params![why, now_ms])?)
+    }
+
+    /// How many delegations are requested or running right now.
+    pub fn active_delegations(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row("SELECT COUNT(*) FROM delegations WHERE status IN ('requested', 'running')", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
 }
 
 /// A short plain-text digest of entries, for the pet to say or the agent to read.
@@ -394,6 +513,48 @@ mod tests {
         assert_eq!(taken.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), vec!["pomodoro_start", "sticky_add"]);
         assert_eq!(taken[0].payload["minutes"], 25);
         assert!(j.take_requests().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delegations_move_from_requested_to_finished_once() {
+        let j = Journal::in_memory().unwrap();
+        let a = j.add_delegation("parent-1", "  Fix the build ", "error in main.rs", "coder", false, 100).unwrap();
+        let b = j.add_delegation("parent-1", "Review the PR", "", "", false, 200).unwrap();
+        let requested = j.requested_delegations().unwrap();
+        assert_eq!(requested.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![a.as_str(), b.as_str()]);
+        assert_eq!(requested[0].goal, "Fix the build");
+        assert_eq!(requested[0].context, "error in main.rs");
+        assert_eq!(j.active_delegations().unwrap(), 2);
+        assert!(j.claim_delegation(&a, 300).unwrap());
+        assert!(!j.claim_delegation(&a, 301).unwrap(), "claimed once");
+        assert_eq!(j.requested_delegations().unwrap().len(), 1);
+        assert_eq!(j.get_delegation(&a).unwrap().unwrap().status, "running");
+        j.set_delegation_worktree(&a, "/tmp/wt/a", 310).unwrap();
+        j.finish_delegation(&a, "done", "Fixed the build.", "", "Receipt: 1 command", Some("child-a"), 400).unwrap();
+        let got = j.get_delegation(&a).unwrap().unwrap();
+        assert_eq!(got.status, "done");
+        assert_eq!(got.result, "Fixed the build.");
+        assert_eq!(got.receipt, "Receipt: 1 command");
+        assert_eq!(got.child_session.as_deref(), Some("child-a"));
+        assert_eq!(got.worktree.as_deref(), Some("/tmp/wt/a"));
+        assert_eq!(j.active_delegations().unwrap(), 1);
+        j.finish_delegation(&b, "failed", "", "no model", "", None, 500).unwrap();
+        assert_eq!(j.get_delegation(&b).unwrap().unwrap().error, "no model");
+        assert_eq!(j.active_delegations().unwrap(), 0);
+        assert_eq!(j.get_delegation("missing").unwrap(), None);
+        // What is still open when the app stops or starts is closed, and finished work is left alone.
+        let open = j.add_delegation("parent-1", "Left running", "", "", false, 550).unwrap();
+        j.claim_delegation(&open, 551).unwrap();
+        let waiting = j.add_delegation("parent-1", "Never started", "", "", false, 552).unwrap();
+        assert_eq!(j.abandon_delegations("Workmate was restarted.", 560).unwrap(), 2);
+        assert_eq!(j.active_delegations().unwrap(), 0);
+        assert!(j.requested_delegations().unwrap().is_empty());
+        let closed = j.get_delegation(&waiting).unwrap().unwrap();
+        assert_eq!((closed.status.as_str(), closed.error.as_str()), ("cancelled", "Workmate was restarted."));
+        assert_eq!(j.get_delegation(&a).unwrap().unwrap().status, "done");
+        let c = j.add_delegation("parent-1", "Isolate me", "", "", true, 600).unwrap();
+        assert_eq!(j.get_delegation(&c).unwrap().unwrap().worktree.as_deref(), Some("requested"));
+        assert_eq!(j.get_delegation(&c).unwrap().unwrap().status, "requested");
     }
 
     #[test]

@@ -6,17 +6,21 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approval::{self, Decision, Policy};
-use crate::command::{self, Command};
+use crate::command::{self, Command, SkillAction};
 use crate::journal::{self, Entry, Journal, Kind};
 use crate::pi::PiEvent;
 use crate::pomodoro::{self, Pomodoro};
+use crate::progress::Progress;
 use crate::settings::Settings;
+use crate::skills;
 
 /// Who a transcript line is from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
     Pet,
@@ -26,7 +30,7 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub role: Role,
     pub text: String,
@@ -83,6 +87,22 @@ pub enum Effect {
     SaveSettings,
     /// The agent's configuration changed; start it again with the new settings.
     RestartAgent,
+    /// Ask the summary model for one sentence, and hand the answer (or `None`) to
+    /// [`Session::summary_answered`] with `target`.
+    Summarise { model: String, system: &'static str, prompt: String, target: SummaryFor },
+    /// Download this registry skill, then hand the result to [`Session::skill_fetched`].
+    FetchSkill(&'static str),
+    /// Download this repository URL, then hand the result to [`Session::repo_fetched`].
+    FetchRepo(String),
+}
+
+/// What a sentence from the summary model is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SummaryFor {
+    /// The turn still running, by its number: shown above the live counts.
+    Live(u64),
+    /// A finished turn: put in front of this counts line in the transcript.
+    Line(String),
 }
 
 const MAX_LINES: usize = 200;
@@ -93,6 +113,24 @@ pub struct Session {
     pub journal: Journal,
     pub settings: Settings,
     pub policy: Policy,
+    /// The saved conversation this Session belongs to.
+    pub session_id: String,
+    pub session_created_at: i64,
+    pub session_updated_at: i64,
+    /// Path to the Pi JSONL session carrying the agent's context for this conversation.
+    pub pi_session: Option<String>,
+    /// Set when this conversation is a delegated worker: the parent session id.
+    pub parent_id: Option<String>,
+    /// The worker's role label, when this is a worker conversation.
+    pub role: String,
+    /// Folder where Workmate installs Agent Skills; Pi loads this folder at start-up.
+    pub skills_dir: std::path::PathBuf,
+    /// Registry skills (by id) and repositories (by URL) being downloaded right now.
+    pub skill_downloads: Vec<String>,
+    /// How the last skill action went, for the Skills tab.
+    pub skill_note: String,
+    /// A skill landed while the agent was working: restart it when the work is done.
+    restart_when_idle: bool,
     pub pomodoro: Pomodoro,
     pub transcript: Vec<Line>,
     /// Reply text that has streamed in so far for the message being written.
@@ -102,6 +140,12 @@ pub struct Session {
     /// The current request was spoken, so its answer is spoken back whatever the setting says.
     spoken: bool,
     pub activity: Activity,
+    /// Collapsed, periodically refreshed summary of the current turn's tool calls.
+    pub progress: Progress,
+    /// Where the finished summary line is inserted in the transcript (just after the user's ask).
+    progress_anchor: usize,
+    /// What the user asked for in the current turn, for the summary model.
+    progress_request: String,
     pub gates: VecDeque<PendingGate>,
     pub agent: AgentStatus,
     /// Local UTC offset in seconds, for "today" and clock display.
@@ -121,12 +165,25 @@ impl Session {
             journal,
             settings,
             policy,
+            session_id: crate::sessions::new_id(now_ms),
+            session_created_at: now_ms,
+            session_updated_at: now_ms,
+            pi_session: None,
+            parent_id: None,
+            role: String::new(),
+            skills_dir: crate::paths::skills_dir(),
+            skill_downloads: Vec::new(),
+            skill_note: String::new(),
+            restart_when_idle: false,
             pomodoro: Pomodoro::default(),
             transcript: Vec::new(),
             streaming: String::new(),
             ear: crate::voice::Ear::Idle,
             spoken: false,
             activity: Activity::Idle,
+            progress: Progress::new(),
+            progress_anchor: 0,
+            progress_request: String::new(),
             gates: VecDeque::new(),
             agent: AgentStatus::Off("The agent has not started yet.".into()),
             utc_offset_secs,
@@ -140,6 +197,96 @@ impl Session {
         self.say(Role::Pet, text, now_ms);
     }
 
+    /// Begins a delegated worker's turn: the briefing is the user's ask, and tool progress is
+    /// tracked under it.
+    pub fn begin_delegation(&mut self, prompt: String, now_ms: i64) {
+        self.transcript.push(Line { role: Role::User, text: prompt.clone(), at: now_ms });
+        self.progress.start(now_ms);
+        self.progress_anchor = self.transcript.len();
+        self.progress_request = prompt;
+        self.activity = Activity::Thinking;
+    }
+
+    /// Resets the conversation for a brand-new session (no saved history, no agent context).
+    pub fn start_new_session(&mut self, now_ms: i64) {
+        self.session_id = crate::sessions::new_id(now_ms);
+        self.session_created_at = now_ms;
+        self.session_updated_at = now_ms;
+        self.pi_session = None;
+        self.transcript.clear();
+        self.streaming.clear();
+        self.activity = Activity::Idle;
+        self.progress.reset();
+        self.progress_anchor = 0;
+        self.progress_request.clear();
+        self.gates.clear();
+        self.skill_downloads.clear();
+        self.restart_when_idle = false;
+        self.last_input_at = now_ms;
+    }
+
+    /// Loads a saved conversation in place of the current one.
+    pub fn restore_session(&mut self, stored: &crate::sessions::StoredSession, now_ms: i64) {
+        self.session_id = stored.id.clone();
+        self.session_created_at = stored.created_at;
+        self.session_updated_at = stored.updated_at.max(now_ms);
+        self.pi_session = stored.pi_session.clone();
+        self.parent_id = stored.parent_id.clone();
+        self.role = stored.role.clone();
+        self.transcript = stored.lines.clone();
+        self.streaming.clear();
+        self.activity = Activity::Idle;
+        self.progress.reset();
+        self.progress_anchor = self.transcript.len();
+        self.progress_request.clear();
+        self.gates.clear();
+        self.skill_downloads.clear();
+        self.restart_when_idle = false;
+        self.last_input_at = now_ms;
+    }
+
+    /// The saved form of this conversation.
+    pub fn stored_session(&self, now_ms: i64) -> crate::sessions::StoredSession {
+        crate::sessions::StoredSession {
+            id: self.session_id.clone(),
+            title: crate::sessions::title_from(&self.transcript),
+            created_at: self.session_created_at,
+            updated_at: now_ms.max(self.session_updated_at),
+            pi_session: self.pi_session.clone(),
+            parent_id: self.parent_id.clone(),
+            role: self.role.clone(),
+            lines: self.transcript.clone(),
+        }
+    }
+
+    /// Starts a fresh session from the quest bar. Refuses while the agent is working.
+    pub fn new_session(&mut self, now_ms: i64) -> Vec<Effect> {
+        if self.is_busy() {
+            self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then start a new session.", now_ms);
+            return Vec::new();
+        }
+        self.start_new_session(now_ms);
+        vec![Effect::RestartAgent]
+    }
+
+    /// Opens a previous conversation by number, id or title and makes it the current one.
+    pub fn open_session(&mut self, query: &str, now_ms: i64) -> Vec<Effect> {
+        if self.is_busy() {
+            self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then open another session.", now_ms);
+            return Vec::new();
+        }
+        match crate::sessions::open(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir(), query) {
+            Ok(stored) => {
+                self.restore_session(&stored, now_ms);
+                vec![Effect::RestartAgent]
+            }
+            Err(e) => {
+                self.say(Role::System, e, now_ms);
+                Vec::new()
+            }
+        }
+    }
+
     fn say(&mut self, role: Role, text: impl Into<String>, now_ms: i64) {
         let text = text.into();
         if text.trim().is_empty() {
@@ -148,6 +295,8 @@ impl Session {
         self.transcript.push(Line { role, text, at: now_ms });
         if self.transcript.len() > MAX_LINES {
             let extra = self.transcript.len() - MAX_LINES;
+            // Old lines fall off the front, so the place kept for the summary moves up with them.
+            self.progress_anchor = self.progress_anchor.saturating_sub(extra);
             self.transcript.drain(..extra);
         }
     }
@@ -359,6 +508,18 @@ impl Session {
                     effects.extend(self.set_model(&chosen, now_ms));
                 }
             }
+            Command::Summarizer(None) => {
+                let current = match self.settings.summary_model.trim() {
+                    "" => "the chat model".to_owned(),
+                    "off" => "off (plain counts)".to_owned(),
+                    other => other.to_owned(),
+                };
+                self.say(Role::Pet, format!("Summary model: {current}.\nSwitch with: summarizer <name> · summarizer default · summarizer off"), now_ms);
+            }
+            Command::Summarizer(Some(wanted)) => {
+                let chosen = if wanted.is_empty() || wanted == "off" { wanted } else { pick(&self.settings.models, wanted) };
+                effects.extend(self.set_summary_model(&chosen, now_ms));
+            }
             Command::Decider(None) => {
                 let current = if self.settings.decision_model.is_empty() { "none (the chat model reads screenshots itself)" } else { self.settings.decision_model.as_str() };
                 let saved = if self.settings.decision_models.is_empty() { String::new() } else { format!("\nSaved: {}", self.settings.decision_models.join(" · ")) };
@@ -381,11 +542,92 @@ impl Session {
                     effects.extend(self.set_yolo(on, now_ms));
                 }
             }
+            Command::Sessions => {
+                let all = crate::sessions::summaries(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir());
+                if all.is_empty() {
+                    self.say(Role::Pet, "No previous sessions yet.", now_ms);
+                } else {
+                    let lines = all
+                        .iter()
+                        .take(10)
+                        .enumerate()
+                        .map(|(i, entry)| {
+                            let stamp = crate::format_stamp(entry.updated_at, self.utc_offset_secs);
+                            let current = if entry.id == self.session_id { " · current" } else { "" };
+                            format!("{}. {} · {}{} ({} messages)", i + 1, stamp, entry.title, current, entry.message_count)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.say(Role::Pet, format!("Sessions:\n{lines}\nContinue one with: open session <number>"), now_ms);
+                }
+            }
+            Command::NewSession => {
+                let outcome = self.new_session(now_ms);
+                if !outcome.is_empty() {
+                    self.say(Role::Pet, "New session started.", now_ms);
+                    effects.extend(outcome);
+                }
+            }
+            Command::OpenSession(query) => {
+                // Restoring replaces the transcript, including the typed command; a failure keeps it.
+                effects.extend(self.open_session(&query, now_ms));
+            }
+            // Installing or removing a skill restarts the agent, which would drop work in hand.
+            Command::Skill(SkillAction::Add(_) | SkillAction::Remove(_)) if self.is_busy() => {
+                self.say(Role::Pet, "I'm in the middle of something, and changing skills restarts me. Type \"cancel\" first, or wait until I'm done.", now_ms);
+            }
+            Command::Skill(action) => match action {
+                SkillAction::List => {
+                    let found = skills::list_all(&self.skills_dir, &crate::paths::global_skills_dir());
+                    if found.is_empty() {
+                        self.say(Role::Pet, "No skills installed yet. Add one with: skill add <folder|name>", now_ms);
+                    } else {
+                        let lines = found.iter().map(|s| format!("• {} — {} ({})", s.name, s.description, s.source)).collect::<Vec<_>>().join("\n");
+                        self.say(Role::Pet, format!("Skills:\n{lines}"), now_ms);
+                    }
+                }
+                SkillAction::Add(source) => match skills::locate(&source) {
+                    Ok(skills::Source::Local(dir)) => effects.extend(self.skill_landed(skills::install_directory(&dir, &self.skills_dir), None, now_ms)),
+                    // A download takes a while, so it happens elsewhere and comes back to `skill_fetched`.
+                    Ok(skills::Source::Registry(entry)) => {
+                        if self.skill_downloads.iter().any(|d| d == entry.id) {
+                            self.skill_say(Role::Pet, format!("I'm already downloading \"{}\".", entry.name), now_ms);
+                        } else if self.skills_dir.join(entry.id).exists() {
+                            self.skill_say(Role::System, format!("Skill \"{}\" is already installed. Remove it first with: skill remove {}", entry.id, entry.id), now_ms);
+                        } else {
+                            self.skill_downloads.push(entry.id.to_owned());
+                            self.skill_say(Role::Pet, format!("Downloading \"{}\" from {}…", entry.name, entry.repo.trim_end_matches(".git")), now_ms);
+                            effects.push(Effect::FetchSkill(entry.id));
+                        }
+                    }
+                    // A whole GitHub (or other git) repository: every skill in it is installed.
+                    Ok(skills::Source::Repo(url)) => {
+                        if self.skill_downloads.iter().any(|d| d == &url) {
+                            self.skill_say(Role::Pet, format!("I'm already downloading {url}."), now_ms);
+                        } else {
+                            self.skill_downloads.push(url.clone());
+                            self.skill_say(Role::Pet, format!("Downloading skills from {url}…"), now_ms);
+                            effects.push(Effect::FetchRepo(url));
+                        }
+                    }
+                    Err(e) => self.skill_say(Role::System, format!("Could not install that skill: {e}"), now_ms),
+                },
+                SkillAction::Remove(name) => match skills::remove(&name, &self.skills_dir) {
+                    Ok(skill) => {
+                        self.skill_say(Role::Pet, format!("Removed skill \"{}\". Restarting the agent.", skill.name), now_ms);
+                        effects.push(Effect::RestartAgent);
+                    }
+                    Err(e) => self.skill_say(Role::System, e, now_ms),
+                },
+            },
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
                     self.log(Kind::Ask, &text, json!({}), now_ms);
                     if self.activity == Activity::Idle {
                         self.activity = Activity::Thinking;
+                        self.progress.start(now_ms);
+                        self.progress_anchor = self.transcript.len();
+                        self.progress_request = text.clone();
                     }
                     effects.push(Effect::Prompt(text));
                 }
@@ -458,6 +700,21 @@ impl Session {
 
     /// Turns session-only auto-approval on or off. Not saved: it resets when Workmate restarts.
     /// Turning it on also approves whatever is waiting. Hard refusals still apply.
+    /// Auto-approval as it reaches a worker from the main agent: the same rule, applied without
+    /// the announcement. Turning it on answers the worker's waiting approvals; each is returned
+    /// with its summary so the caller can put it on record in the user's journal.
+    pub fn inherit_yolo(&mut self, on: bool) -> (Vec<Effect>, Vec<PendingGate>) {
+        self.policy.yolo = on;
+        if !on {
+            return (Vec::new(), Vec::new());
+        }
+        let gates: Vec<PendingGate> = self.gates.drain(..).collect();
+        if self.activity == Activity::Asking {
+            self.activity = Activity::Thinking;
+        }
+        (gates.iter().map(|g| Effect::AnswerGate { request_id: g.request_id.clone(), allow: true }).collect(), gates)
+    }
+
     pub fn set_yolo(&mut self, on: bool, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
         self.policy.yolo = on;
@@ -511,6 +768,10 @@ impl Session {
         match event {
             PiEvent::AgentStart => {
                 self.activity = Activity::Thinking;
+                if !self.progress.is_active() {
+                    self.progress.start(now_ms);
+                    self.progress_anchor = self.transcript.len();
+                }
                 self.streaming.clear();
             }
             PiEvent::TextDelta(delta) => self.streaming.push_str(&delta),
@@ -532,22 +793,35 @@ impl Session {
                 if self.gates.is_empty() {
                     self.activity = Activity::Working(tool.clone());
                 }
-                if !tool.starts_with("mcp__workmate__") {
-                    self.say(Role::Tool, approval::describe(&tool, &args), now_ms);
-                }
+                self.progress.tool_started(&tool, &approval::describe(&tool, &args), now_ms);
             }
             PiEvent::ToolEnd { tool, is_error, output, .. } => {
                 if self.gates.is_empty() {
                     self.activity = Activity::Thinking;
                 }
-                if is_error && !tool.starts_with("mcp__workmate__") {
-                    let first = output.lines().next().unwrap_or("").trim();
-                    let first: String = first.chars().take(140).collect();
-                    self.say(Role::Tool, format!("{tool} did not complete{}", if first.is_empty() { String::new() } else { format!(": {first}") }), now_ms);
-                }
+                self.progress.tool_finished(&tool, is_error, &output, now_ms);
             }
-            PiEvent::Settled { .. } => {
+            PiEvent::Settled { aborted } => {
                 effects.extend(self.deny_all_gates(now_ms));
+                if std::mem::take(&mut self.restart_when_idle) {
+                    effects.push(Effect::RestartAgent);
+                }
+                let summary = self.progress.finish(now_ms, aborted);
+                if let Some(text) = summary {
+                    // The counts go in at once. A sentence from the summary model replaces them
+                    // when it arrives, if it does: one call is its own summary, and "off" means off.
+                    if let Some(model) = self.summary_model().filter(|_| self.progress.steps().len() >= 2) {
+                        effects.push(Effect::Summarise {
+                            model,
+                            system: crate::progress::SUMMARY_SYSTEM,
+                            prompt: crate::progress::summary_prompt(&self.progress_request, self.progress.steps()),
+                            target: SummaryFor::Line(text.clone()),
+                        });
+                    }
+                    self.say_at(self.progress_anchor, Role::Tool, text, now_ms);
+                }
+                self.progress.reset();
+                self.progress_request.clear();
                 self.activity = Activity::Idle;
                 self.streaming.clear();
             }
@@ -573,6 +847,11 @@ impl Session {
                     }
                 }
             }
+            PiEvent::SessionState { session_file, .. } => {
+                if let Some(file) = session_file.filter(|f| !f.trim().is_empty()) {
+                    self.pi_session = Some(file);
+                }
+            }
             PiEvent::Notify { message, .. } => self.say(Role::System, message, now_ms),
             PiEvent::CommandFailed { command, error } => {
                 if command == "prompt" {
@@ -583,6 +862,7 @@ impl Session {
             PiEvent::Diagnostic(_) => {}
             PiEvent::Exited(code) => {
                 self.gates.clear();
+                self.progress.reset();
                 self.activity = Activity::Idle;
                 self.streaming.clear();
                 let code = code.map(|c| format!(" (exit code {c})")).unwrap_or_default();
@@ -592,11 +872,158 @@ impl Session {
         effects
     }
 
+    /// Says how a skill action went, in the transcript and on the Skills tab.
+    fn skill_say(&mut self, role: Role, text: impl Into<String>, now_ms: i64) {
+        let text = text.into();
+        self.skill_note = text.clone();
+        self.say(role, text, now_ms);
+    }
+
+    /// A skill has been copied in, or could not be. `shown` is the registry's name for it.
+    fn skill_landed(&mut self, result: Result<skills::Skill, String>, shown: Option<&str>, now_ms: i64) -> Vec<Effect> {
+        match result {
+            Ok(skill) => {
+                let name = shown.unwrap_or(&skill.name);
+                // Work in hand is not thrown away for this: the skill loads once it is done.
+                if self.is_busy() {
+                    self.restart_when_idle = true;
+                    self.skill_say(Role::Pet, format!("Installed skill \"{name}\". I'll load it as soon as I finish what I'm doing."), now_ms);
+                    vec![]
+                } else {
+                    self.skill_say(Role::Pet, format!("Installed skill \"{name}\": {}. Restarting the agent to load it.", skill.description), now_ms);
+                    vec![Effect::RestartAgent]
+                }
+            }
+            Err(e) => {
+                self.skill_say(Role::System, format!("Could not install that skill: {e}"), now_ms);
+                vec![]
+            }
+        }
+    }
+
+    /// The download asked for by [`Effect::FetchSkill`] has ended: with the folder the skill is
+    /// in, or with why it failed.
+    pub fn skill_fetched(&mut self, id: &str, downloaded: Result<&std::path::Path, String>, now_ms: i64) -> Vec<Effect> {
+        self.skill_downloads.retain(|d| d != id);
+        let shown = skills::find_registry(id).map(|entry| entry.name);
+        let result = downloaded.and_then(|dir| skills::install_directory(dir, &self.skills_dir));
+        self.skill_landed(result, shown, now_ms)
+    }
+
+    /// A repository download asked for by [`Effect::FetchRepo`] has ended: with the folder the
+    /// repository was cloned into, or with why it failed. Installs every skill it holds.
+    pub fn repo_fetched(&mut self, url: &str, downloaded: Result<&std::path::Path, String>, now_ms: i64) -> Vec<Effect> {
+        self.skill_downloads.retain(|d| d != url);
+        let root = match downloaded {
+            Ok(root) => root,
+            Err(e) => {
+                self.skill_say(Role::System, format!("Could not install skills from {url}: {e}"), now_ms);
+                return Vec::new();
+            }
+        };
+        let results = match skills::install_repo(root, &self.skills_dir) {
+            Ok(results) => results,
+            Err(e) => {
+                self.skill_say(Role::System, e, now_ms);
+                return Vec::new();
+            }
+        };
+        let mut installed = Vec::new();
+        let mut problems = Vec::new();
+        for result in results {
+            match result {
+                Ok(skill) => installed.push(skill.name),
+                Err(e) => problems.push(e),
+            }
+        }
+        let mut parts = Vec::new();
+        if !installed.is_empty() {
+            parts.push(format!("Installed {} skill{}: {}.", installed.len(), if installed.len() == 1 { "" } else { "s" }, installed.join(", ")));
+        }
+        if !problems.is_empty() {
+            parts.push(format!("Skipped: {}", problems.join("; ")));
+        }
+        let text = parts.join(" ");
+        if installed.is_empty() {
+            self.skill_say(Role::System, text, now_ms);
+            Vec::new()
+        } else if self.is_busy() {
+            self.restart_when_idle = true;
+            self.skill_say(Role::Pet, format!("{text} I'll load {} as soon as I finish what I'm doing.", if installed.len() == 1 { "it" } else { "them" }), now_ms);
+            Vec::new()
+        } else {
+            self.skill_say(Role::Pet, format!("{text} Restarting the agent to load {}.", if installed.len() == 1 { "it" } else { "them" }), now_ms);
+            vec![Effect::RestartAgent]
+        }
+    }
+
+    /// The model that writes summaries, or `None` when they are off.
+    fn summary_model(&self) -> Option<String> {
+        let model = self.settings.summary_model.trim();
+        (!model.eq_ignore_ascii_case("off")).then(|| if model.is_empty() { self.settings.model.trim().to_owned() } else { model.to_owned() })
+    }
+
+    /// The summary model's answer, or `None` when it could not be asked. For a running turn the
+    /// sentence is shown above the live counts; for a finished one it goes in front of its
+    /// counts line. Returns whether anything on screen changed.
+    pub fn summary_answered(&mut self, target: &SummaryFor, reply: Option<&str>) -> bool {
+        let sentence = reply.and_then(crate::progress::clean_summary);
+        match target {
+            SummaryFor::Live(turn) => self.progress.answered(*turn, sentence),
+            SummaryFor::Line(line) => {
+                let Some(summary) = sentence else { return false };
+                let Some(found) = self.transcript.iter_mut().rev().find(|l| l.role == Role::Tool && l.text == *line) else { return false };
+                found.text = format!("{summary}\n{line}");
+                true
+            }
+        }
+    }
+
+    /// Sets the model that sums up a turn: empty for the chat model, "off" for none.
+    pub fn set_summary_model(&mut self, model: &str, now_ms: i64) -> Vec<Effect> {
+        let model = model.trim();
+        if model == self.settings.decision_model && !model.is_empty() || self.settings.decision_models.iter().any(|m| m == model) {
+            self.say(Role::Pet, format!("{model} is a decisions model and cannot write a sentence. Pick a chat model."), now_ms);
+            return Vec::new();
+        }
+        self.settings.summary_model = model.to_owned();
+        let said = match model {
+            "" => "I'll sum up my work with the chat model.".to_owned(),
+            "off" => "No summaries: I'll show the plain counts.".to_owned(),
+            other => format!("I'll sum up my work with {other}."),
+        };
+        self.say(Role::Pet, said, now_ms);
+        vec![Effect::SaveSettings]
+    }
+
+    fn say_at(&mut self, index: usize, role: Role, text: String, now_ms: i64) {
+        let index = index.min(self.transcript.len());
+        self.transcript.insert(index, Line { role, text, at: now_ms });
+        if self.transcript.len() > MAX_LINES {
+            let extra = self.transcript.len() - MAX_LINES;
+            self.transcript.drain(..extra);
+        }
+    }
+
     /// Advances timers and picks up requests left by the agent's MCP tools. Returns the effects
     /// and whether anything visible changed.
     pub fn tick(&mut self, now_ms: i64) -> (Vec<Effect>, bool) {
         let mut effects = Vec::new();
         let mut changed = false;
+        if self.progress.heartbeat(now_ms) {
+            changed = true;
+        }
+        // A long turn is summed up as it goes, not only when it ends.
+        if self.summary_model().is_some() && self.progress.due(now_ms) {
+            if let Some(model) = self.summary_model() {
+                effects.push(Effect::Summarise {
+                    model,
+                    system: crate::progress::LIVE_SYSTEM,
+                    prompt: crate::progress::live_prompt(&self.progress_request, self.progress.steps()),
+                    target: SummaryFor::Live(self.progress.turn()),
+                });
+            }
+        }
         match self.pomodoro.tick(now_ms) {
             Some(pomodoro::Event::FocusDone { topic, minutes }) => {
                 self.log(Kind::Focus, &topic, json!({"minutes": minutes, "outcome": "completed"}), now_ms);
@@ -709,6 +1136,17 @@ mod tests {
         assert!(last(&s).starts_with("Today: 1 note(s) · 1 todo(s)\n09:00 API key rotates Friday\n09:00 [x] renew the key"), "{}", last(&s));
         s.submit("yesterday", T0 + 8);
         assert_eq!(last(&s), "Yesterday: Nothing logged yet.");
+    }
+
+    #[test]
+    fn long_replies_are_kept_whole() {
+        let mut s = session();
+        s.submit("explain everything", T0);
+        s.on_agent(PiEvent::AgentStart, T0 + 1);
+        let long = "This is a complete answer. ".repeat(60);
+        s.on_agent(PiEvent::MessageEnd { text: long.clone(), error: None }, T0 + 2);
+        assert_eq!(s.transcript.last().unwrap().text, long.trim(), "a long reply is never cut short");
+        assert!(s.transcript.last().unwrap().text.len() > 1000);
     }
 
     #[test]
@@ -826,6 +1264,104 @@ mod tests {
     }
 
     #[test]
+    fn a_registry_skill_downloads_in_the_background_and_loads_when_the_agent_is_free() {
+        let mut s = session();
+        let root = std::env::temp_dir().join(format!("workmate-skill-fetch-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let downloaded = root.join("dl/pdf");
+        std::fs::create_dir_all(&downloaded).unwrap();
+        std::fs::write(downloaded.join("SKILL.md"), "---\nname: pdf\ndescription: Read and write PDF files.\n---\n").unwrap();
+        s.skills_dir = root.join("installed");
+        // Asking only starts the download: nothing slow happens while the session is held.
+        assert_eq!(s.submit("skill add pdf", T0), vec![Effect::FetchSkill("pdf")]);
+        assert_eq!(s.skill_downloads, ["pdf"]);
+        assert!(s.skill_note.starts_with("Downloading \"PDF\" from https://github.com/anthropics/skills"), "{}", s.skill_note);
+        assert_eq!(s.submit("skill add PDF", T0 + 1), vec![], "a second click does not download twice");
+        // It lands while the agent is at work: installed, and loaded only once the work is done.
+        s.agent = AgentStatus::Ready;
+        s.submit("write the report", T0 + 2);
+        s.on_agent(PiEvent::AgentStart, T0 + 3);
+        assert_eq!(s.skill_fetched("pdf", Ok(&downloaded), T0 + 4), vec![]);
+        assert!(s.skill_downloads.is_empty() && s.skills_dir.join("pdf/SKILL.md").is_file());
+        assert!(s.skill_note.contains("as soon as I finish"), "{}", s.skill_note);
+        assert!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 5).contains(&Effect::RestartAgent));
+        assert!(!s.on_agent(PiEvent::Settled { aborted: false }, T0 + 6).contains(&Effect::RestartAgent), "restarted once");
+        assert_eq!(s.submit("skill add pdf", T0 + 7), vec![], "already installed: no second download");
+        // A failed download says why and leaves nothing pending.
+        assert_eq!(s.submit("skill add docx", T0 + 8), vec![Effect::FetchSkill("docx")]);
+        assert_eq!(s.skill_fetched("docx", Err("no network".into()), T0 + 9), vec![]);
+        assert!(s.skill_downloads.is_empty() && s.skill_note.contains("no network"));
+        // Idle: it loads at once.
+        std::fs::remove_dir_all(s.skills_dir.join("pdf")).unwrap();
+        assert_eq!(s.skill_fetched("pdf", Ok(&downloaded), T0 + 10), vec![Effect::RestartAgent]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+
+    #[test]
+    fn a_github_repo_is_downloaded_in_the_background_and_all_its_skills_installed() {
+        let mut s = session();
+        let root = std::env::temp_dir().join(format!("workmate-repo-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("dl/my-skills");
+        for (id, desc) in [("alpha", "First skill."), ("beta", "Second skill.")] {
+            let dir = repo.join("skills").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {id}\ndescription: {desc}\n---\n")).unwrap();
+        }
+        s.skills_dir = root.join("installed");
+        let url = "https://github.com/me/my-skills";
+        assert_eq!(s.submit(&format!("skill add {url}"), T0), vec![Effect::FetchRepo(url.into())]);
+        assert_eq!(s.skill_downloads, vec![url.to_owned()]);
+        assert!(s.skill_note.contains("Downloading skills from https://github.com/me/my-skills"), "{}", s.skill_note);
+        assert_eq!(s.submit(&format!("skill add {url}"), T0 + 1), vec![], "a second click does not download twice");
+        // It lands while the agent is at work: installed, loaded only once the work is done.
+        s.agent = AgentStatus::Ready;
+        s.submit("write the report", T0 + 2);
+        s.on_agent(PiEvent::AgentStart, T0 + 3);
+        assert_eq!(s.repo_fetched(url, Ok(&repo), T0 + 4), vec![]);
+        assert!(s.skill_downloads.is_empty());
+        assert!(s.skills_dir.join("alpha/SKILL.md").is_file() && s.skills_dir.join("beta/SKILL.md").is_file());
+        assert!(s.skill_note.contains("Installed 2 skills: alpha, beta"), "{}", s.skill_note);
+        assert!(s.skill_note.contains("as soon as I finish"), "{}", s.skill_note);
+        assert!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 5).contains(&Effect::RestartAgent));
+        // Idle: it restarts at once.
+        let single = root.join("dl/one-skill");
+        std::fs::create_dir_all(&single).unwrap();
+        std::fs::write(single.join("SKILL.md"), "---\nname: one-skill\ndescription: Just one.\n---\n").unwrap();
+        let one = "https://github.com/me/one-skill";
+        assert_eq!(s.submit(&format!("skill add {one}"), T0 + 6), vec![Effect::FetchRepo(one.into())]);
+        assert_eq!(s.repo_fetched(one, Ok(&single), T0 + 7), vec![Effect::RestartAgent]);
+        assert!(s.skills_dir.join("one-skill/SKILL.md").is_file());
+        // A failed download says why and leaves nothing pending.
+        let bad = "https://github.com/me/nope";
+        assert_eq!(s.submit(&format!("skill add {bad}"), T0 + 8), vec![Effect::FetchRepo(bad.into())]);
+        assert_eq!(s.repo_fetched(bad, Err("no network".into()), T0 + 9), vec![]);
+        assert!(s.skill_downloads.is_empty() && s.skill_note.contains("no network"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_sessions_can_be_restored_switched_and_resumed() {
+        let mut s = session();
+        let first_id = s.session_id.clone();
+        s.submit("note: first session note", T0);
+        let saved = s.stored_session(T0 + 10);
+        assert_eq!(saved.id, first_id);
+        assert_eq!(saved.title, "note: first session note");
+        s.on_agent(PiEvent::SessionState { session_file: Some("/pi/sess-a.jsonl".into()), session_id: Some("a".into()), session_name: None }, T0 + 20);
+        assert_eq!(s.pi_session.as_deref(), Some("/pi/sess-a.jsonl"));
+        s.start_new_session(T0 + 100);
+        assert_ne!(s.session_id, first_id);
+        assert!(s.transcript.is_empty());
+        assert_eq!(s.pi_session, None, "a new session has no agent context yet");
+        s.restore_session(&saved, T0 + 200);
+        assert_eq!(s.session_id, first_id);
+        assert_eq!(s.transcript.len(), 2, "the old conversation is back");
+        assert_eq!(s.pi_session, None, "as saved before the agent reported its session file");
+    }
+
+    #[test]
     fn yolo_mode_approves_this_session_only_and_clears_pending_gates() {
         let mut s = session();
         s.submit("do the thing", T0);
@@ -855,6 +1391,167 @@ mod tests {
         assert_eq!(s.on_agent(after, T0 + 5).len(), 1);
         assert_eq!(s.gates.len(), 1, "asks again once yolo is off");
         assert_eq!(s.policy.yolo, false);
+    }
+
+    #[test]
+    fn skills_can_be_installed_listed_and_removed_from_the_quest_bar() {
+        let mut s = session();
+        let root = std::env::temp_dir().join(format!("workmate-skill-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("programming");
+        std::fs::create_dir_all(src.join("scripts")).unwrap();
+        std::fs::write(src.join("SKILL.md"), "---\nname: programming\ndescription: Practical coding workflow.\n---\n\n# Programming\n").unwrap();
+        std::fs::write(src.join("scripts/check.sh"), "cargo test\n").unwrap();
+        s.skills_dir = root.join("installed");
+        let effects = s.submit(&format!("skill add {}", src.display()), T0);
+        assert_eq!(effects, vec![Effect::RestartAgent]);
+        assert!(s.skills_dir.join("programming/SKILL.md").is_file());
+        assert!(last(&s).contains("Installed skill \"programming\""));
+        s.submit("skills", T0 + 1);
+        assert!(last(&s).contains("programming — Practical coding workflow. (workmate)"), "{}", last(&s));
+        assert_eq!(s.submit("skill remove programming", T0 + 2), vec![Effect::RestartAgent]);
+        assert!(!s.skills_dir.join("programming").exists());
+        assert!(last(&s).contains("Removed skill \"programming\""));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn tool_steps_collapse_into_one_live_line_and_one_summary_line() {
+        let mut s = session();
+        assert_eq!(s.submit("fix the build", T0), vec![Effect::Prompt("fix the build".into())]);
+        s.on_agent(PiEvent::AgentStart, T0 + 100);
+        let before = s.transcript.len();
+        s.on_agent(PiEvent::ToolStart { id: "t1".into(), tool: "bash".into(), args: json!({"command": "cargo test"}) }, T0 + 1_000);
+        assert_eq!(s.transcript.len(), before, "tool starts do not add transcript lines");
+        assert_eq!(s.progress.live_line(), Some("Running bash: cargo test · 1 command · 1s"), "what is running stays visible");
+        let (_, changed) = s.tick(T0 + 3_000);
+        assert!(changed, "the heartbeat redraws the live line");
+        assert_eq!(s.progress.live_line(), Some("Running bash: cargo test · 1 command · 3s"));
+        s.on_agent(PiEvent::ToolEnd { id: "t1".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 3_500);
+        s.on_agent(PiEvent::ToolStart { id: "t2".into(), tool: "read".into(), args: json!({"path": "src/main.rs"}) }, T0 + 3_600);
+        s.on_agent(PiEvent::ToolEnd { id: "t2".into(), tool: "read".into(), is_error: true, output: "missing file".into() }, T0 + 3_700);
+        assert_eq!(s.transcript.len(), before, "tool ends do not add transcript lines either");
+        assert_eq!(s.progress.live_line(), Some("Working · 1 command, 1 file lookup, 1 failed · 3s"));
+        s.on_agent(PiEvent::MessageEnd { text: "I fixed it.".into(), error: None }, T0 + 4_000);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 4_100);
+        assert_eq!(s.progress.live_line(), None);
+        assert_eq!(s.activity, Activity::Idle);
+        let roles: Vec<Role> = s.transcript.iter().map(|l| l.role).collect();
+        assert_eq!(roles, vec![Role::User, Role::Tool, Role::Pet], "one summary line, placed before the final reply");
+        assert!(!s.transcript[1].text.contains('\n'));
+        assert_eq!(s.transcript[1].text, "Done in 4s · 1 command, 1 file lookup, 1 failed · last error: missing file");
+        assert_eq!(s.transcript[2].text, "I fixed it.");
+        // A normal answer with no tools stays clean: no summary line.
+        s.submit("hello", T0 + 10_000);
+        s.on_agent(PiEvent::AgentStart, T0 + 10_100);
+        s.on_agent(PiEvent::MessageEnd { text: "Hi.".into(), error: None }, T0 + 10_200);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 10_300);
+        assert_eq!(s.transcript.iter().filter(|l| l.role == Role::Tool).count(), 1, "still only the earlier summary");
+        assert_eq!(s.transcript.last().map(|l| l.text.as_str()), Some("Hi."));
+    }
+
+    #[test]
+    fn a_model_sums_up_a_turn_of_several_steps() {
+        let turn = |s: &mut Session, steps: usize| -> Vec<Effect> {
+            s.submit("fix the build", T0);
+            s.on_agent(PiEvent::AgentStart, T0 + 100);
+            for i in 0..steps {
+                s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: "bash".into(), args: json!({"command": format!("cargo test --step {i}")}) }, T0 + 200);
+                s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 300);
+            }
+            s.on_agent(PiEvent::MessageEnd { text: "Fixed.".into(), error: None }, T0 + 400);
+            s.on_agent(PiEvent::Settled { aborted: false }, T0 + 500)
+        };
+        let mut s = session();
+        s.agent = AgentStatus::Ready;
+        s.settings.model = "deepseek/chat".into();
+        // Several steps: the counts appear at once and the chat model is asked for a sentence.
+        let effects = turn(&mut s, 3);
+        let Some(Effect::Summarise { model, prompt, target, .. }) = effects.iter().find(|e| matches!(e, Effect::Summarise { .. })) else { panic!("{effects:?}") };
+        let SummaryFor::Line(line) = target else { panic!("{target:?}") };
+        assert_eq!((model.as_str(), line.as_str()), ("deepseek/chat", "Done in 0s · 3 commands"));
+        assert!(prompt.contains("The person asked: fix the build") && prompt.contains("3. bash: cargo test --step 2"));
+        assert!(s.transcript.iter().any(|l| l.text == *line));
+        // The sentence goes in front of the counts; a second answer finds nothing left to change.
+        assert!(s.summary_answered(target, Some(" \"Ran the tests three times until they passed.\" ")));
+        assert!(s.transcript.iter().any(|l| l.role == Role::Tool && l.text == "Ran the tests three times until they passed.\nDone in 0s · 3 commands"));
+        assert!(!s.summary_answered(target, Some("Again.")));
+        assert!(!s.summary_answered(target, None));
+        assert!(!s.summary_answered(&SummaryFor::Line("Done in 9s · 1 command".into()), Some("For a line that never was.")));
+        // One step is its own summary.
+        assert!(!turn(&mut s, 1).iter().any(|e| matches!(e, Effect::Summarise { .. })));
+        // Its own model, by part of a saved name; then off.
+        s.settings.models = vec!["deepseek/chat".into(), "openai/gpt-nano".into()];
+        assert_eq!(s.submit("summarizer nano", T0), vec![Effect::SaveSettings]);
+        let effects = turn(&mut s, 2);
+        assert!(matches!(effects.iter().find(|e| matches!(e, Effect::Summarise { .. })), Some(Effect::Summarise { model, .. }) if model == "openai/gpt-nano"));
+        assert_eq!(s.submit("summarizer off", T0), vec![Effect::SaveSettings]);
+        assert!(!turn(&mut s, 4).iter().any(|e| matches!(e, Effect::Summarise { .. })));
+        assert_eq!(s.submit("summarizer default", T0), vec![Effect::SaveSettings]);
+        assert_eq!(s.settings.summary_model, "");
+        // A decisions model cannot write one.
+        s.settings.decision_models = vec!["typesafe/jev-1.14".into()];
+        assert_eq!(s.submit("summarizer typesafe/jev-1.14", T0), vec![]);
+        assert_eq!(s.settings.summary_model, "");
+    }
+
+    #[test]
+    fn a_long_turn_is_summed_up_while_it_runs() {
+        use crate::progress::LIVE_EVERY_MS;
+        let mut s = session();
+        s.agent = AgentStatus::Ready;
+        s.settings.model = "deepseek/chat".into();
+        s.submit("export the video", T0);
+        s.on_agent(PiEvent::AgentStart, T0 + 100);
+        for i in 0..3 {
+            s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: "bash".into(), args: json!({"command": format!("step {i}")}) }, T0 + 1_000);
+            s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 1_100);
+        }
+        assert!(!s.tick(T0 + 2_000).0.iter().any(|e| matches!(e, Effect::Summarise { .. })), "too soon");
+        let (effects, _) = s.tick(T0 + LIVE_EVERY_MS);
+        let Some(Effect::Summarise { model, system, prompt, target }) = effects.iter().find(|e| matches!(e, Effect::Summarise { .. })) else { panic!("{effects:?}") };
+        assert_eq!(model, "deepseek/chat");
+        assert!(system.contains("progress updates") && prompt.contains("still working") && prompt.contains("3. bash: step 2"));
+        assert!(matches!(target, SummaryFor::Live(_)));
+        assert!(!s.tick(T0 + LIVE_EVERY_MS + 1_000).0.iter().any(|e| matches!(e, Effect::Summarise { .. })), "one question at a time");
+        // The sentence shows while the turn runs, and goes when it ends.
+        assert!(s.summary_answered(target, Some("Preparing the export.")));
+        assert_eq!(s.progress.live_note(), Some("Preparing the export."));
+        s.on_agent(PiEvent::MessageEnd { text: "Exported.".into(), error: None }, T0 + 30_000);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 30_100);
+        assert_eq!(s.progress.live_note(), None);
+        assert!(!s.summary_answered(target, Some("Late.")), "a late answer does not touch the next turn");
+        // Off means no questions at all.
+        s.settings.summary_model = "off".into();
+        s.submit("again", T0 + 40_000);
+        s.on_agent(PiEvent::AgentStart, T0 + 40_100);
+        for i in 0..5 {
+            s.on_agent(PiEvent::ToolStart { id: format!("u{i}"), tool: "bash".into(), args: json!({"command": "x"}) }, T0 + 41_000);
+        }
+        assert!(!s.tick(T0 + 90_000).0.iter().any(|e| matches!(e, Effect::Summarise { .. })));
+    }
+
+    #[test]
+    fn the_summary_stays_under_its_request_when_old_lines_fall_off() {
+        let mut s = session();
+        s.agent = AgentStatus::Ready;
+        for i in 0..MAX_LINES {
+            s.note(format!("earlier line {i}"), T0);
+        }
+        s.submit("tidy the repo", T0);
+        s.on_agent(PiEvent::AgentStart, T0 + 100);
+        s.on_agent(PiEvent::ToolStart { id: "t1".into(), tool: "bash".into(), args: json!({"command": "ls"}) }, T0 + 200);
+        s.on_agent(PiEvent::ToolEnd { id: "t1".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 300);
+        // Lines added during the turn push old ones off the front of a full transcript.
+        for i in 0..5 {
+            s.note(format!("note during the turn {i}"), T0 + 400);
+        }
+        s.on_agent(PiEvent::MessageEnd { text: "Tidied.".into(), error: None }, T0 + 500);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 600);
+        assert_eq!(s.transcript.len(), MAX_LINES);
+        let ask = s.transcript.iter().position(|l| l.role == Role::User && l.text == "tidy the repo").expect("the request is still there");
+        assert_eq!((s.transcript[ask + 1].role, s.transcript[ask + 1].text.as_str()), (Role::Tool, "Done in 0s · 1 command"));
+        assert_eq!(s.transcript.last().map(|l| l.text.as_str()), Some("Tidied."));
     }
 
     #[test]

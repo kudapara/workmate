@@ -508,6 +508,79 @@ pub fn render(id: &str, pose: Pose, frame: usize, facing_left: bool) -> Vec<u8> 
     c.rgba(facing_left)
 }
 
+/// Encodes RGBA pixels as a PNG file, enlarged `scale` times with hard pixel edges. The image
+/// data is stored uncompressed: sprites are tiny, and this needs no library.
+pub fn png(rgba: &[u8], width: usize, height: usize, scale: usize) -> Vec<u8> {
+    let scale = scale.max(1);
+    let (w, h) = (width * scale, height * scale);
+    let mut raw = Vec::with_capacity(h * (w * 4 + 1));
+    for y in 0..h {
+        raw.push(0); // no row filter
+        let row = &rgba[(y / scale) * width * 4..][..width * 4];
+        for x in 0..w {
+            raw.extend_from_slice(&row[(x / scale) * 4..][..4]);
+        }
+    }
+    // zlib wrapper around stored deflate blocks, then its Adler-32 checksum.
+    let mut data = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65_535).peekable();
+    while let Some(block) = blocks.next() {
+        data.push(u8::from(blocks.peek().is_none()));
+        data.extend((block.len() as u16).to_le_bytes());
+        data.extend((!(block.len() as u16)).to_le_bytes());
+        data.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    data.extend(((b << 16) | a).to_be_bytes());
+
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+        out.extend((body.len() as u32).to_be_bytes());
+        let mut tagged = kind.to_vec();
+        tagged.extend_from_slice(body);
+        out.extend_from_slice(&tagged);
+        out.extend(crc(&tagged).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend((w as u32).to_be_bytes());
+    header.extend((h as u32).to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]); // 8 bits a channel, RGBA
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &data);
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// Writes every pet in every pose and frame to `dir` as PNG files named
+/// `{id}-{pose}-{frame}.png`, facing right, on a transparent background.
+pub fn export(dir: &std::path::Path, scale: usize) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    let mut written = 0;
+    for totem in crate::totems::TOTEMS {
+        for (pose, name) in [(Pose::Stand, "stand"), (Pose::Walk, "walk"), (Pose::Sleep, "sleep")] {
+            for frame in 0..pose.frames() {
+                std::fs::write(dir.join(format!("{}-{name}-{frame}.png", totem.id)), png(&render(totem.id, pose, frame, false), W, H, scale))?;
+                written += 1;
+            }
+        }
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

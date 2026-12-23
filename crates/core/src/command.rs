@@ -24,13 +24,30 @@ pub enum Command {
     Cancel,
     /// Show the agent's model (`None`) or switch to one by id or by part of a saved name.
     Model(Option<String>),
+    /// Show (`None`) or set the summary model; `Some("")` means the chat model, `Some("off")` none.
+    Summarizer(Option<String>),
     /// Show (`None`) or set the decisions model; `Some("")` turns it off.
     Decider(Option<String>),
     /// Turn session-only auto-approval on or off.
     Yolo(bool),
+    /// List, install or remove Agent Skills for the agent.
+    Skill(SkillAction),
+    /// List previous conversations.
+    Sessions,
+    /// Start a fresh conversation.
+    NewSession,
+    /// Continue a previous conversation by number, id or title.
+    OpenSession(String),
     /// Free-form request for the agent.
     Ask(String),
     Empty,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SkillAction {
+    List,
+    Add(String),
+    Remove(String),
 }
 
 /// Splits `input` into a lowercase first word and the rest, treating `:` after the word as a space.
@@ -86,6 +103,8 @@ pub fn parse(input: &str) -> Command {
         "yolo" | "yolo on" | "auto approve" | "auto-approve" | "auto approve on" | "auto-approve on" => return Command::Yolo(true),
         "yolo off" | "auto approve off" | "auto-approve off" => return Command::Yolo(false),
         "break" | "take a break" => return Command::Break { minutes: DEFAULT_BREAK_MIN },
+        "sessions" | "session" | "session list" | "history" | "previous sessions" => return Command::Sessions,
+        "new session" | "new chat" | "new conversation" => return Command::NewSession,
         _ => {}
     }
     let (head, tail) = head_tail(input);
@@ -113,9 +132,18 @@ pub fn parse(input: &str) -> Command {
         // One word only, so a question that happens to start with "model" still reaches the agent.
         "model" if tail.is_empty() => Command::Model(None),
         "model" if !tail.contains(char::is_whitespace) => Command::Model(Some(tail.to_owned())),
+        "summarizer" | "summariser" if tail.is_empty() => Command::Summarizer(None),
+        "summarizer" | "summariser" if matches!(tail.to_lowercase().as_str(), "default" | "chat" | "same") => Command::Summarizer(Some(String::new())),
+        "summarizer" | "summariser" if matches!(tail.to_lowercase().as_str(), "off" | "none") => Command::Summarizer(Some("off".into())),
+        "summarizer" | "summariser" if !tail.contains(char::is_whitespace) => Command::Summarizer(Some(tail.to_owned())),
         "decider" if tail.is_empty() => Command::Decider(None),
         "decider" if matches!(tail.to_lowercase().as_str(), "off" | "none") => Command::Decider(Some(String::new())),
         "decider" if !tail.contains(char::is_whitespace) => Command::Decider(Some(tail.to_owned())),
+        "skills" | "skill" if tail.is_empty() || tail.eq_ignore_ascii_case("list") => Command::Skill(SkillAction::List),
+        "skill" | "skills" if matches!(head_tail(tail).0.as_str(), "add" | "install") && !head_tail(tail).1.is_empty() => Command::Skill(SkillAction::Add(head_tail(tail).1.to_owned())),
+        "skill" | "skills" if matches!(head_tail(tail).0.as_str(), "remove" | "rm" | "uninstall" | "delete") && !head_tail(tail).1.is_empty() => Command::Skill(SkillAction::Remove(head_tail(tail).1.to_owned())),
+        "open" | "resume" | "continue" if matches!(head_tail(tail).0.as_str(), "session" | "conversation" | "chat") && !head_tail(tail).1.is_empty() => Command::OpenSession(head_tail(tail).1.to_owned()),
+        "session" if !tail.is_empty() && !tail.contains(char::is_whitespace) => Command::OpenSession(tail.to_owned()),
         _ => Command::Ask(input.to_owned()),
     }
 }
@@ -125,8 +153,11 @@ pub const HELP: &str = "pomodoro 25 on <topic> · break 5 · stop\n\
 note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
+skills · skill add <folder|name|GitHub URL> · skill remove <name> (Agent Skills the agent loads when useful)\n\
+sessions · open session <number> · new session (previous conversations are saved)\n\
 model · model <name> (show or switch the chat model)\n\
 decider · decider <name> · decider off (the decisions model that finds things on screen)\n\
+summarizer · summarizer <name> · summarizer default · summarizer off (the model that sums up what I did)\n\
 Anything else goes to the agent.";
 
 #[cfg(test)]
@@ -169,6 +200,10 @@ mod tests {
         assert_eq!(parse("cancel"), Command::Cancel);
         assert_eq!(parse("model"), Command::Model(None));
         assert_eq!(parse("decider"), Command::Decider(None));
+        assert_eq!(parse("summarizer"), Command::Summarizer(None));
+        assert_eq!(parse("Summariser default"), Command::Summarizer(Some(String::new())));
+        assert_eq!(parse("summarizer off"), Command::Summarizer(Some("off".into())));
+        assert_eq!(parse("summarizer openai/gpt-nano"), Command::Summarizer(Some("openai/gpt-nano".into())));
         assert_eq!(parse("decider jev"), Command::Decider(Some("jev".into())));
         assert_eq!(parse("Decider off"), Command::Decider(Some(String::new())));
         assert!(matches!(parse("decider models are odd, no?"), Command::Ask(_)));
@@ -176,6 +211,21 @@ mod tests {
         assert_eq!(parse("model the churn data for me"), Command::Ask("model the churn data for me".into()));
         assert_eq!(parse("yolo"), Command::Yolo(true));
         assert_eq!(parse("YOLO off"), Command::Yolo(false));
+        assert_eq!(parse("skills"), Command::Skill(SkillAction::List));
+        assert_eq!(parse("skill list"), Command::Skill(SkillAction::List));
+        assert_eq!(parse("skill add ~/.agents/skills/hyperframes"), Command::Skill(SkillAction::Add("~/.agents/skills/hyperframes".into())));
+        assert_eq!(parse("skill install code-review"), Command::Skill(SkillAction::Add("code-review".into())));
+        assert_eq!(parse("skill remove code-review"), Command::Skill(SkillAction::Remove("code-review".into())));
+        assert_eq!(parse("skill add https://github.com/badlogic/pi-skills"), Command::Skill(SkillAction::Add("https://github.com/badlogic/pi-skills".into())));
+        assert_eq!(parse("sessions"), Command::Sessions);
+        assert_eq!(parse("session list"), Command::Sessions);
+        assert_eq!(parse("history"), Command::Sessions);
+        assert_eq!(parse("new session"), Command::NewSession);
+        assert_eq!(parse("new chat"), Command::NewSession);
+        assert_eq!(parse("open session 2"), Command::OpenSession("2".into()));
+        assert_eq!(parse("resume session abc-123"), Command::OpenSession("abc-123".into()));
+        assert_eq!(parse("session abc-123"), Command::OpenSession("abc-123".into()));
+        assert_eq!(parse("open session"), Command::Ask("open session".into()), "no query: ask the agent instead");
         assert_eq!(parse("yolo is a silly word"), Command::Ask("yolo is a silly word".into()));
         assert_eq!(parse("break"), Command::Break { minutes: 5 });
         assert_eq!(parse("break 10"), Command::Break { minutes: 10 });

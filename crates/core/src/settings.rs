@@ -16,6 +16,9 @@ pub struct Settings {
     pub model: String,
     /// Models kept for quick switching (`model <name>` or a press in Setup).
     pub models: Vec<String>,
+    /// The model that writes the one-sentence summary of a turn's tool calls. Empty uses the chat
+    /// model; "off" leaves the plain counts.
+    pub summary_model: String,
     /// The decisions model: not a chat model, used only through OpenRouter's decisions endpoint to
     /// find things on screen and answer yes/no questions about it. Empty turns that off.
     pub decision_model: String,
@@ -41,6 +44,12 @@ pub struct Settings {
     pub roam: bool,
     /// Where the pet was last left, as fractions of the screen's free width and height.
     pub pet_at: Option<[f32; 2]>,
+    /// How many delegated worker agents may run at the same time. At least 1.
+    pub max_children: u32,
+    /// How deep delegation may nest: 1 means children cannot delegate further.
+    pub max_depth: u32,
+    /// Model for delegated workers; empty uses the main model.
+    pub child_model: String,
 }
 
 impl Default for Settings {
@@ -50,6 +59,7 @@ impl Default for Settings {
             provider: String::new(),
             model: String::new(),
             models: Vec::new(),
+            summary_model: String::new(),
             decision_model: String::new(),
             decision_models: Vec::new(),
             always_allow: vec!["git status".into(), "git log".into(), "git diff".into(), "pwd".into(), "date".into()],
@@ -63,6 +73,9 @@ impl Default for Settings {
             computer_use: false,
             roam: true,
             pet_at: None,
+            max_children: 3,
+            max_depth: 1,
+            child_model: String::new(),
         }
     }
 }

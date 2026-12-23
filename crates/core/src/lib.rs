@@ -13,14 +13,18 @@
 pub mod approval;
 pub mod command;
 pub mod decisions;
+pub mod delegation;
 pub mod journal;
 pub mod mcp;
 pub mod paths;
 pub mod pi;
 pub mod pomodoro;
+pub mod progress;
 pub mod roam;
 pub mod session;
+pub mod sessions;
 pub mod settings;
+pub mod skills;
 pub mod voice;
 
 /// Milliseconds since the Unix epoch.

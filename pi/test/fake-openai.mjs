@@ -4,6 +4,8 @@
 // Default: the first chat completion asks to run one bash command (taken from FAKE_COMMAND); once
 // the conversation contains a tool result, it answers with plain text.
 //
+// FAKE_MODE=text: it answers every request with FAKE_REPLY and logs the messages it was sent.
+//
 // FAKE_MODE=computer: it asks for the window list, then for the state of the first window in
 // that list, then answers with plain text. Each request is summarised as one JSON line in
 // FAKE_LOG: the tools declared, and how many images the conversation carried.
@@ -60,6 +62,12 @@ const server = http.createServer((req, res) => {
 		if (log) {
 			const tools = (request.tools ?? []).map((t) => t.function?.name);
 			fs.appendFileSync(log, `${JSON.stringify({ tools, images: images(messages), toolResults: messages.filter((m) => m.role === "tool").length })}\n`);
+		}
+		if (mode === "text") {
+			// Answers every request with FAKE_REPLY, and logs what it was asked.
+			if (log) fs.appendFileSync(log, `${JSON.stringify({ asked: messages.map((m) => ({ role: m.role, text: text(m.content) })) })}\n`);
+			sse(res, [chunk({ role: "assistant", content: process.env.FAKE_REPLY ?? "Done." }), chunk({}, "stop")]);
+			return;
 		}
 		if (mode === "computer") {
 			const call = computerStep(messages);

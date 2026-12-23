@@ -51,7 +51,160 @@ pub fn tools() -> Value {
             &[],
         ),
         tool("pomodoro_stop", "Stop the running focus timer.", json!({}), &[]),
+        tool(
+            "delegate_task",
+            "Delegate focused work to separate worker agents. Each worker gets a fresh conversation with the same tools and its own approvals; only its final report and a runtime receipt come back. Include everything the worker needs in goal and context, since it cannot see this conversation and cannot ask the user questions. Pass tasks to run several workers in parallel. Workers share this computer's one screen, mouse and keyboard: never give tasks that control apps on screen to more than one worker at a time.",
+            json!({
+                "goal": {"type": "string", "description": "What the worker should accomplish. Required unless tasks is given."},
+                "context": {"type": "string", "description": "Everything the worker needs: paths, errors, findings, constraints."},
+                "role": {"type": "string", "description": "Optional short role label, e.g. researcher, reviewer, coder."},
+                "tasks": {
+                    "type": "array",
+                    "description": "Run several independent tasks in parallel instead of one goal.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "goal": {"type": "string"},
+                            "context": {"type": "string"},
+                            "role": {"type": "string"}
+                        },
+                        "required": ["goal"]
+                    }
+                },
+                "worktree": {"type": "boolean", "description": "Give each worker its own git worktree when the working folder is a git repository, so parallel writers do not collide."},
+                "timeout_seconds": {"type": "integer", "description": "How long to wait for results (default 900, max 3600)."}
+            }),
+            &[],
+        ),
     ])
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// Default and maximum time `delegate_task` waits for the app to run the workers.
+pub const DELEGATION_TIMEOUT_SECS: u64 = 900;
+pub const MAX_DELEGATION_TIMEOUT_SECS: u64 = 3600;
+
+/// Who is calling `delegate_task` and what the limits are, read from the agent's environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateEnv {
+    pub parent: String,
+    pub depth: usize,
+    pub max_depth: usize,
+    pub max_children: usize,
+}
+
+impl DelegateEnv {
+    pub fn from_env() -> DelegateEnv {
+        DelegateEnv {
+            parent: std::env::var("WORKMATE_AGENT_SESSION").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "primary".to_owned()),
+            depth: env_usize("WORKMATE_AGENT_DEPTH", 0),
+            max_depth: env_usize("WORKMATE_MAX_DEPTH", 1).max(1),
+            max_children: env_usize("WORKMATE_MAX_CHILDREN", 3).max(1),
+        }
+    }
+}
+
+/// Runs the `delegate_task` tool: asks the app to start workers through the shared journal, then
+/// waits for each to finish and returns its final report and receipt.
+fn delegate_task(journal: &Journal, args: &Value, now_ms: i64) -> Result<String, String> {
+    delegate_task_with(journal, args, now_ms, &DelegateEnv::from_env())
+}
+
+fn delegate_task_with(journal: &Journal, args: &Value, now_ms: i64, env: &DelegateEnv) -> Result<String, String> {
+    let depth = env.depth;
+    let max_depth = env.max_depth.max(1);
+    if depth >= max_depth {
+        return Err(format!(
+            "Delegation depth limit reached (this agent is at depth {depth} and the limit is {max_depth}). Do this task yourself, or report back to the parent agent."
+        ));
+    }
+    let parent = env.parent.clone();
+    let max_children = env.max_children.max(1);
+    let worktree = args.get("worktree").and_then(Value::as_bool).unwrap_or(false);
+
+    let mut tasks: Vec<(String, String, String)> = Vec::new();
+    if let Some(list) = args.get("tasks").and_then(Value::as_array) {
+        for item in list {
+            let goal = item.get("goal").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if goal.is_empty() {
+                return Err("every task in tasks needs a non-empty goal".into());
+            }
+            let context = item.get("context").and_then(Value::as_str).unwrap_or("").trim();
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("").trim();
+            tasks.push((goal.to_owned(), context.to_owned(), role.to_owned()));
+        }
+    }
+    if tasks.is_empty() {
+        let goal = args.get("goal").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if goal.is_empty() {
+            return Err("goal is required (or pass a tasks array)".into());
+        }
+        let context = args.get("context").and_then(Value::as_str).unwrap_or("").trim();
+        let role = args.get("role").and_then(Value::as_str).unwrap_or("").trim();
+        tasks.push((goal.to_owned(), context.to_owned(), role.to_owned()));
+    }
+    let active = journal.active_delegations().map_err(|e| e.to_string())?;
+    if active + tasks.len() > max_children {
+        return Err(format!(
+            "Too many subagents: {active} already requested or running and {} asked for, but the limit is {max_children}. Wait for some to finish, or ask for fewer tasks.",
+            tasks.len()
+        ));
+    }
+    let mut ids = Vec::with_capacity(tasks.len());
+    for (goal, context, role) in &tasks {
+        ids.push(journal.add_delegation(&parent, goal, context, role, worktree, now_ms).map_err(|e| e.to_string())?);
+    }
+    let timeout_secs = args
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(DELEGATION_TIMEOUT_SECS)
+        .clamp(5, MAX_DELEGATION_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut results: Vec<Option<crate::journal::Delegation>> = vec![None; ids.len()];
+    loop {
+        let mut done = 0;
+        for (i, id) in ids.iter().enumerate() {
+            if results[i].is_some() {
+                done += 1;
+                continue;
+            }
+            if let Some(d) = journal.get_delegation(id).map_err(|e| e.to_string())? {
+                if matches!(d.status.as_str(), "done" | "failed" | "cancelled") {
+                    results[i] = Some(d);
+                    done += 1;
+                }
+            }
+        }
+        if done == ids.len() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("Timed out after {timeout_secs}s waiting for {} delegated task(s). They may still be running; check Workmate's Agents tab.", ids.len() - done));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let total = results.len();
+    let mut out = String::new();
+    for (i, d) in results.into_iter().enumerate() {
+        let Some(d) = d else { continue };
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&crate::delegation::result_text(
+            if total > 1 { Some((i + 1, total)) } else { None },
+            &d.role,
+            &d.goal,
+            &d.status,
+            &d.result,
+            &d.error,
+            &d.receipt,
+            d.worktree.as_deref(),
+        ));
+    }
+    Ok(out)
 }
 
 fn line(entry: &Entry) -> String {
@@ -119,6 +272,7 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
             journal.push_request("pomodoro_stop", json!({}), now_ms).map_err(fail)?;
             Ok("Stopping the timer.".into())
         }
+        "delegate_task" => delegate_task(journal, args, now_ms),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -190,7 +344,7 @@ mod tests {
         assert_eq!(handle(&j, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), 0), None);
         let list = handle(&j, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 0).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["journal_search", "journal_recent", "journal_add", "todo_done", "pomodoro_start", "pomodoro_stop"]);
+        assert_eq!(names, ["journal_search", "journal_recent", "journal_add", "todo_done", "pomodoro_start", "pomodoro_stop", "delegate_task"]);
         let unknown = handle(&j, &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}), 0).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
     }
@@ -228,6 +382,85 @@ mod tests {
         let requests = j.take_requests().unwrap();
         assert_eq!(requests[0].payload, json!({"minutes": 180, "topic": "deep work"}));
         assert_eq!(requests[1].action, "pomodoro_stop");
+    }
+
+    #[test]
+    fn delegate_task_checks_goal_depth_and_limit_before_asking_the_app() {
+        let db = std::env::temp_dir().join(format!("workmate-mcp-depth-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let j = Journal::open(&db).unwrap();
+        let open = |depth, max_depth, max_children| DelegateEnv { parent: "parent-1".into(), depth, max_depth, max_children };
+        // Empty goal is refused without creating anything.
+        assert!(delegate_task_with(&j, &json!({}), 1, &open(0, 1, 3)).unwrap_err().contains("goal is required"));
+        assert!(delegate_task_with(&j, &json!({"tasks": [{"context": "x"}]}), 1, &open(0, 1, 3)).unwrap_err().contains("non-empty goal"));
+        // At/over the depth limit, a worker cannot delegate further.
+        let refused = delegate_task_with(&j, &json!({"goal": "do it"}), 1, &open(1, 1, 3)).unwrap_err();
+        assert!(refused.contains("depth limit"), "{refused}");
+        assert!(j.requested_delegations().unwrap().is_empty());
+        // The concurrency limit is enforced explicitly, never by silently dropping tasks.
+        j.add_delegation("p", "already running", "", "", false, 1).unwrap();
+        j.add_delegation("p", "already running too", "", "", false, 2).unwrap();
+        let too_many = delegate_task_with(&j, &json!({"goal": "do it"}), 3, &open(0, 1, 2)).unwrap_err();
+        assert!(too_many.contains("Too many subagents"), "{too_many}");
+        assert_eq!(j.requested_delegations().unwrap().len(), 2, "nothing was added");
+        // A raised depth limit lets a child ask for nested work, recorded under its own session id.
+        let worker_db = db.clone();
+        let handle = std::thread::spawn(move || {
+            let worker = Journal::open(&worker_db).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if let Some(d) = worker.requested_delegations().unwrap().into_iter().find(|d| d.parent_id == "child-a") {
+                    worker.finish_delegation(&d.id, "done", "Nested done.", "", "", None, 5).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("nested request never arrived");
+        });
+        let out = delegate_task_with(&j, &json!({"goal": "nested"}), 4, &DelegateEnv { parent: "child-a".into(), depth: 1, max_depth: 2, max_children: 3 }).unwrap();
+        handle.join().unwrap();
+        assert!(out.contains("Nested done."), "{out}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn delegate_task_returns_the_workers_report_and_receipt() {
+        use crate::delegation::{receipt, result_text};
+        let db = std::env::temp_dir().join(format!("workmate-mcp-result-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let j = Journal::open(&db).unwrap();
+        let worker_db = db.clone();
+        let handle = std::thread::spawn(move || {
+            // Stands in for the app: claim the request, finish it, and write the result.
+            let worker = Journal::open(&worker_db).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if let Some(d) = worker.requested_delegations().unwrap().into_iter().next() {
+                    worker.claim_delegation(&d.id, 10).unwrap();
+                    let r = receipt(&[crate::progress::Step { what: "bash: cargo test".into(), failed: None }], Some("Done in 1s · 1 command"));
+                    worker.finish_delegation(&d.id, "done", "All tests pass.", "", &r, Some("child-1"), 20).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the app never saw the request");
+        });
+        let env = DelegateEnv { parent: "parent-1".into(), depth: 0, max_depth: 1, max_children: 3 };
+        let out = delegate_task_with(&j, &json!({"goal": "Run the tests", "context": "repo at /tmp/x", "role": "tester"}), 1, &env).unwrap();
+        handle.join().unwrap();
+        let expected = result_text(
+            None,
+            "tester",
+            "Run the tests",
+            "done",
+            "All tests pass.",
+            "",
+            &receipt(&[crate::progress::Step { what: "bash: cargo test".into(), failed: None }], Some("Done in 1s · 1 command")),
+            None,
+        );
+        assert_eq!(out, expected);
+        assert!(out.contains("Final report:") && out.contains("Receipt from Workmate"));
+        let _ = std::fs::remove_file(&db);
     }
 
     #[test]

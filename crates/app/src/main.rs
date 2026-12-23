@@ -133,6 +133,21 @@ fn main() -> std::process::ExitCode {
     if args.first().map(String::as_str) == Some("mcp") {
         return run_mcp();
     }
+    if args.first().map(String::as_str) == Some("sprites") {
+        // `workmate sprites DIR [SCALE]`: the pets as PNG files, for a website or a press kit.
+        let dir = std::path::PathBuf::from(args.get(1).map_or("sprites", String::as_str));
+        let scale = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+        return match sprite::export(&dir, scale) {
+            Ok(count) => {
+                println!("wrote {count} sprites to {}", dir.display());
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("workmate sprites: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("computer") {
         return run_computer();
     }
@@ -148,7 +163,10 @@ fn main() -> std::process::ExitCode {
                 ui::demo(ui);
                 ui.tab = Tab::Journal;
             }),
+            ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Sessions; }),
+            ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Agents; }),
             ("setup", |ui| ui.tab = Tab::Setup),
+            ("skills", |ui| ui.tab = Tab::Skills),
             ("gate", ui::demo_gate),
             ("companion", |ui| {
                 ui::demo(ui);
@@ -170,14 +188,28 @@ fn main() -> std::process::ExitCode {
                 ui::demo_yolo(ui);
                 ui.surface = Surface::Companion;
             }),
+            ("companion-long", |ui| {
+                ui::demo_long_reply(ui);
+                ui.surface = Surface::Companion;
+            }),
+            ("companion-open-long", |ui| {
+                ui::demo_long_reply(ui);
+                ui.surface = Surface::Companion;
+                ui.open = true;
+            }),
+            ("link-long-reply", ui::demo_long_reply),
             ("companion-gate", |ui| {
                 ui::demo_gate(ui);
                 ui.surface = Surface::Companion;
             }),
         ],
+        min_size: Some(ui::CONSOLE_MIN_SIZE),
         ..AppSpec::new("Workmate", ui::CONSOLE_SIZE, ui::init_console, ui::console)
     };
-    let mut app = App::new(spec).keep_running().on_quit(on_quit);
+    let mut app = App::new(spec)
+        .keep_running()
+        .window_options(rune::WindowOptions::default().resizable(true).min_size(ui::CONSOLE_MIN_SIZE))
+        .on_quit(on_quit);
     if !headless {
         app = app.windowless().accessory().global_shortcut_named(&hotkey, "workmate.quest-bar", "Open the Workmate quest bar", on_hotkey);
         let talk = hub.session().settings.talk_hotkey.trim().to_owned();
