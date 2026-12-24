@@ -249,15 +249,23 @@ crates/core   Everything that is not pixels. No UI dependency; builds and tests 
   session     The pet's brain: input and agent events in, state and effects out
   pi          Client for `pi --mode rpc`
   mcp         MCP server exposing the journal to the agent (`workmate mcp`)
+  voice       Preparing a recording for Whisper and tidying what it returns
+  meeting     Noticing a call, cutting sound into utterances, the transcript, the calendar agenda
 crates/app    The Rune app
   totems      The pets' names and praise lines
   sprite      The pets as pixel art, drawn by code (walk, stand, sleep)
   pet         The sprite on screen
   ui          Companion overlay and console window
   hub         Shared runtime: agent process, voice, notifications, clock
+  ear         Voice input: hold the talk key, speak, let go
+  meeting     Listening to a meeting, the watcher that notices calls and reads the calendar
+  credentials API keys: the OS keychain, or an encrypted owner-only file on macOS
+crates/voice  The microphone, the computer's own sound, Whisper and the calendar (EventKit);
+              built with `--features voice`
 crates/computer  Computer use: the Cua driver behind an MCP server (`workmate computer`); built with `--features computer-use`.
               Also builds `workmate-computer`, the same server alone, for its tests
 pi/           The approval-gate extension Pi loads, and a pinned Pi for development
+media/        Sprites, animations and screenshots for the website, with a brief for its builder
 ```
 
 ## Tests
@@ -282,6 +290,19 @@ Every screen can be rendered without a display, which is how the UI is checked:
 ```sh
 cargo run -p workmate -- --list-scenes
 cargo run -p workmate -- --scene companion-gate --snap gate.png
+```
+
+The meeting screens are scenes too: `companion-meeting` (the offer card), `companion-meeting-live`
+and `companion-meeting-notes`. `media/README.md` says how the pictures in `media/` are made from
+them.
+
+Voice and meetings have tests that need the speech model and a recording, so they are ignored by
+default:
+
+```sh
+say -o talk.wav --data-format=LEI16@22050 "We ship on Friday. [[slnc 1800]] Tariro writes the plan."
+WORKMATE_VOICE_MODEL="$HOME/Library/Application Support/Workmate/voice/ggml-base.bin" \
+WORKMATE_VOICE_WAV=talk.wav cargo test -p workmate-voice a_recorded_conversation -- --ignored --nocapture
 ```
 
 ## Bumping Rune

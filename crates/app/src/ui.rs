@@ -1178,8 +1178,11 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         return sheet();
     }
     if ui.surface == Surface::Companion {
-        // Lets a headless snapshot render the overlay inside the window.
-        return el().w_full().h_full().fill(theme::c(0x3A4A5C)).child(companion(ui, cx));
+        // Lets a headless snapshot render the overlay inside the window. WORKMATE_SNAP_BACKDROP
+        // (hex, e.g. 000000) changes the colour behind it: two snapshots on different colours
+        // give the overlay's true transparency, for laying it over a picture of a desktop.
+        let behind = std::env::var("WORKMATE_SNAP_BACKDROP").ok().and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()).unwrap_or(0x3A4A5C);
+        return el().w_full().h_full().fill(theme::c(behind)).child(companion(ui, cx));
     }
     let s = ui.hub.session();
     let now = now_ms();
@@ -1331,9 +1334,18 @@ pub fn demo_gate(ui: &mut Ui) {
     s.on_agent(workmate_core::pi::PiEvent::Gate { request_id: "g1".into(), tool: "bash".into(), input: serde_json::json!({"command": "rm -rf ~/code/shop/dist ~/code/shop/.cache"}) }, now - 1_000);
 }
 
+/// A short morning, for the meeting scenes: little enough that the whole panel shows.
+fn demo_before_meeting(ui: &mut Ui) {
+    let now = now_ms();
+    let mut s = ui.hub.session();
+    s.agent = AgentStatus::Ready;
+    s.submit("todo: send Tariro the launch checklist", now - 400_000);
+    s.submit("sticky: design review at 14:00", now - 300_000);
+}
+
 /// A meeting on the calendar is starting, and the pet offers to listen.
 pub fn demo_meeting(ui: &mut Ui) {
-    demo(ui);
+    demo_before_meeting(ui);
     ui.hub.session().meeting_offer = Some(workmate_core::meeting::Offer {
         title: "Design review".into(),
         why: "\"Design review\" is about to start.".into(),
@@ -1341,6 +1353,31 @@ pub fn demo_meeting(ui: &mut Ui) {
         app: None,
         until_ms: i64::MAX,
     });
+}
+
+/// Twelve minutes into a meeting the pet is listening to.
+pub fn demo_meeting_live(ui: &mut Ui) {
+    demo_before_meeting(ui);
+    let now = now_ms();
+    let mut s = ui.hub.session();
+    s.meeting = Some(workmate_core::meeting::Live { title: "Design review".into(), started_at: now - (12 * 60 + 4) * 1000, lines: 37 });
+    s.note("Listening to \"Design review\" and writing down what is said. I'll stop when the call ends, or when you type \"meeting stop\". Do tell the others that notes are being taken.", now - 2_000);
+}
+
+/// The meeting is over and the agent has written its notes.
+pub fn demo_meeting_notes(ui: &mut Ui) {
+    demo_before_meeting(ui);
+    let now = now_ms();
+    let mut s = ui.hub.session();
+    s.note("Meeting: Design review (32 min) is over. The transcript is in the journal and at ~/Library/Application Support/Workmate/meetings/2026-12-23 1400 Design review.md. Writing the notes now.", now - 30_000);
+    s.on_agent(
+        workmate_core::pi::PiEvent::MessageEnd {
+            text: "Summary: the importer ships on Friday behind a flag, and the launch moves to the second week of January so the migration can be rehearsed first.\n\nDecisions\n• Ship the importer on Friday, switched off by default.\n• Move the launch to 12 January.\n\nYour action items\n• Send Tariro the launch checklist by Wednesday.\n\nOther people's\n• Tariro: write the migration plan by Wednesday.\n• Farai: confirm the staging freeze with the platform team.\n\nOpen questions\n• Who signs off the pricing page?".into(),
+            error: None,
+        },
+        now - 5_000,
+    );
+    s.on_agent(workmate_core::pi::PiEvent::Settled { aborted: false }, now - 5_000);
 }
 
 fn sheet() -> El {

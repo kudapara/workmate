@@ -205,6 +205,16 @@ fn main() -> std::process::ExitCode {
                 ui.surface = Surface::Companion;
             }),
             ("link-meeting", ui::demo_meeting),
+            ("companion-meeting-live", |ui| {
+                ui::demo_meeting_live(ui);
+                ui.surface = Surface::Companion;
+            }),
+            ("companion-meeting-notes", |ui| {
+                ui::demo_meeting_notes(ui);
+                ui.surface = Surface::Companion;
+                ui.open = true;
+            }),
+            ("link-meeting-notes", ui::demo_meeting_notes),
             ("companion-gate", |ui| {
                 ui::demo_gate(ui);
                 ui.surface = Surface::Companion;

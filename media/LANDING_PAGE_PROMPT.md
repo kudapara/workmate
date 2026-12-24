@@ -13,6 +13,9 @@ Workmate is a small pixel-art animal that lives on your desktop, walks along the
 screen, and does things when you ask. You type to it, or hold a key and talk. It keeps your notes,
 todos, stickies and focus timers in a local journal, and with your own AI key it can answer
 questions, run commands and operate other apps on your computer, asking before anything risky.
+It also sits in on your meetings: it notices when a call starts or a meeting on your calendar
+begins, offers to take notes, writes down what is said on your own computer, and hands you a
+summary with decisions and action items when the call ends.
 The default pet is an eland. The other pets follow Shona totems (mutupo): lion, elephant, monkey,
 zebra, fish eagle, buffalo, crocodile.
 
@@ -37,6 +40,9 @@ Read `README.md` in the pack first: it lists every file, the naming scheme and s
 | "It remembers" | `screenshots/console-journal.png` |
 | "It acts" / chat | `screenshots/console-link.png`, `screenshots/closeup-quest-bar.png` |
 | "You approve" | `screenshots/closeup-approval.png`, `screenshots/desktop-approval.png` |
+| Meetings: the offer | `screenshots/desktop-meeting-offer.png`, `screenshots/closeup-meeting-offer.png` |
+| Meetings: listening | `screenshots/closeup-meeting-live.png`, `screenshots/desktop-meeting-live.png` |
+| Meetings: the notes | `screenshots/closeup-meeting-notes.png`, `screenshots/console-meeting-notes.png`, `screenshots/desktop-meeting-notes.png` |
 | Auto-approve mention | `screenshots/closeup-auto-approve.png` |
 | Pet states | `animations/mhofu-stand.gif`, `mhofu-walk.gif`, `mhofu-sleep.gif`, and `screenshots/closeup-pet-idle.png` |
 | Choose your mutupo | `sprites/lineup-transparent.png` (one row), `sprites/grid-transparent.png` (4x2), or the eight `animations/{pet}-stand.gif` |
@@ -50,13 +56,16 @@ Rules for the art:
 - The `desktop-*.png` shots are mock-ups: the pet and its panels are real renders from the app, the
   wallpaper and editor window behind them are drawn placeholders, and all data shown is made up.
   Caption them "Example with made-up data" wherever one is shown large.
+- There is no image of a video call itself, of the calendar, or of a transcript file. The meeting
+  shots show only Workmate's side. Do not fake a Zoom, Meet or Teams window, and do not use their
+  logos.
 - There is no image of voice input or of Workmate operating another app. Do not fake one. Describe
   those features in text, or build a simple HTML/CSS illustration that is clearly a diagram.
 
 ## Sections, in order
 
-1. **Nav.** "Workmate" wordmark with the icon. Links: How it works, What it does, Pets, Privacy,
-   FAQ, Install. One button: "Download for Mac".
+1. **Nav.** "Workmate" wordmark with the icon. Links: How it works, Meetings, What it does, Pets,
+   Privacy, FAQ, Install. One button: "Download for Mac".
 2. **Hero.** Headline of five words or fewer (for example "A pet that does the work"). One-sentence
    subline. Primary button "Download for Mac", secondary "View source". Hero image as above, with
    the walking eland animated along the bottom edge of the section.
@@ -66,25 +75,41 @@ Rules for the art:
    - *It acts.* It runs commands and operates apps through an agent.
    - *You approve.* Each risky action waits for Allow or Deny.
 4. **What the pet is doing.** The sprite in its states with a one-line caption each: standing,
-   walking, sleeping, listening, thinking, working, waiting for your approval. Use the three
+   walking, sleeping, listening, thinking, working, waiting for your approval, in a meeting. Use the three
    animations for the first three; for the rest reuse the standing sprite with a status tag styled
    like the ones in the screenshots (for example "LISTENING", "THINKING", "AWAITING APPROVAL").
-5. **What you can ask.** Six to eight short examples written as things a person would say, such as
+   Add an eighth state, in a meeting, with the tag "MEETING 12:04 · 37 LINES" in green.
+5. **Meetings.** New, and the section to give the most room after the hero. Headline along the
+   lines of "It takes the notes". Three steps, each with its screenshot:
+   - *It notices.* When a call starts, or a meeting on your calendar begins, a card offers to take
+     notes. One press. (`closeup-meeting-offer.png`)
+   - *It listens.* Both sides of the call are written down on your computer as the meeting goes.
+     It does not join as a participant and no audio is saved. (`closeup-meeting-live.png`)
+   - *It hands you the notes.* A summary, the decisions, action items and open questions, and the
+     full transcript in your journal where you can search it. (`closeup-meeting-notes.png`)
+   Under the steps, one line of small print: "Tell the people you are meeting that notes are being
+   taken."
+6. **What you can ask.** Six to eight short examples written as things a person would say, such as
    "Note, call Tariro about the invoice", "Start a pomodoro for 25 minutes", "What did I do
-   yesterday?", "Open Notes and write up this result", "Trim this clip in half and export it".
-6. **Choose your mutupo.** The eight animals with their Shona and English names: Mhofu (eland),
+   yesterday?", "Take notes in this meeting", "What did we decide about the launch?", "Open Notes
+   and write up this result", "Trim this clip in half and export it".
+7. **Choose your mutupo.** The eight animals with their Shona and English names: Mhofu (eland),
    Shumba (lion), Nzou (elephant), Soko (monkey), Mbizi (zebra), Hungwe (fish eagle), Nyati
    (buffalo), Ngwena (crocodile). One respectful sentence on what a totem is. No invented praise
    poetry.
-7. **Yours, on your machine.** Bring your own key (kept in the system keychain, never written to
-   disk by Workmate). The journal stays local. Speech is transcribed on the device and no audio is
-   saved. Every agent action is logged.
-8. **Two models, one job** (short, for technical readers). A chat model plans; an optional fast
+8. **Yours, on your machine.** Bring your own key (kept in the system keychain on Windows and
+   Linux, and in an encrypted file only you can read on macOS; never in the settings file). The
+   journal stays local. Speech, including meetings, is transcribed on the device and no audio is
+   saved. A meeting's transcript goes to your AI provider only to write the notes, and that can be
+   switched off. The calendar is read, never changed. Every agent action is logged.
+9. **Two models, one job** (short, for technical readers). A chat model plans; an optional fast
    decisions model finds things on screen and checks that each step worked.
-9. **FAQ.** Is it free? Do I need an API key? What leaves my computer? Will it take over my mouse?
-   How do I stop it? Does it act without asking? Windows or Linux?
-10. **Install.** Download button, and "build from source" with the commands.
-11. **Footer.** Source link, licence (MIT), "built with Rune and Pi".
+10. **FAQ.** Is it free? Do I need an API key? What leaves my computer? Will it take over my mouse?
+   How do I stop it? Does it act without asking? Does it join my call as a bot? (No: it listens
+   on your computer.) Does it record audio? (No: only the words are kept.) Which meeting apps?
+   Which calendars? Windows or Linux?
+11. **Install.** Download button, and "build from source" with the commands.
+12. **Footer.** Source link, licence (MIT), "built with Rune and Pi".
 
 ## Facts you must keep accurate (do not embellish)
 
@@ -92,8 +117,22 @@ Rules for the art:
   today; Linux and Windows are untested".
 - The Mac app is not signed with an Apple Developer ID yet.
 - Operating other apps needs the Accessibility and Screen Recording permissions; voice needs the
-  microphone.
-- Voice input is English only and needs a one-time 148 MB speech model download.
+  microphone; meetings need the microphone and system audio; the calendar needs calendar access.
+- Voice input is English only and needs a one-time 148 MB speech model download. Meetings use the
+  same model, so meeting transcripts are English only too, and names are often misheard.
+- Meetings, exactly: Workmate does not join the call. The microphone is "Me" and the sound the
+  computer plays is "Them"; everyone else is one voice, so it does not tell speakers apart. It
+  needs macOS 14.6 or later, the microphone permission and the system audio recording permission.
+  Calls are noticed in Zoom, Microsoft Teams, Webex, FaceTime, Slack, Discord, WhatsApp, and in
+  Chrome, Safari, Arc, Firefox, Edge and Brave (which covers Google Meet). It works best with
+  headphones. Headsets that are one device for both sound and microphone (most USB headsets, not
+  AirPods) give only your side.
+- Calendar, exactly: off until switched on, needs the calendar permission, reads the calendars the
+  Mac's Calendar app shows (iCloud, Google, Exchange once added to the Mac) and never changes
+  them. The button that opens the meeting recognises Zoom, Google Meet, Teams, Webex, Chime,
+  Whereby and FaceTime links.
+- Do not say "records" for meetings: it transcribes, and keeps no audio. Do not say it works in
+  every app, identifies speakers, or supports other languages.
 - With auto-approve off, every click, keystroke and command asks first. A session auto-approve
   mode exists and is clearly indicated while on. Some actions are always refused (lock-screen,
   log-out and empty-trash shortcuts).
