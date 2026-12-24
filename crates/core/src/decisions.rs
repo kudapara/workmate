@@ -117,6 +117,57 @@ pub fn read_checked(response: &Value, count: usize) -> Vec<Option<f64>> {
     (1..=count).map(|i| answer(response, &format!("s{i}"), "noul").ok().and_then(|a| a["noul"].as_f64()).map(|p| p.clamp(0.0, 1.0))).collect()
 }
 
+/// The option [`step_request`] adds to the caller's moves: none of them fits.
+pub const STUCK: &str = "stuck";
+
+/// One turn of an operating loop, asked in a single request: is the goal reached, and if not,
+/// which of the moves the chat model laid out is the right one for what the window shows now.
+/// `moves` are `(name, when it is the right move)`; `made` is what has been done so far, which
+/// is the only memory the decisions model has between turns.
+///
+/// `targets` are the things the moves point at. Each is asked for as a box in the same request,
+/// so the move that is picked can be made at once: a second request to find its target would
+/// double the time of every step.
+pub fn step_request(model: &str, goal: &str, moves: &[(String, String)], targets: &[String], made: &[String], shot: &Shot) -> Value {
+    let mut criteria: serde_json::Map<String, Value> = moves.iter().map(|(name, when)| (name.clone(), json!(when))).collect();
+    criteria.insert(STUCK.into(), json!("None of the other options fits what the screenshot shows, or the moves made so far have changed nothing."));
+    let history = if made.is_empty() { "No moves have been made yet.".to_owned() } else { format!("Moves made so far, oldest first: {}.", made.join("; ")) };
+    let mut questions = json!({
+        "done": { "type": "noul", "instructions": format!("The screenshot shows the goal has been reached: {goal}") },
+        "move": { "type": "choice", "instructions": format!("The one move to make next, given what the screenshot shows, to get to the goal: {goal}"), "criteria": criteria }
+    });
+    for (i, target) in targets.iter().enumerate() {
+        questions[format!("t{i}")] = json!({ "type": "box", "instructions": format!("The part of the screenshot to click for: {target}") });
+    }
+    json!({
+        "model": model,
+        "state": [format!("Screenshot of one window of a desktop app, as it is now. The goal: {goal} {history}"), shot.part()],
+        "questions": questions
+    })
+}
+
+/// Where target `index` of a [`step_request`] is, in the screenshot's pixels, if it was found.
+pub fn read_step_target(response: &Value, index: usize, shot: &Shot) -> Option<(u32, u32)> {
+    let found = answer(response, &format!("t{index}"), "box").ok()?;
+    let edge = |name: &str| found["box"][name].as_f64().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+    let (left, right, top, bottom) = (edge("left")?, edge("right")?, edge("top")?, edge("bottom")?);
+    if right < left || bottom < top {
+        return None;
+    }
+    let px = |fraction: f64, size: u32| (fraction * f64::from(size)).round().min(f64::from(size) - 1.0).max(0.0) as u32;
+    Some((px((left + right) / 2.0, shot.width), px((top + bottom) / 2.0, shot.height)))
+}
+
+/// Reads the answer to [`step_request`]: how likely the goal is reached, and the move chosen
+/// with how likely it is the right one (when the model said).
+pub fn read_step(response: &Value) -> Result<(Option<f64>, String, Option<f64>), String> {
+    let done = answer(response, "done", "noul").ok().and_then(|a| a["noul"].as_f64()).map(|p| p.clamp(0.0, 1.0));
+    let picked = answer(response, "move", "choice")?;
+    let chosen = picked["choice"].as_str().ok_or("the decisions model chose no move")?.to_owned();
+    let likelihood = picked["probabilities"][&chosen].as_f64();
+    Ok((done, chosen, likelihood))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Judged {
     /// The probability that the statement is true.
@@ -192,6 +243,22 @@ mod tests {
 
     fn shot() -> Shot {
         Shot { mime: "image/png".into(), base64: "AAAA".into(), width: 1366, height: 855 }
+    }
+
+    #[test]
+    fn a_step_asks_whether_it_is_done_and_which_move_in_one_request() {
+        let moves = [("nudge".to_owned(), "The beam misses the pot.".to_owned())];
+        let body = step_request("typesafe/jev-1.14", "Every pot is lit.", &moves, &["the knob".to_owned()], &["1. nudge".to_owned()], &shot());
+        assert_eq!(body["questions"]["t0"]["type"], "box");
+        let boxed = json!({"answers": {"t0": {"type": "box", "box": {"left": 0.4, "right": 0.6, "top": 0.0, "bottom": 0.2}}}});
+        assert_eq!((read_step_target(&boxed, 0, &shot()), read_step_target(&boxed, 1, &shot())), (Some((683, 86)), None));
+        assert_eq!((body["questions"]["done"]["type"].as_str(), body["questions"]["move"]["type"].as_str()), (Some("noul"), Some("choice")));
+        let criteria = body["questions"]["move"]["criteria"].as_object().unwrap();
+        assert!(criteria.contains_key("nudge") && criteria.contains_key(STUCK));
+        assert!(body["state"][0].as_str().unwrap().contains("Moves made so far, oldest first: 1. nudge."));
+        let answered = json!({"answers": {"done": {"type": "noul", "noul": 0.2}, "move": {"type": "choice", "choice": "nudge", "probabilities": {"nudge": 0.8, "stuck": 0.2}}}});
+        assert_eq!(read_step(&answered).unwrap(), (Some(0.2), "nudge".to_owned(), Some(0.8)));
+        assert!(read_step(&json!({"answers": {"done": {"type": "noul", "noul": 0.2}}})).is_err(), "no move chosen is not a move");
     }
 
     #[test]

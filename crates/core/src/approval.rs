@@ -51,6 +51,10 @@ pub const COMPUTER_OBSERVE: &[&str] = &[
 pub const COMPUTER_ACT: &[&str] = &[
     "click", "double_click", "right_click", "drag", "scroll", "type_text", "press_key", "hotkey", "set_value", "invoke_menu",
     "launch_app", "bring_to_front",
+    // Workmate's own: the decisions model makes several of the moves above, one after another.
+    "operate",
+    // Workmate's own: drags one handle, little by little, until the decisions model says it is right.
+    "adjust",
 ];
 
 /// Key combinations that are refused whatever the user has allowed: they lock the screen, log
@@ -182,6 +186,16 @@ impl Policy {
         if COMPUTER_OBSERVE.contains(&tool) {
             return Decision::Allow;
         }
+        if tool == "operate" {
+            // One approval covers every move in the loop, so each is judged as if called alone
+            // and the strictest answer stands. A move that is not an action is refused.
+            let moves = input.get("moves").and_then(|m| m.as_array()).map(Vec::as_slice).unwrap_or_default();
+            let refused = moves.iter().any(|step| {
+                let name = step.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+                name == "operate" || !COMPUTER_ACT.contains(&name) || self.computer(name, step.get("args").unwrap_or(&serde_json::Value::Null)) == Decision::Deny
+            });
+            return if refused || moves.is_empty() { Decision::Deny } else { Decision::Ask };
+        }
         if matches!(tool, "hotkey" | "press_key") && NEVER_KEYS.iter().any(|never| chord(input) == *never) {
             return Decision::Deny;
         }
@@ -239,9 +253,10 @@ pub fn describe(tool: &str, input: &serde_json::Value) -> String {
         Some(action) => (format!("computer {}", action.replace('_', " ")), chord(input).join("+")),
         None => (tool.to_owned(), String::new()),
     };
-    let detail = str_field(input, &["command", "script", "path", "file_path", "pattern", "query", "text", "value", "target", "element_token", "app"]).unwrap_or(&keys);
+    let detail = str_field(input, &["command", "script", "path", "file_path", "pattern", "query", "text", "value", "target", "element_token", "app", "goal", "objective"]).unwrap_or(&keys);
     let detail = detail.lines().next().unwrap_or("").trim();
-    let foreground = input.get("delivery_mode").and_then(|m| m.as_str()) == Some("foreground");
+    let takes_over = |args: &serde_json::Value| args.get("delivery_mode").and_then(|m| m.as_str()) == Some("foreground");
+    let foreground = takes_over(input) || input.get("moves").and_then(|m| m.as_array()).is_some_and(|moves| moves.iter().any(|step| takes_over(&step["args"])));
     let mut out = if detail.is_empty() { tool } else { format!("{tool}: {detail}") };
     if foreground {
         out.push_str(" (takes over your mouse and keyboard)");
@@ -256,6 +271,18 @@ mod tests {
 
     fn policy() -> Policy {
         Policy { always_allow: vec!["git status".into(), "ls".into()], workspace: PathBuf::from("/data/workmate/workspace"), yolo: false }
+    }
+
+    #[test]
+    fn an_operating_loop_is_judged_by_its_strictest_move() {
+        let run = |moves: serde_json::Value| policy().decide("mcp__computer__operate", &json!({"pid": 1, "window_id": 2, "goal": "Every pot is lit.", "moves": moves}));
+        assert_eq!(run(json!([{"name": "a", "when": "w", "tool": "drag", "args": {"from_target": "knob", "by_x": 10}}])), Decision::Ask);
+        assert_eq!(run(json!([{"name": "a", "when": "w", "tool": "click", "args": {}}, {"name": "b", "when": "w", "tool": "hotkey", "args": {"keys": ["cmd", "ctrl", "q"]}}])), Decision::Deny);
+        assert_eq!(run(json!([{"name": "a", "when": "w", "tool": "operate", "args": {}}])), Decision::Deny);
+        assert_eq!(run(json!([{"name": "a", "when": "w", "tool": "run_script", "args": {}}])), Decision::Deny);
+        assert_eq!(run(json!([])), Decision::Deny);
+        let said = describe("mcp__computer__operate", &json!({"goal": "Every pot is lit.", "moves": [{"tool": "click", "args": {"delivery_mode": "foreground"}}]}));
+        assert_eq!(said, "computer operate: Every pot is lit. (takes over your mouse and keyboard)");
     }
 
     #[test]

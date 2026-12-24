@@ -8,7 +8,7 @@
 //
 // FAKE_MODE=computer: it asks for the window list, then for the state of the first window in
 // that list, then answers with plain text. Each request is summarised as one JSON line in
-// FAKE_LOG: the tools declared, and how many images the conversation carried.
+// FAKE_LOG: the tools declared, the system prompt, and how many images the conversation carried.
 
 import fs from "node:fs";
 import http from "node:http";
@@ -61,7 +61,8 @@ const server = http.createServer((req, res) => {
 		const messages = request.messages ?? [];
 		if (log) {
 			const tools = (request.tools ?? []).map((t) => t.function?.name);
-			fs.appendFileSync(log, `${JSON.stringify({ tools, images: images(messages), toolResults: messages.filter((m) => m.role === "tool").length })}\n`);
+			const system = messages.filter((m) => m.role === "system" || m.role === "developer").map((m) => text(m.content)).join("\n");
+			fs.appendFileSync(log, `${JSON.stringify({ tools, system, images: images(messages), toolResults: messages.filter((m) => m.role === "tool").length })}\n`);
 		}
 		if (mode === "text") {
 			// Answers every request with FAKE_REPLY, and logs what it was asked.

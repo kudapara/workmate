@@ -12,7 +12,7 @@ use super::{Judged, Shot, decisions};
 
 pub const TOOLS: &[&str] = &["locate", "judge_screen", "wait_until"];
 /// The driver's tools that take a point, and so can take a description of one instead.
-pub const POINT_TOOLS: &[&str] = &["click", "double_click", "right_click"];
+pub const POINT_TOOLS: &[&str] = &["click", "double_click", "right_click", "scroll"];
 /// At or above this a statement counts as true, at or below [`NO`] as false; between, unsure.
 pub const YES: f64 = 0.9;
 pub const NO: f64 = 0.1;
@@ -53,6 +53,191 @@ impl Decider {
     }
 }
 
+/// One move the chat model offers the operating loop: an action, and when it is the right one.
+pub struct Move {
+    pub name: String,
+    pub when: String,
+    pub tool: String,
+    pub args: Value,
+}
+
+/// Reads `operate`'s moves, refusing anything that is not one of the driver's own actions.
+pub fn moves(args: &Value) -> Result<Vec<Move>, String> {
+    let listed = args["moves"].as_array().filter(|m| !m.is_empty()).ok_or("\"moves\" is required: the actions to choose between")?;
+    if listed.len() > 8 {
+        return Err("Give at most 8 moves: a choice between a few clear options is what the decisions model is good at.".into());
+    }
+    let mut moves: Vec<Move> = Vec::new();
+    for step in listed {
+        let field = |name: &str| step[name].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).ok_or_else(|| format!("every move needs \"{name}\""));
+        let (name, tool) = (field("name")?, field("tool")?);
+        if tool == "operate" || !workmate_core::approval::COMPUTER_ACT.contains(&tool.as_str()) {
+            return Err(format!("\"{tool}\" is not an action a move can make."));
+        }
+        if name == decisions::STUCK || moves.iter().any(|m| m.name == name) {
+            return Err(format!("Move names must differ, and \"{}\" is taken: {name}", decisions::STUCK));
+        }
+        moves.push(Move { name, when: field("when")?, tool, args: if step["args"].is_object() { step["args"].clone() } else { json!({}) } });
+    }
+    Ok(moves)
+}
+
+/// The arguments that name a thing to find, and the coordinates each stands in for.
+const AIMS: &[(&str, &str, &str)] = &[("target", "x", "y"), ("from_target", "from_x", "from_y"), ("to_target", "to_x", "to_y")];
+
+/// Every distinct thing the moves point at.
+pub fn targets(moves: &[Move]) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for step in moves {
+        for (aim, _, _) in AIMS {
+            if let Some(target) = step.args[*aim].as_str().map(str::trim).filter(|t| !t.is_empty() && !targets.iter().any(|known| known == t)) {
+                targets.push(target.to_owned());
+            }
+        }
+    }
+    targets
+}
+
+/// One look by the decisions model.
+pub struct Looked {
+    /// How likely the goal is reached.
+    pub done: Option<f64>,
+    /// The move it picks, and how sure it is of it.
+    pub chosen: String,
+    pub sure: Option<f64>,
+    /// Where each of [`targets`] is, in the same order, when it was found.
+    pub found: Vec<Option<(u32, u32)>>,
+}
+
+/// One look: is it done, which move, and where everything the moves point at is, in a single
+/// request.
+pub fn step(decider: &Decider, goal: &str, moves: &[Move], targets: &[String], made: &[String], shot: &Shot) -> Result<Looked, String> {
+    let offered: Vec<(String, String)> = moves.iter().map(|m| (m.name.clone(), m.when.clone())).collect();
+    let answer = decider.ask(&decisions::step_request(&decider.model, goal, &offered, targets, made, shot))?;
+    let (done, chosen, sure) = decisions::read_step(&answer)?;
+    Ok(Looked { done, chosen, sure, found: (0..targets.len()).map(|i| decisions::read_step_target(&answer, i, shot)).collect() })
+}
+
+/// A move's arguments with every described thing that was found replaced by its position, so
+/// making the move needs no further look.
+pub fn aimed(step: &Move, targets: &[String], found: &[Option<(u32, u32)>]) -> Value {
+    let mut args = step.args.clone();
+    let Some(object) = args.as_object_mut() else { return args };
+    for (aim, x, y) in AIMS {
+        let at = object.get(*aim).and_then(Value::as_str).map(str::trim).and_then(|t| targets.iter().position(|known| known == t)).and_then(|i| found.get(i).copied().flatten());
+        if let Some((px, py)) = at.filter(|_| !object.contains_key(*x)) {
+            object.remove(*aim);
+            object.insert((*x).into(), json!(px));
+            object.insert((*y).into(), json!(py));
+        }
+    }
+    args
+}
+
+/// For a drag given as a start and a distance: turns `by_x`, `by_y` into the end point. They are
+/// Workmate's arguments and are always taken out before the driver sees the call.
+pub fn relative_drag(name: &str, args: &mut Value) {
+    let Some(object) = args.as_object_mut() else { return };
+    let by = [object.remove("by_x"), object.remove("by_y")].map(|v| v.and_then(|v| v.as_f64()));
+    if name != "drag" || by == [None, None] || object.contains_key("to_x") {
+        return;
+    }
+    if let (Some(x), Some(y)) = (object.get("from_x").and_then(Value::as_f64), object.get("from_y").and_then(Value::as_f64)) {
+        object.insert("to_x".into(), json!(x + by[0].unwrap_or(0.0)));
+        object.insert("to_y".into(), json!(y + by[1].unwrap_or(0.0)));
+    }
+}
+
+/// How a handle is moved by `adjust`: around a centre, or along the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Turn,
+    Slide,
+}
+
+impl Motion {
+    /// The directions the decisions model chooses between, each with its opposite.
+    pub fn directions(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Motion::Turn => &[("clockwise", "anticlockwise"), ("anticlockwise", "clockwise")],
+            Motion::Slide => &[("left", "right"), ("right", "left"), ("up", "down"), ("down", "up")],
+        }
+    }
+
+    /// The choices put to the decisions model: one per direction, each true when moving the
+    /// handle that way would bring the objective closer.
+    pub fn choices(self, control: &str, objective: &str) -> Vec<Move> {
+        let verb = if self == Motion::Turn { "Turning" } else { "Moving" };
+        self.directions()
+            .iter()
+            .map(|(direction, _)| Move {
+                name: (*direction).to_owned(),
+                when: format!("{verb} {control} {direction} from where it is now would bring this closer to being true: {objective}"),
+                tool: "drag".into(),
+                args: json!({}),
+            })
+            .collect()
+    }
+}
+
+/// Where a handle at `from` ends up after one nudge: `amount` degrees around `centre` for a
+/// turn, `amount` pixels for a slide. Screen coordinates, y downwards, so a positive angle is
+/// clockwise as the user sees it.
+pub fn nudged(motion: Motion, direction: &str, amount: f64, from: (f64, f64), centre: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (motion, direction) {
+        (Motion::Turn, "clockwise" | "anticlockwise") => {
+            let (cx, cy) = centre?;
+            let angle = if direction == "clockwise" { amount } else { -amount }.to_radians();
+            let (dx, dy) = (from.0 - cx, from.1 - cy);
+            Some((cx + dx * angle.cos() - dy * angle.sin(), cy + dx * angle.sin() + dy * angle.cos()))
+        }
+        (Motion::Slide, "left") => Some((from.0 - amount, from.1)),
+        (Motion::Slide, "right") => Some((from.0 + amount, from.1)),
+        (Motion::Slide, "up") => Some((from.0, from.1 - amount)),
+        (Motion::Slide, "down") => Some((from.0, from.1 + amount)),
+        _ => None,
+    }
+}
+
+/// `adjust`, declared only when there is a decisions model to run it.
+pub fn adjust_declaration() -> Value {
+    json!({
+        "name": "adjust",
+        "description": "Gets one thing into position by feel, the way a hand does: it drags a handle a little, looks at the window, asks the decisions model which way is better, and homes in, about two seconds a nudge, with no turn of yours in between. Use it whenever something must be turned or slid until the window looks right: a mirror turned until its beam reaches a target, a slider moved until a value shows, a piece moved until it sits on a line. Starts with large nudges and halves them each time the better direction flips. Stops when the objective is visibly true, when the nudges have become too small to matter, or after max_steps; it returns what it did with a picture.",
+        "inputSchema": {"type": "object", "required": ["pid", "window_id", "control", "objective"], "properties": {
+            "pid": {"type": "integer"}, "window_id": {"type": "integer"},
+            "control": {"type": "string", "description": "The handle to drag, described so it is the only match in the window, for example: the small orange knob on the ring around the mirror at the bottom left."},
+            "around": {"type": "string", "description": "For turning: the thing the handle turns around, for example: the mirror at the bottom left. Give this and the handle is moved along a circle around it. Leave it out to slide the handle left, right, up or down."},
+            "objective": {"type": "string", "description": "One visible fact that is true when the handle is in the right place, for example: The beam reflected off the bottom-left mirror passes through the yellow flower pot."},
+            "step": {"type": "number", "description": "The first nudge: degrees for a turn (default 20), pixels for a slide (default 40)."},
+            "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "description": "How many nudges at most. Default 16."},
+            "delivery_mode": {"type": "string", "enum": ["background", "foreground"], "description": "Leave out for background. Foreground takes over the user's mouse: only after a background try visibly did nothing, and only with their say-so."}
+        }},
+        "annotations": {"readOnlyHint": false}
+    })
+}
+
+/// `operate`, declared only when there is a decisions model to run it.
+pub fn operate_declaration() -> Value {
+    let actions: Vec<&str> = workmate_core::approval::COMPUTER_ACT.iter().copied().filter(|t| *t != "operate").collect();
+    json!({
+        "name": "operate",
+        "description": "Hands a window to the decisions model to operate until a goal is reached. You give the goal and the moves to choose between; it looks at the window, picks the move that fits, makes it, and looks again, several times a second faster than you could, and returns what it did with a picture of the window. Use it for anything that takes repeated looking and adjusting: a game, a puzzle, lining something up, working down a list. It hands back early, with the picture, when no move fits or it is unsure: answer that with better moves and another operate call. Write moves from what you can see: one move per piece to put it where you want it (to_x,to_y), and a pair of small opposite nudges for everything that needs adjusting, each with a when that says what on screen calls for it. Each when must describe something visible in the window that calls for that move (The rainbow passes to the left of the red pot), never an intention (The beam should swing clockwise): the decisions model sees the picture, not your plan. Do not offer a restart or reset as a move.",
+        "inputSchema": {"type": "object", "required": ["pid", "window_id", "goal", "moves"], "properties": {
+            "pid": {"type": "integer"}, "window_id": {"type": "integer"},
+            "goal": {"type": "string", "description": "One sentence that is visibly true of the window when the work is finished, for example: Every flower pot is glowing and in bloom."},
+            "moves": {"type": "array", "minItems": 1, "maxItems": 8, "description": "The actions to choose between. Offer small, repeatable moves whose effect shows on screen, in both directions where there are two (turn a little clockwise, turn a little anticlockwise), so it can steer by watching.", "items": {"type": "object", "required": ["name", "when", "tool"], "properties": {
+                "name": {"type": "string", "description": "A short name, for example: turn_grater_clockwise."},
+                "when": {"type": "string", "description": "What the window shows when this is the right move, for example: The rainbow fan passes to the left of the red pot."},
+                "tool": {"type": "string", "enum": actions, "description": "The action to make."},
+                "args": {"type": "object", "description": "That action's arguments, without pid and window_id. Aim at things with target (or from_target, to_target): each must name one thing that is visible in the window and could not be mistaken for another, such as the orange knob on the mirror's ring. An empty place is not a thing and cannot be found: give it as x,y (or to_x,to_y) read from the picture you were sent. For steering, drag from_target with by_x, by_y: a distance in pixels from where the drag starts."}
+            }}},
+            "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "description": "How many moves it may make before handing back. Default 12."}
+        }},
+        "annotations": {"readOnlyHint": false}
+    })
+}
+
 pub fn declarations() -> Vec<Value> {
     let window = json!({
         "pid": {"type": "integer", "description": "The app's process id, from list_windows."},
@@ -90,6 +275,31 @@ pub fn declarations() -> Vec<Value> {
     ]
 }
 
+/// Says, on each of the driver's tools that act, what Workmate adds to its answer. Without this
+/// the driver's own wording ("not verified, confirm via screenshot") sends the model off to read
+/// the window again after every step.
+pub fn describe(tool: &mut Value) {
+    let acts = tool["name"].as_str().is_some_and(|name| workmate_core::approval::COMPUTER_ACT.contains(&name));
+    if let Some(description) = tool["description"].as_str().filter(|_| acts).map(str::to_owned) {
+        tool["description"] = json!(description + " With pid and window_id, the answer carries a picture of the window taken after the action: decide the next step from it and do not read the window again.");
+    }
+}
+
+/// Takes `from_target` and `to_target` out of a drag's arguments (they are Workmate's, and the
+/// driver refuses arguments it does not know) and returns the ends still to be found: those
+/// described and not already given as x,y.
+pub fn drag_ends(name: &str, args: &mut Value) -> Vec<(&'static str, String)> {
+    let mut ends = Vec::new();
+    let Some(object) = args.as_object_mut() else { return ends };
+    for end in ["from", "to"] {
+        let described = object.remove(&format!("{end}_target")).and_then(|t| t.as_str().map(str::trim).map(str::to_owned)).filter(|t| !t.is_empty());
+        if let Some(target) = described.filter(|_| name == "drag" && !object.contains_key(&format!("{end}_x"))) {
+            ends.push((end, target));
+        }
+    }
+    ends
+}
+
 /// Adds what the decisions model makes possible to one of the driver's own tool declarations:
 /// `expect` on anything that acts, and `target` on anything that takes a point.
 pub fn extend(tool: &mut Value) {
@@ -98,11 +308,20 @@ pub fn extend(tool: &mut Value) {
         return;
     }
     let Some(properties) = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut) else { return };
-    properties.insert("expect".into(), json!({"type": "string", "description": "What should be true of the window once this has worked, for example: The Save dialog is open. It is checked on a fresh screenshot after the action and the likelihood comes back in the result, so you need not read the window to confirm. Needs pid and window_id."}));
+    properties.insert("expect".into(), json!({"type": "string", "description": "What should be true of the window once this has worked, for example: The Save dialog is open. It is checked on a fresh screenshot after the action. A clear Yes comes back as text; anything else comes back with the picture. Needs pid and window_id."}));
     let mut note = " Pass expect to have the outcome checked for you.".to_owned();
     if POINT_TOOLS.contains(&name.as_str()) {
-        properties.insert("target".into(), json!({"type": "string", "description": "Instead of x,y: a description of what to click, precise enough to be the only match, for example: the Add to Render Queue button. It is found on a fresh screenshot and clicked in one step. Needs pid and window_id. Prefer an element_token when the control has one."}));
-        note.push_str(" Pass target (with pid and window_id) instead of x,y to click something by description.");
+        properties.insert("target".into(), json!({"type": "string", "description": "Instead of x,y: a description of the thing to act on, precise enough to be the only match, for example: the Add to Render Queue button. It is found on a fresh screenshot and acted on in one step. Needs pid and window_id. Prefer an element_token when the control has one."}));
+        note.push_str(" Pass target (with pid and window_id) instead of x,y to act on something by description.");
+    }
+    if name == "drag" {
+        for (end, what) in [("from", "the thing to pick up, for example: the mirror in the parts tray"), ("to", "where to let go, for example: the empty slot under the lamp")] {
+            properties.insert(format!("{end}_target"), json!({"type": "string", "description": format!("Instead of {end}_x,{end}_y: a description of {what}. It is found on a fresh screenshot. Needs pid and window_id.")}));
+        }
+        for axis in ["x", "y"] {
+            properties.insert(format!("by_{axis}"), json!({"type": "number", "description": format!("Instead of to_{axis}: how far to drag along {axis} from where the drag starts, in pixels (negative is left or up).")}));
+        }
+        note.push_str(" Pass from_target and to_target instead of coordinates to drag between things by description, or by_x and by_y to drag a distance from the start.");
     }
     if let Some(description) = tool["description"].as_str().map(str::to_owned) {
         tool["description"] = json!(description + &note);
@@ -302,10 +521,96 @@ mod tests {
         let click = declared("click");
         assert!(click["inputSchema"]["properties"]["target"].is_object() && click["inputSchema"]["properties"]["expect"].is_object());
         assert!(click["description"].as_str().unwrap().starts_with("Does it. Pass expect"));
+        let drag = declared("drag");
+        assert!(drag["inputSchema"]["properties"]["from_target"].is_object() && drag["inputSchema"]["properties"]["to_target"].is_object());
+        assert!(declared("scroll")["inputSchema"]["properties"]["target"].is_object());
         let typing = declared("type_text");
         assert!(typing["inputSchema"]["properties"]["expect"].is_object() && typing["inputSchema"]["properties"].get("target").is_none());
         let looking = declared("list_windows");
         assert!(looking["inputSchema"]["properties"].get("expect").is_none(), "nothing to check after only looking");
+    }
+
+    #[test]
+    fn a_drag_takes_described_ends_and_they_never_reach_the_driver() {
+        let mut args = json!({"pid": 1, "window_id": 2, "from_target": " the mirror in the tray ", "to_target": "the empty slot", "to_x": 40, "to_y": 50});
+        assert_eq!(drag_ends("drag", &mut args), [("from", "the mirror in the tray".to_owned())], "an end given as x,y is not looked for");
+        assert_eq!(args, json!({"pid": 1, "window_id": 2, "to_x": 40, "to_y": 50}));
+        let mut click = json!({"from_target": "x"});
+        assert!(drag_ends("click", &mut click).is_empty() && click == json!({}), "stripped from any tool");
+    }
+
+    #[test]
+    fn a_drag_can_be_a_start_and_a_distance() {
+        let mut args = json!({"from_x": 100, "from_y": 50, "by_x": -20});
+        relative_drag("drag", &mut args);
+        assert_eq!(args, json!({"from_x": 100, "from_y": 50, "to_x": 80.0, "to_y": 50.0}));
+        let mut given = json!({"from_x": 1, "from_y": 1, "to_x": 9, "to_y": 9, "by_x": 5});
+        relative_drag("drag", &mut given);
+        assert_eq!(given, json!({"from_x": 1, "from_y": 1, "to_x": 9, "to_y": 9}), "an end point given outright wins");
+        let mut click = json!({"x": 1, "by_y": 5});
+        relative_drag("click", &mut click);
+        assert_eq!(click, json!({"x": 1}));
+    }
+
+    #[test]
+    fn a_nudge_turns_around_the_centre_or_slides() {
+        let round = |p: Option<(f64, f64)>| p.map(|(x, y)| (x.round(), y.round()));
+        // A knob at 3 o'clock, turned a quarter clockwise, is at 6 o'clock on a screen (y is down).
+        assert_eq!(round(nudged(Motion::Turn, "clockwise", 90.0, (150.0, 100.0), Some((100.0, 100.0)))), Some((100.0, 150.0)));
+        assert_eq!(round(nudged(Motion::Turn, "anticlockwise", 90.0, (150.0, 100.0), Some((100.0, 100.0)))), Some((100.0, 50.0)));
+        assert_eq!(nudged(Motion::Turn, "clockwise", 10.0, (1.0, 1.0), None), None, "a turn needs its centre");
+        assert_eq!(nudged(Motion::Slide, "up", 8.0, (10.0, 10.0), None), Some((10.0, 2.0)));
+        assert_eq!(nudged(Motion::Slide, "clockwise", 8.0, (10.0, 10.0), None), None);
+        let offered = Motion::Turn.choices("the knob", "The beam hits the pot.");
+        assert_eq!(offered.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["clockwise", "anticlockwise"]);
+        assert!(offered[0].when.contains("Turning the knob clockwise") && offered[0].when.ends_with("The beam hits the pot."));
+        assert!(workmate_core::approval::COMPUTER_ACT.contains(&"adjust") && adjust_declaration()["name"] == "adjust");
+    }
+
+    #[test]
+    fn only_real_actions_can_be_moves() {
+        let ok = moves(&json!({"moves": [{"name": "turn", "when": "The fan misses the pot.", "tool": "drag", "args": {"from_target": "the knob", "by_x": 8}}]})).unwrap();
+        assert_eq!((ok[0].name.as_str(), ok[0].tool.as_str(), &ok[0].args["by_x"]), ("turn", "drag", &json!(8)));
+        for bad in [json!([]), json!([{"name": "a", "when": "w", "tool": "operate"}]), json!([{"name": "a", "when": "w", "tool": "get_window_state"}]), json!([{"name": "stuck", "when": "w", "tool": "click"}]), json!([{"name": "a", "tool": "click"}])] {
+            assert!(moves(&json!({"moves": bad})).is_err(), "{bad}");
+        }
+        let declared = operate_declaration();
+        let offered = declared["inputSchema"]["properties"]["moves"]["items"]["properties"]["tool"]["enum"].as_array().unwrap();
+        assert!(offered.contains(&json!("drag")) && !offered.contains(&json!("operate")));
+        assert!(workmate_core::approval::COMPUTER_ACT.contains(&"operate"), "the loop is approved as an action");
+    }
+
+    #[test]
+    fn a_step_returns_the_move_the_decisions_model_picks() {
+        let (url, served) = endpoint(200, json!({"answers": {"done": {"type": "noul", "noul": 0.1}, "move": {"type": "choice", "choice": "turn", "probabilities": {"turn": 0.9, "stuck": 0.1}}}}));
+        let offered = moves(&json!({"moves": [{"name": "turn", "when": "The fan misses the pot.", "tool": "drag"}]})).unwrap();
+        let looked = step(&decider(url), "Every pot is lit.", &offered, &[], &[], &picture()).unwrap();
+        assert_eq!((looked.done, looked.chosen.as_str(), looked.sure), (Some(0.1), "turn", Some(0.9)));
+        assert_eq!(served.join().unwrap().1["questions"]["move"]["criteria"]["turn"], "The fan misses the pot.");
+    }
+
+    #[test]
+    fn the_picked_move_is_aimed_from_the_same_look() {
+        let offered = moves(&json!({"moves": [
+            {"name": "turn", "when": "w", "tool": "drag", "args": {"from_target": "the knob", "by_x": 8}},
+            {"name": "place", "when": "w", "tool": "drag", "args": {"from_target": "the mirror in the tray", "to_x": 500, "to_y": 400}},
+            {"name": "press", "when": "w", "tool": "click", "args": {"target": "the knob"}}
+        ]})).unwrap();
+        let things = targets(&offered);
+        assert_eq!(things, ["the knob", "the mirror in the tray"]);
+        assert_eq!(aimed(&offered[0], &things, &[Some((10, 20)), None]), json!({"from_x": 10, "from_y": 20, "by_x": 8}));
+        assert_eq!(aimed(&offered[1], &things, &[Some((10, 20)), None]), json!({"from_target": "the mirror in the tray", "to_x": 500, "to_y": 400}), "not found: left for a look of its own");
+        assert_eq!(aimed(&offered[2], &things, &[Some((10, 20)), None]), json!({"x": 10, "y": 20}));
+    }
+
+    #[test]
+    fn acting_tools_say_their_answer_shows_the_window() {
+        let mut click = json!({"name": "click", "description": "Clicks."});
+        describe(&mut click);
+        assert!(click["description"].as_str().unwrap().contains("picture of the window taken after the action"));
+        let mut read = json!({"name": "get_window_state", "description": "Reads."});
+        describe(&mut read);
+        assert_eq!(read["description"], "Reads.");
     }
 
     #[test]

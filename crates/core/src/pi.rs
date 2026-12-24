@@ -180,6 +180,8 @@ pub struct PiConfig {
     pub persona_file: Option<PathBuf>,
     /// Which conversation Pi should open, if not the most recent one.
     pub session: PiSession,
+    /// The reasoning level (`--thinking`); empty leaves Pi's default.
+    pub thinking: String,
 }
 
 impl PiConfig {
@@ -204,6 +206,9 @@ impl PiConfig {
                 args.extend(["--provider".to_owned(), self.provider.trim().to_owned()]);
             }
             args.extend(["--model".to_owned(), self.model.trim().to_owned()]);
+        }
+        if matches!(self.thinking.trim(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+            args.extend(["--thinking".to_owned(), self.thinking.trim().to_owned()]);
         }
         if let Some(file) = &self.persona_file {
             args.extend(["--append-system-prompt".to_owned(), file.to_string_lossy().into_owned()]);
@@ -485,6 +490,9 @@ fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool, decisio
             "command": workmate_exe.to_string_lossy(),
             "args": ["computer"],
             "env": env,
+            // wait_until and operate look and act many times in one call; the MCP client's
+            // default would drop them at 30 s.
+            "timeout": 600,
             "description": "See and control the apps on the user's computer: list windows, read a window's controls and screenshot, click, type and press keys.",
             // Declared to the model directly, so screenshots come back as images it can see.
             "exposure": "direct"
@@ -581,10 +589,13 @@ mod tests {
         assert!(args.contains(&"--no-context-files".to_owned()));
         assert!(!args.contains(&"--provider".to_owned()), "--provider requires --model");
         config.model = "gpt-x".into();
+        assert!(!args.contains(&"--thinking".to_owned()));
+        config.thinking = " low ".into();
         config.persona_file = Some("/d/pi/persona.md".into());
         let args = config.args();
         assert!(args.windows(2).any(|w| w == ["--provider", "openai"]));
         assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "/d/pi/persona.md"]));
+        assert!(args.windows(2).any(|w| w == ["--thinking", "low"]));
     }
 
     #[test]

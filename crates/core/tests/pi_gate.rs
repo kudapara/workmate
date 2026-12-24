@@ -82,6 +82,7 @@ fn run(allow: bool) -> (Vec<PiEvent>, PathBuf) {
         env: vec![("PI_OFFLINE".into(), "1".into())],
         persona_file: None,
         session: Default::default(),
+        thinking: String::new(),
     };
     let (tx, rx) = mpsc::channel();
     let pi = Pi::spawn(&config, move |event| {
@@ -169,6 +170,7 @@ fn a_one_shot_question_returns_the_models_answer() {
         env: vec![("PI_OFFLINE".into(), "1".into())],
         persona_file: None,
         session: Default::default(),
+        thinking: String::new(),
     };
     let steps = [Step { what: "bash: cargo test".into(), failed: Some("1 test failed".into()) }, Step { what: "edit: src/lib.rs".into(), failed: None }];
     let answer = workmate_core::pi::one_shot(&config, "fake-model", SUMMARY_SYSTEM, &summary_prompt("fix the build", &steps), Duration::from_secs(60));
@@ -211,6 +213,7 @@ fn a_reopened_session_carries_its_context_and_a_new_one_does_not() {
         env: vec![("PI_OFFLINE".into(), "1".into())],
         persona_file: None,
         session,
+        thinking: String::new(),
     };
     // One turn in the given session; returns the session file Pi reports afterwards.
     let turn = |session: PiSession, words: &str| -> Option<String> {

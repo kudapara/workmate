@@ -1,8 +1,9 @@
 //! End-to-end check of computer use against the real Pi agent and the real driver.
 //!
 //! A fake local model asks for the window list and then for the state of the first window. The
-//! test checks that both calls pass Workmate's approval gate, reach the driver, and that the
-//! screenshot comes back to the model as an image.
+//! test checks that both calls pass Workmate's approval gate, reach the driver, that the
+//! screenshot comes back to the model as an image, and that the rules for working on the screen
+//! are in the system prompt the model is sent (they once went only where Pi never shows them).
 //!
 //! Needs Node.js, Pi installed in `pi/` (`cd pi && npm install --ignore-scripts`), a desktop
 //! session with at least one window, and on macOS Accessibility and Screen Recording for the
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use workmate_core::approval::{Decision, Policy};
 use workmate_core::pi::{Pi, PiConfig, PiEvent, find_pi, write_mcp_config};
+use workmate_core::session::{SCREEN_RULES, Screen, persona};
 
 #[test]
 #[ignore = "needs Node.js, Pi installed in pi/ and a desktop session"]
@@ -56,6 +58,8 @@ fn the_agent_reads_a_window_and_the_model_sees_the_screenshot() {
     config["mcpServers"]["computer"]["args"] = json!([]);
     std::fs::write(agent_dir.join("mcp.json"), config.to_string()).unwrap();
 
+    let persona_file = agent_dir.join("workmate-persona.md");
+    std::fs::write(&persona_file, persona("Mhofu", "eland", Screen::Looking)).unwrap();
     let config = PiConfig {
         program: find_pi("", &[root.clone()]).expect("Pi is installed in pi/node_modules (cd pi && npm install --ignore-scripts)"),
         agent_dir,
@@ -64,8 +68,9 @@ fn the_agent_reads_a_window_and_the_model_sees_the_screenshot() {
         provider: "fake".into(),
         model: "fake-model".into(),
         env: vec![("PI_OFFLINE".into(), "1".into())],
-        persona_file: None,
+        persona_file: Some(persona_file),
         session: Default::default(),
+        thinking: String::new(),
     };
     let (tx, rx) = mpsc::channel();
     let pi = Pi::spawn(&config, move |event| {
@@ -104,6 +109,8 @@ fn the_agent_reads_a_window_and_the_model_sees_the_screenshot() {
         [("mcp__computer__list_windows".to_owned(), Decision::Allow), ("mcp__computer__get_window_state".to_owned(), Decision::Allow)],
         "both calls passed the gate and looking was allowed\n{trace}"
     );
+    let system = requests[0]["system"].as_str().unwrap_or("");
+    assert!(system.contains(SCREEN_RULES), "the model is told how to work on the screen, in the prompt it actually reads: {system}");
     for tool in ["mcp__computer__list_windows", "mcp__computer__get_window_state"] {
         assert!(events.iter().any(|e| matches!(e, PiEvent::ToolEnd { tool: t, is_error: false, .. } if t == tool)), "{tool} succeeded\n{trace}");
     }

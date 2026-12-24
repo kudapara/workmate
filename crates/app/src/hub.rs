@@ -13,7 +13,7 @@ use rune::{AppHandle, OverlayHandle};
 use workmate_core::delegation;
 use workmate_core::journal::{Delegation, Journal};
 use workmate_core::pi::{self, Pi, PiConfig, PiEvent, PiSession};
-use workmate_core::session::{AgentStatus, Effect, Line, Mood, PendingGate, Role, Session, persona};
+use workmate_core::session::{AgentStatus, Effect, Line, Mood, PendingGate, Role, Screen, Session, persona};
 use workmate_core::settings::{self, Settings};
 use workmate_core::{now_ms, paths, sessions};
 
@@ -754,6 +754,13 @@ impl Hub {
                 env.push((workmate_core::decisions::KEY_ENV.to_owned(), key));
             }
         }
+        // What the system prompt says about the screen: the decisions rules only when the
+        // computer server will really have a decisions model to ask.
+        let screen = match (settings.computer_use && crate::COMPUTER_USE_BUILT, deciding && (env.iter().any(|(var, _)| var == workmate_core::decisions::KEY_ENV) || std::env::var_os(workmate_core::decisions::KEY_ENV).is_some())) {
+            (false, _) => Screen::Off,
+            (true, false) => Screen::Looking,
+            (true, true) => Screen::Deciding,
+        };
         // Tells the MCP server which agent is calling and how deep delegation may go.
         let primary_session = self.session().session_id.clone();
         env.push(("WORKMATE_AGENT_SESSION".to_owned(), primary_session));
@@ -790,7 +797,7 @@ impl Hub {
         let prepared = std::fs::create_dir_all(&agent_dir)
             .and_then(|_| std::fs::write(&gate, GATE_EXTENSION))
             .and_then(|_| std::fs::write(&screens, SCREENS_EXTENSION))
-            .and_then(|_| std::fs::write(&persona_file, persona(totem.name, totem.animal)))
+            .and_then(|_| std::fs::write(&persona_file, persona(totem.name, totem.animal, screen)))
             .and_then(|_| pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model));
         if let Err(e) = prepared {
             return self.set_agent_off(format!("Could not prepare the agent's files: {e}"));
@@ -813,6 +820,7 @@ impl Hub {
             env,
             persona_file: Some(persona_file),
             session: pi_session,
+            thinking: settings.thinking.clone(),
         };
         *lock(&self.launch) = Some(config.clone());
         let hub = self.clone();
@@ -978,6 +986,13 @@ impl Hub {
                 env.push((workmate_core::decisions::KEY_ENV.to_owned(), key));
             }
         }
+        // What the system prompt says about the screen: the decisions rules only when the
+        // computer server will really have a decisions model to ask.
+        let screen = match (settings.computer_use && crate::COMPUTER_USE_BUILT, deciding && (env.iter().any(|(var, _)| var == workmate_core::decisions::KEY_ENV) || std::env::var_os(workmate_core::decisions::KEY_ENV).is_some())) {
+            (false, _) => Screen::Off,
+            (true, false) => Screen::Looking,
+            (true, true) => Screen::Deciding,
+        };
         env.push(("WORKMATE_AGENT_SESSION".to_owned(), session_id.to_owned()));
         env.push(("WORKMATE_AGENT_DEPTH".to_owned(), depth.to_string()));
         env.push(("WORKMATE_MAX_DEPTH".to_owned(), settings.max_depth.max(1).to_string()));
@@ -996,7 +1011,7 @@ impl Hub {
             std::fs::create_dir_all(&agent_dir)?;
             std::fs::write(&gate, GATE_EXTENSION)?;
             std::fs::write(&screens, SCREENS_EXTENSION)?;
-            std::fs::write(&persona_file, persona(totem.name, totem.animal))?;
+            std::fs::write(&persona_file, persona(totem.name, totem.animal, screen))?;
             pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model)
         };
         prepare().map_err(|e| format!("Could not prepare the agent's files: {e}"))?;
@@ -1010,6 +1025,7 @@ impl Hub {
             env,
             persona_file: Some(persona_file),
             session: PiSession::New,
+            thinking: settings.thinking.clone(),
         })
     }
 

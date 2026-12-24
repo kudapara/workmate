@@ -51,7 +51,8 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   extra tools the chat model can call: `locate` (a `box` question over a fresh screenshot: where
   to click) and `judge_screen` (a `noul` or `choice` question: is this so, which screen is this).
   With one set, screen decisions go to it by rule, because it is quicker and cheaper than a chat
-  turn: `click` takes a `target` description instead of x,y; every action takes `expect`, a
+  turn: `click` and `scroll` take a `target` description instead of x,y, and `drag` takes
+  `from_target` and `to_target`; every action takes `expect`, a
   sentence checked on a fresh screenshot afterwards (Yes at 90%+, No at 10% or less, else Unsure);
   `wait_until` replaces sleep-and-reread; and window reads carry no screenshot unless asked for.
   Set it with `decider <name>`, turn it off with `decider off`, or use Setup. It needs an
@@ -190,6 +191,32 @@ server, `workmate computer`, with the driver's window tools.
   the agent reads go to your model provider. Every click, keystroke, typed text and app launch
   asks first. Lock-screen, log-out and empty-trash key combinations, and typed commands that pipe
   a download into a shell, are always refused.
+- **The screen is the way in.** The agent's system prompt tells it to do a screen task as you
+  would, by looking at the window and acting in it, and not to go around it: no downloading a
+  page's code, reading an app's files or the browser's cache, injecting scripts or measuring
+  screenshots with scripts. These rules live in the system prompt (`persona` in
+  `crates/core/src/session.rs`) because Pi does not show the model an MCP server's own
+  instructions for tools it declares directly; rules sent only that way never arrive.
+- **Acting and looking are one step.** Every click, drag, scroll and keystroke answers with a
+  picture of the window taken after it (or, with a decisions model and `expect`, a verdict, and
+  the picture only when the verdict is not a clear Yes). The agent never needs a second call to
+  see what it did. Every picture of a window is taken at one size, so x,y always means a pixel
+  of the newest one.
+- **The chat model plans, the decisions model operates.** With a decisions model set, the agent
+  has `operate`: it gives a goal ("every pot is in bloom") and up to eight moves, each with the
+  sentence that says when it is the right one and the action it makes. The computer server then
+  runs the loop itself: screenshot, one decisions request (is the goal reached, which move
+  fits), make the move, look again, with no chat turn in between. It hands back, with the
+  picture, when the goal is reached, no move fits, the choice is unsure (under 40%), the moves
+  run out (`max_steps`, default 12) or you cancel. One approval covers the loop and is judged by
+  its strictest move. A drag can be given as `from_target` plus `by_x`, `by_y`, so the loop can
+  steer by small nudges.
+- **Adjusting by feel.** `adjust` drags one handle a little, looks, asks the decisions model which way is better, and halves the nudge each time the answer flips, until one visible objective is true. No chat turn sits inside that loop.
+- **Built for speed.** A chat turn costs seconds before it says anything, so the loop above keeps
+  the chat model out of each move: one decisions request per step answers "done?", "which
+  move?" and "where is everything the moves point at?" together. Pictures travel as JPEG (about
+  a tenth of a PNG). The chat model's reasoning level is `thinking` in `settings.json`, `low` by
+  default (`off`, `minimal`, `low`, `medium`, `high`; empty leaves Pi's own default).
 - **Background first.** Input goes to one window and leaves your pointer alone. When that cannot
   work the driver says so, and taking over the mouse and keyboard (`foreground`) is a separate
   request that is labelled in the approval prompt.

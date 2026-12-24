@@ -48,7 +48,7 @@ pub const COMPUTER_USE_BUILT: bool = cfg!(feature = "computer-use");
 
 #[cfg(feature = "computer-use")]
 fn run_computer() -> std::process::ExitCode {
-    match workmate_computer::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+    match workmate_computer::serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("workmate computer: {e}");

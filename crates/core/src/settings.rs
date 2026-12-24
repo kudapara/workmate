@@ -53,6 +53,10 @@ pub struct Settings {
     pub roam: bool,
     /// Where the pet was last left, as fractions of the screen's free width and height.
     pub pet_at: Option<[f32; 2]>,
+    /// How long the chat model reasons before each reply: off, minimal, low, medium or high.
+    /// Low by default: the pet answers in a sentence or two and works in short steps, and every
+    /// step waits on this. Empty leaves it to Pi (medium).
+    pub thinking: String,
     /// How many delegated worker agents may run at the same time. At least 1.
     pub max_children: u32,
     /// How deep delegation may nest: 1 means children cannot delegate further.
@@ -86,6 +90,7 @@ impl Default for Settings {
             computer_use: false,
             roam: true,
             pet_at: None,
+            thinking: "low".to_owned(),
             max_children: 3,
             max_depth: 1,
             child_model: String::new(),
