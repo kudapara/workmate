@@ -35,6 +35,16 @@ pub struct Line {
     pub role: Role,
     pub text: String,
     pub at: i64,
+    /// For the line that sums up a turn's work: each tool call it stands for, in order, so the
+    /// line can be opened to see what was run. Empty on every other line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<crate::progress::Step>,
+}
+
+impl Line {
+    pub fn new(role: Role, text: impl Into<String>, at: i64) -> Line {
+        Line { role, text: text.into(), at, steps: Vec::new() }
+    }
 }
 
 /// What the agent is doing right now.
@@ -84,6 +94,9 @@ pub enum Effect {
     AnswerGate { request_id: String, allow: bool },
     Speak(String),
     Notify { title: String, body: String },
+    /// Like `Notify`, but only worth posting when the user is not already looking at Workmate:
+    /// a long piece of work has ended, or has failed.
+    Attention { title: String, body: String },
     SaveSettings,
     /// The agent's configuration changed; start it again with the new settings.
     RestartAgent,
@@ -110,6 +123,11 @@ pub enum SummaryFor {
 const MAX_LINES: usize = 200;
 const SLEEP_AFTER_MS: i64 = 10 * 60_000;
 const HAPPY_FOR_MS: i64 = 6_000;
+/// A turn with no tool calls that ends sooner than this is a quick answer the user is still
+/// looking at, not something to be called back for.
+const NOTIFY_AFTER_MS: i64 = 10_000;
+/// The most of a reply that goes in a notification.
+const NOTIFY_CHARS: usize = 160;
 
 pub struct Session {
     pub journal: Journal,
@@ -153,6 +171,10 @@ pub struct Session {
     /// What the user asked for in the current turn, for the summary model.
     progress_request: String,
     pub gates: VecDeque<PendingGate>,
+    /// Requests typed while the agent was working, waiting their turn (see `queue_while_busy`).
+    pub queue: VecDeque<String>,
+    /// The model error of the turn under way, if it had one, for the notification at its end.
+    turn_error: Option<String>,
     pub agent: AgentStatus,
     /// Local UTC offset in seconds, for "today" and clock display.
     pub utc_offset_secs: i64,
@@ -193,6 +215,8 @@ impl Session {
             progress_anchor: 0,
             progress_request: String::new(),
             gates: VecDeque::new(),
+            queue: VecDeque::new(),
+            turn_error: None,
             agent: AgentStatus::Off("The agent has not started yet.".into()),
             utc_offset_secs,
             last_input_at: now_ms,
@@ -208,7 +232,7 @@ impl Session {
     /// Begins a delegated worker's turn: the briefing is the user's ask, and tool progress is
     /// tracked under it.
     pub fn begin_delegation(&mut self, prompt: String, now_ms: i64) {
-        self.transcript.push(Line { role: Role::User, text: prompt.clone(), at: now_ms });
+        self.transcript.push(Line::new(Role::User, prompt.clone(), now_ms));
         self.progress.start(now_ms);
         self.progress_anchor = self.transcript.len();
         self.progress_request = prompt;
@@ -228,6 +252,8 @@ impl Session {
         self.progress_anchor = 0;
         self.progress_request.clear();
         self.gates.clear();
+        self.queue.clear();
+        self.turn_error = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.last_input_at = now_ms;
@@ -248,6 +274,8 @@ impl Session {
         self.progress_anchor = self.transcript.len();
         self.progress_request.clear();
         self.gates.clear();
+        self.queue.clear();
+        self.turn_error = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.last_input_at = now_ms;
@@ -300,7 +328,7 @@ impl Session {
         if text.trim().is_empty() {
             return;
         }
-        self.transcript.push(Line { role, text, at: now_ms });
+        self.transcript.push(Line::new(role, text, now_ms));
         if self.transcript.len() > MAX_LINES {
             let extra = self.transcript.len() - MAX_LINES;
             // Old lines fall off the front, so the place kept for the summary moves up with them.
@@ -423,6 +451,14 @@ impl Session {
             return effects;
         }
         self.spoken = false;
+        // A request typed while the agent works waits its turn, if the user set things up that
+        // way. It joins the conversation when it is sent, not before.
+        if let Command::Ask(text) = &parsed {
+            if self.settings.queue_while_busy && self.agent == AgentStatus::Ready && self.is_busy() && self.gates.is_empty() {
+                self.queue.push_back(text.clone());
+                return effects;
+            }
+        }
         self.say(Role::User, input.trim(), now_ms);
         match parsed {
             Command::Empty => {}
@@ -439,6 +475,9 @@ impl Session {
             Command::StopTimer => {
                 if self.pomodoro.is_running() {
                     effects.extend(self.stop_timer(now_ms, true));
+                } else if self.is_busy() {
+                    // "stop" with no timer running can only mean the work in hand.
+                    effects.extend(self.cancel(now_ms));
                 } else {
                     self.say(Role::Pet, "No timer is running.", now_ms);
                 }
@@ -507,11 +546,17 @@ impl Session {
             Command::Help => self.say(Role::Pet, command::HELP, now_ms),
             Command::Cancel => {
                 if self.is_busy() {
-                    effects.extend(self.deny_all_gates(now_ms));
-                    effects.push(Effect::Abort);
-                    self.say(Role::Pet, "Stopping.", now_ms);
+                    effects.extend(self.cancel(now_ms));
                 } else {
                     self.say(Role::Pet, "Nothing to cancel.", now_ms);
+                }
+            }
+            Command::RestartAgent => {
+                if self.is_busy() {
+                    self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then restart.", now_ms);
+                } else {
+                    self.say(Role::Pet, "Restarting the agent.", now_ms);
+                    effects.push(Effect::RestartAgent);
                 }
             }
             Command::Model(None) => {
@@ -644,14 +689,15 @@ impl Session {
             Command::Meeting(action) => effects.push(Effect::Meeting(action)),
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
-                    self.log(Kind::Ask, &text, json!({}), now_ms);
-                    if self.activity == Activity::Idle {
+                    // Words typed while an approval waits are the answer to it: no, and here is why.
+                    if !self.gates.is_empty() {
+                        for gate in self.gates.iter().map(|g| g.summary.clone()).collect::<Vec<_>>() {
+                            self.say(Role::System, format!("Declined: {gate}"), now_ms);
+                        }
+                        effects.extend(self.deny_all_gates(now_ms));
                         self.activity = Activity::Thinking;
-                        self.progress.start(now_ms);
-                        self.progress_anchor = self.transcript.len();
-                        self.progress_request = text.clone();
                     }
-                    effects.push(Effect::Prompt(text));
+                    effects.extend(self.ask(text, now_ms));
                 }
                 AgentStatus::Off(reason) => {
                     let reason = reason.clone();
@@ -698,6 +744,51 @@ impl Session {
             self.say(Role::Pet, "Timer stopped.", now_ms);
         }
         Vec::new()
+    }
+
+    /// Hands a request to the agent: a new turn when it is free, a steer of the one under way
+    /// when it is not.
+    fn ask(&mut self, text: String, now_ms: i64) -> Vec<Effect> {
+        self.log(Kind::Ask, &text, json!({}), now_ms);
+        if self.activity == Activity::Idle {
+            self.activity = Activity::Thinking;
+            self.progress.start(now_ms);
+            self.progress_anchor = self.transcript.len();
+            self.progress_request = text.clone();
+            self.turn_error = None;
+        }
+        vec![Effect::Prompt(text)]
+    }
+
+    /// Stops whatever the agent is doing: what waits for approval is declined, and anything
+    /// queued stays queued for the user to send or drop.
+    pub fn cancel(&mut self, now_ms: i64) -> Vec<Effect> {
+        self.last_input_at = now_ms;
+        if !self.is_busy() {
+            return Vec::new();
+        }
+        let mut effects = self.deny_all_gates(now_ms);
+        effects.push(Effect::Abort);
+        self.say(Role::Pet, "Stopping.", now_ms);
+        effects
+    }
+
+    /// Sends a queued request at once instead of in its turn: it steers the work under way, or
+    /// starts a turn when nothing is running.
+    pub fn send_queued(&mut self, index: usize, now_ms: i64) -> Vec<Effect> {
+        self.last_input_at = now_ms;
+        let Some(text) = self.queue.remove(index) else { return Vec::new() };
+        if self.agent != AgentStatus::Ready {
+            self.queue.insert(index.min(self.queue.len()), text);
+            return Vec::new();
+        }
+        self.say(Role::User, text.clone(), now_ms);
+        self.ask(text, now_ms)
+    }
+
+    /// Drops a queued request unsent.
+    pub fn remove_queued(&mut self, index: usize) {
+        self.queue.remove(index);
     }
 
     fn deny_all_gates(&mut self, now_ms: i64) -> Vec<Effect> {
@@ -833,6 +924,7 @@ impl Session {
                 }
                 if let Some(error) = error {
                     self.say(Role::System, format!("The model request failed: {error}"), now_ms);
+                    self.turn_error = Some(error);
                 }
             }
             PiEvent::ToolStart { tool, args, .. } => {
@@ -852,6 +944,9 @@ impl Session {
                 if std::mem::take(&mut self.restart_when_idle) {
                     effects.push(Effect::RestartAgent);
                 }
+                // Worth a notification when it took a while: the user has likely looked away.
+                let long = self.progress.has_steps() || self.progress.elapsed_ms(now_ms) >= NOTIFY_AFTER_MS;
+                let steps = self.progress.steps().to_vec();
                 let summary = self.progress.finish(now_ms, aborted);
                 if let Some(text) = summary {
                     // The counts go in at once. A sentence from the summary model replaces them
@@ -864,12 +959,24 @@ impl Session {
                             target: SummaryFor::Line(text.clone()),
                         });
                     }
-                    self.say_at(self.progress_anchor, Role::Tool, text, now_ms);
+                    self.say_at(self.progress_anchor, Role::Tool, text, steps, now_ms);
                 }
+                let error = self.turn_error.take();
                 self.progress.reset();
                 self.progress_request.clear();
                 self.activity = Activity::Idle;
                 self.streaming.clear();
+                let next = if aborted || error.is_some() || self.agent != AgentStatus::Ready { None } else { self.queue.pop_front() };
+                if let Some(text) = next {
+                    // The next request in the queue takes its turn.
+                    self.say(Role::User, text.clone(), now_ms);
+                    effects.extend(self.ask(text, now_ms));
+                } else if let Some(error) = error {
+                    effects.push(Effect::Attention { title: "Workmate hit a problem".into(), body: brief(&error, NOTIFY_CHARS) });
+                } else if long && !aborted {
+                    let said = self.transcript.iter().rev().take_while(|l| l.role != Role::User).find(|l| l.role == Role::Pet).map(|l| l.text.clone());
+                    effects.push(Effect::Attention { title: "Workmate is done".into(), body: brief(said.as_deref().unwrap_or("The work you asked for has finished."), NOTIFY_CHARS) });
+                }
             }
             PiEvent::Gate { request_id, tool, input } => {
                 let summary = approval::describe(&tool, &input);
@@ -912,7 +1019,9 @@ impl Session {
                 self.activity = Activity::Idle;
                 self.streaming.clear();
                 let code = code.map(|c| format!(" (exit code {c})")).unwrap_or_default();
-                self.agent = AgentStatus::Off(format!("The agent process stopped{code}. Restart Workmate to bring it back."));
+                self.turn_error = None;
+                self.agent = AgentStatus::Off(format!("The agent process stopped{code}. Press \"Restart agent\", or type \"restart agent\", to bring it back."));
+                effects.push(Effect::Attention { title: "The agent stopped".into(), body: "Open Workmate to restart it.".into() });
             }
         }
         effects
@@ -1042,9 +1151,9 @@ impl Session {
         vec![Effect::SaveSettings]
     }
 
-    fn say_at(&mut self, index: usize, role: Role, text: String, now_ms: i64) {
+    fn say_at(&mut self, index: usize, role: Role, text: String, steps: Vec<crate::progress::Step>, now_ms: i64) {
         let index = index.min(self.transcript.len());
-        self.transcript.insert(index, Line { role, text, at: now_ms });
+        self.transcript.insert(index, Line { role, text, at: now_ms, steps });
         if self.transcript.len() > MAX_LINES {
             let extra = self.transcript.len() - MAX_LINES;
             self.transcript.drain(..extra);
@@ -1139,6 +1248,12 @@ pub const SCREEN_RULES: &str = "Working on the screen. The computer tools (mcp__
 
 /// What changes when a decisions model is attached.
 pub const DECIDING_RULES: &str = "A decisions model is attached, and it is the one that operates the screen. You are slow at it: every turn of yours costs many seconds, and it looks, chooses and acts in about one. So you have no click, drag, type or key tools of your own. You are the planner. (1) Look: read the window with include_screenshot: true and understand what is there and what would count as finished. (2) Call operate with the goal, as one sentence that is visibly true when the work is finished, and the moves that could be right. Each move has a when, which describes something visible in the window that calls for it (not your intention: the decisions model sees the picture, not your plan), and the action it makes. Aim actions at visible things with target, from_target and to_target; give an empty place as x,y read from the picture; for steering offer small opposite nudges (drag from_target with by_x, by_y). For a single step, give one move and max_steps 1. (3) It then looks, picks, acts and looks again until the goal is reached or no move fits, and hands back what it did with the picture. When it hands back short of the goal, look at the picture, improve the moves and call operate again. Put your effort into good choices, not long reasoning: do not calculate what a try would show. (4) To get one thing into position (turn a piece until its beam reaches something, slide a handle until a value shows, move a piece until it sits on a line) call adjust: name the handle to drag (control), what it turns around if it turns (around), and one visible fact that is true when it is right (objective). It nudges, looks and homes in by itself in about two seconds a nudge. So the way to work is: put each piece roughly in place with operate, then adjust each one in turn, one objective at a time, and look at the picture it returns before the next. Never nudge by hand with repeated single moves, and never work out an angle or a distance in your head. (5) To check or wait for something without acting, use judge_screen (several statements at once) and wait_until; use locate to learn where something is.";
+
+/// The first line of `text`, cut to `most` characters, for a notification.
+fn brief(text: &str, most: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    if line.chars().count() > most { format!("{}…", line.chars().take(most).collect::<String>()) } else { line.to_owned() }
+}
 
 /// What Workmate adds to the agent's system prompt.
 pub fn persona(pet_name: &str, pet_animal: &str, screen: Screen) -> String {
@@ -1472,6 +1587,79 @@ mod tests {
         assert_eq!(s.session_id, first_id);
         assert_eq!(s.transcript.len(), 2, "the old conversation is back");
         assert_eq!(s.pi_session, None, "as saved before the agent reported its session file");
+    }
+
+    #[test]
+    fn a_long_turn_ends_with_a_notification_its_steps_kept_and_a_quick_answer_does_not() {
+        let mut s = session();
+        s.submit("tidy the downloads folder", T0);
+        s.on_agent(PiEvent::ToolStart { id: "t1".into(), tool: "bash".into(), args: json!({"command": "ls ~/Downloads"}) }, T0 + 100);
+        s.on_agent(PiEvent::ToolEnd { id: "t1".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 200);
+        s.on_agent(PiEvent::MessageEnd { text: "Tidied: 14 files moved.\nNothing was deleted.".into(), error: None }, T0 + 300);
+        let effects = s.on_agent(PiEvent::Settled { aborted: false }, T0 + 400);
+        assert!(effects.contains(&Effect::Attention { title: "Workmate is done".into(), body: "Tidied: 14 files moved.".into() }), "{effects:?}");
+        let work = s.transcript.iter().find(|l| l.role == Role::Tool).unwrap();
+        assert_eq!(work.steps.iter().map(|step| step.what.as_str()).collect::<Vec<_>>(), vec!["bash: ls ~/Downloads"], "the line can be opened to see what ran");
+        let kept: Line = serde_json::from_str(&serde_json::to_string(work).unwrap()).unwrap();
+        assert_eq!(&kept, work, "and the steps are saved with the conversation");
+
+        s.submit("what is 2 + 2", T0 + 1_000);
+        s.on_agent(PiEvent::MessageEnd { text: "4.".into(), error: None }, T0 + 2_000);
+        assert_eq!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 2_100), vec![], "a quick answer is not a notification");
+
+        s.submit("fetch the report", T0 + 3_000);
+        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()) }, T0 + 3_500);
+        assert_eq!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 3_600), vec![Effect::Attention { title: "Workmate hit a problem".into(), body: "429 rate limited".into() }]);
+    }
+
+    #[test]
+    fn requests_typed_during_work_steer_it_or_wait_their_turn() {
+        let mut s = session();
+        s.submit("export the invoices", T0);
+        assert_eq!(s.submit("as PDF, not CSV", T0 + 1), vec![Effect::Prompt("as PDF, not CSV".into())], "by default the words reach the agent at once");
+
+        s.settings.queue_while_busy = true;
+        assert_eq!(s.submit("then email them to Tariro", T0 + 2), vec![]);
+        assert_eq!(s.queue, ["then email them to Tariro"]);
+        assert!(!s.transcript.iter().any(|l| l.text.contains("email them")), "a queued request is not in the conversation yet");
+        assert_eq!(s.submit("note: invoices exported", T0 + 3), vec![], "built-in commands never queue");
+        assert_eq!(last(&s), "Noted.");
+
+        let effects = s.on_agent(PiEvent::Settled { aborted: false }, T0 + 500);
+        assert_eq!(effects, vec![Effect::Prompt("then email them to Tariro".into())], "it is sent when the work ends, with no notification in between");
+        assert!(s.queue.is_empty() && s.is_busy());
+        assert_eq!(last(&s), "then email them to Tariro");
+
+        s.submit("and file the receipts", T0 + 600);
+        s.submit("and archive last year", T0 + 601);
+        assert_eq!(s.send_queued(1, T0 + 602), vec![Effect::Prompt("and archive last year".into())], "send now steers");
+        s.submit("cancel", T0 + 700);
+        s.on_agent(PiEvent::Settled { aborted: true }, T0 + 800);
+        assert_eq!(s.queue, ["and file the receipts"], "stopping keeps the queue and does not send it");
+        assert!(!s.is_busy());
+        assert_eq!(s.send_queued(0, T0 + 900), vec![Effect::Prompt("and file the receipts".into())]);
+        assert!(s.is_busy(), "sending a queued request while idle starts a turn");
+    }
+
+    #[test]
+    fn stop_with_no_timer_stops_the_agent_and_a_typed_reply_declines_an_approval() {
+        let mut s = session();
+        s.submit("clean the build folders", T0);
+        s.on_agent(PiEvent::Gate { request_id: "g1".into(), tool: "bash".into(), input: json!({"command": "rm -rf dist"}) }, T0 + 1);
+        let effects = s.submit("no, only the cache folder", T0 + 2);
+        assert_eq!(effects, vec![Effect::AnswerGate { request_id: "g1".into(), allow: false }, Effect::Prompt("no, only the cache folder".into())]);
+        assert!(s.gates.is_empty());
+        assert_eq!(s.activity, Activity::Thinking);
+        assert!(s.transcript.iter().any(|l| l.role == Role::System && l.text == "Declined: bash: rm -rf dist"));
+
+        assert_eq!(s.submit("stop", T0 + 3), vec![Effect::Abort], "no timer is running, so stop means the work");
+        s.on_agent(PiEvent::Settled { aborted: true }, T0 + 4);
+        s.submit("stop", T0 + 5);
+        assert_eq!(last(&s), "No timer is running.");
+
+        s.on_agent(PiEvent::Exited(Some(1)), T0 + 6);
+        assert!(matches!(&s.agent, AgentStatus::Off(reason) if reason.contains("restart agent")));
+        assert_eq!(s.submit("restart agent", T0 + 7), vec![Effect::RestartAgent]);
     }
 
     #[test]

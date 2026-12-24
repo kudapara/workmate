@@ -66,10 +66,11 @@ pub fn live_prompt(request: &str, steps: &[Step]) -> String {
 }
 
 /// One tool call as the summary model is told about it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Step {
     pub what: String,
     /// The first line of the error, when the call failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
 }
 
@@ -165,6 +166,11 @@ impl Progress {
 
     pub fn is_active(&self) -> bool {
         self.started_at.is_some()
+    }
+
+    /// How long the turn has been running; zero when none is.
+    pub fn elapsed_ms(&self, now_ms: i64) -> i64 {
+        self.started_at.map_or(0, |at| now_ms.saturating_sub(at))
     }
 
     pub fn has_steps(&self) -> bool {

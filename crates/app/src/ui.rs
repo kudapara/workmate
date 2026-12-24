@@ -2,13 +2,15 @@
 //! (conversation, journal, setup). Both are views of the same [`Hub`] session.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rune::{Color, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use workmate_core::journal::{Entry, Kind};
 use workmate_core::roam::{Gait, Roam, Wish};
+use workmate_core::progress::Step;
 use workmate_core::session::{AgentStatus, Line, Mood, PendingGate, Role, Session};
-use workmate_core::{format_clock, now_ms, pomodoro, settings};
+use workmate_core::{command, format_clock, now_ms, pomodoro, settings};
 
 use crate::hub::{self, Hub};
 use crate::pet::sprite;
@@ -53,6 +55,7 @@ pub enum Surface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    /// The conversation.
     Link,
     Journal,
     Agents,
@@ -60,6 +63,36 @@ pub enum Tab {
     Skills,
     Setup,
 }
+
+/// Which journal entries the Journal tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shelf {
+    All,
+    Notes,
+    Todos,
+    Stickies,
+    Focus,
+    /// Questions, answers and what the agent did.
+    Agent,
+}
+
+impl Shelf {
+    fn holds(self, kind: Kind) -> bool {
+        match self {
+            Shelf::All => true,
+            Shelf::Notes => kind == Kind::Note,
+            Shelf::Todos => kind == Kind::Todo,
+            Shelf::Stickies => kind == Kind::Sticky,
+            Shelf::Focus => kind == Kind::Focus,
+            Shelf::Agent => matches!(kind, Kind::Ask | Kind::Reply | Kind::Action),
+        }
+    }
+}
+
+/// The key of the work line for the turn still running, in [`Ui::expanded`].
+const LIVE_WORK: i64 = -1;
+/// How long the speech bubble stays after the pointer leaves it.
+const BUBBLE_GRACE_MS: i64 = 4_000;
 
 pub struct Ui {
     pub hub: Arc<Hub>,
@@ -73,8 +106,27 @@ pub struct Ui {
     pub decider_input: TextEdit,
     pub summary_input: TextEdit,
     pub skill_input: TextEdit,
+    /// What is being looked for in the Journal and Sessions tabs.
+    pub journal_input: TextEdit,
+    pub session_input: TextEdit,
+    pub shelf: Shelf,
+    /// Work lines opened to show their steps, by the line's time ([`LIVE_WORK`] for the turn running).
+    pub expanded: HashSet<i64>,
+    /// Finished workers whose conversation is shown in the Agents tab.
+    pub open_agents: HashSet<String>,
+    /// Whether the approval card shows its less usual answers.
+    pub gate_more: bool,
+    /// Whether the saved models are offered under the input.
+    pub model_menu: bool,
+    /// The earlier request brought back with the Up key: which one, counted from the newest, and its words.
+    recalled: Option<(usize, String)>,
+    /// The pointer is on the speech bubble, so it stays; and until when it stays after that.
+    bubble_held: bool,
+    bubble_grace: i64,
     /// Feedback from the last Setup or skill action.
     pub setup_note: String,
+    /// The same for the summary and decisions models, which sit in their own section.
+    pub models_note: String,
     pub skills_note: String,
     /// Bumped by the hub to request a redraw.
     pub rev: u64,
@@ -99,6 +151,8 @@ impl Ui {
         let model = hub.session().settings.model.clone();
         let decider = hub.session().settings.decision_model.clone();
         let summary = hub.session().settings.summary_model.clone();
+        let [panel_w, transcript_h] = hub.session().settings.panel_size.unwrap_or([PANEL_W, TRANSCRIPT_H]);
+        let (panel_w, transcript_h) = (panel_w.clamp(PANEL_MIN_W, PANEL_MAX_W), transcript_h.clamp(TRANSCRIPT_MIN_H, TRANSCRIPT_MAX_H));
         Ui {
             hub,
             surface,
@@ -110,16 +164,27 @@ impl Ui {
             decider_input: TextEdit::new(decider),
             summary_input: TextEdit::new(summary),
             skill_input: TextEdit::new(""),
+            journal_input: TextEdit::new(""),
+            session_input: TextEdit::new(""),
+            shelf: Shelf::All,
+            expanded: HashSet::new(),
+            open_agents: HashSet::new(),
+            gate_more: false,
+            model_menu: false,
+            recalled: None,
+            bubble_held: false,
+            bubble_grace: 0,
             setup_note: String::new(),
+            models_note: String::new(),
             skills_note: String::new(),
             rev: 0,
             roam: Roam::new(now_ms() as u64),
             bounds: Cell::new([0.0; 2]),
-            panel_w: PANEL_W,
-            transcript_h: TRANSCRIPT_H,
+            panel_w,
+            transcript_h,
             grab_from: [0.0; 2],
             dragging: false,
-            resize_from: [PANEL_W, TRANSCRIPT_H],
+            resize_from: [panel_w, transcript_h],
         }
     }
 
@@ -129,16 +194,35 @@ impl Ui {
         if bounds[0] <= 0.0 {
             return false;
         }
+        if self.open {
+            // The bubble is gone while the quest bar is open, and with it any pointer resting on it.
+            (self.bubble_held, self.bubble_grace) = (false, 0);
+        }
         let (wish, saved) = {
             let s = self.hub.session();
             let mood = s.mood(now);
-            let speaking = s.last_reply().is_some_and(|l| now - l.at < bubble_ms(l));
+            let speaking = s.last_reply().is_some_and(|l| self.bubble_shows(l, now));
             // It keeps still whenever it has the user's attention or is working for them.
             let may_walk = s.settings.roam && !self.open && !speaking && matches!(mood, Mood::Calm | Mood::Happy);
             (Wish { may_walk, sleepy: mood == Mood::Sleeping && !self.open }, s.settings.pet_at)
         };
         self.roam.settle(bounds, PET_BOX, saved, now);
         self.roam.step(now, bounds, PET_BOX, wish)
+    }
+}
+
+impl Ui {
+    /// Whether the pet's last words are still in the speech bubble: for their time, and for as
+    /// long as the pointer rests on them, so a long reply does not vanish while it is being read.
+    fn bubble_shows(&self, l: &Line, now: i64) -> bool {
+        now - l.at < bubble_ms(l) || self.bubble_held || now < self.bubble_grace
+    }
+
+    /// Fills the input with `words`, ready to finish or send.
+    fn fill_input(&mut self, words: &str, tx: &mut Tx) {
+        self.input = TextEdit::new(words);
+        self.recalled = None;
+        tx.focus("input", false);
     }
 }
 
@@ -187,7 +271,11 @@ fn resize_panel(ui: &mut Ui, drag: &mut Drag, _: &mut Tx) {
             ui.panel_w = (ui.resize_from[0] + drag.dx).clamp(PANEL_MIN_W, max_w);
             ui.transcript_h = (ui.resize_from[1] + drag.dy).clamp(TRANSCRIPT_MIN_H, max_h);
         }
-        Phase::Up => {}
+        Phase::Up => {
+            // Kept, like the pet's place, for the next launch.
+            let size = [ui.panel_w, ui.transcript_h];
+            ui.hub.update_settings(move |s| s.panel_size = Some(size));
+        }
     }
 }
 
@@ -198,34 +286,151 @@ pub fn init_console() -> Ui {
 fn send(ui: &mut Ui, tx: &mut Tx) {
     let words = std::mem::take(&mut ui.input.text);
     ui.input.clear();
+    ui.recalled = None;
+    ui.model_menu = false;
     if !words.trim().is_empty() {
         ui.hub.submit(&words);
     }
     tx.focus("input", false);
 }
 
+/// Text as it was written, selectable, wrapping in whatever width is left.
+fn words(body: &str, style: rune::tok::TextStyle, color: Color) -> El {
+    text(body.to_owned()).font(style).color(color).wrap().selectable(true).grow(1.0).shrink()
+}
+
+/// A block of code or a command, on a darker ground.
+fn code_box(code: String) -> El {
+    el().w_full().padding(8.0).radius(2.0).fill(theme::c(0x000000).alpha(0.45)).child(text(code).font(theme::CODE).color(ink()).wrap().wrap_anywhere().selectable(true).grow(1.0).shrink())
+}
+
+/// A reply with the commonest Markdown drawn rather than shown as marks: headings, bullets and
+/// fenced code. The persona asks for plain text, but notes and detailed answers come with these.
+/// A reply without them is one text, so it selects and copies as one.
+fn rich(source: &str, color: Color) -> El {
+    let bullet = |l: &str| l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).or_else(|| l.strip_prefix("• ")).map(str::to_owned);
+    let marked = source.contains("```") || source.contains("**") || source.lines().any(|l| l.trim_start().starts_with('#') || bullet(l.trim_start()).is_some());
+    if !marked {
+        return words(source, theme::BODY, color);
+    }
+    let unmark = |l: &str| l.replace("**", "").replace("__", "").replace('`', "");
+    fn flush(blocks: El, para: &mut String, color: Color) -> El {
+        if para.is_empty() { blocks } else { blocks.child(words(&std::mem::take(para), theme::BODY, color)) }
+    }
+    let mut blocks = col().gap(6.0).grow(1.0).shrink().min_w(0.0);
+    let mut para = String::new();
+    let mut code: Option<String> = None;
+    for raw in source.lines() {
+        if raw.trim_start().starts_with("```") {
+            blocks = match code.take() {
+                Some(body) => blocks.child(code_box(body)),
+                None => {
+                    code = Some(String::new());
+                    flush(blocks, &mut para, color)
+                }
+            };
+            continue;
+        }
+        if let Some(body) = code.as_mut() {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(raw);
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            blocks = flush(blocks, &mut para, color);
+        } else if trimmed.starts_with('#') {
+            blocks = flush(blocks, &mut para, color).child(words(&unmark(trimmed.trim_start_matches('#').trim()), theme::STRONG, color));
+        } else if let Some(item) = bullet(trimmed) {
+            blocks = flush(blocks, &mut para, color).child(row().w_full().gap(8.0).items_start().child(text("•").font(theme::BODY).color(dim())).child(words(&unmark(&item), theme::BODY, color)));
+        } else {
+            if !para.is_empty() {
+                para.push('\n');
+            }
+            para.push_str(&unmark(trimmed));
+        }
+    }
+    if let Some(body) = code {
+        blocks = blocks.child(code_box(body));
+    }
+    flush(blocks, &mut para, color)
+}
+
 /// One transcript line: a role mark in the gutter, then the words. Never clamped: a long
-/// reply is shown in full and the surrounding viewport scrolls.
+/// reply is shown in full and the surrounding viewport scrolls. Who is speaking has a fixed
+/// colour; only the pet's mark takes the mood's, so a reply never turns red because an approval
+/// is waiting.
 fn line(l: &Line, tint: Color) -> El {
-    let (mark, mark_color, body_color, style) = match l.role {
-        Role::User => ("›", ink(), ink(), theme::BODY),
-        Role::Pet => ("◆", tint, tint.alpha(0.95), theme::BODY),
-        Role::System => ("!", theme::c(theme::AMBER), theme::c(theme::AMBER), theme::BODY),
-        Role::Tool => ("⌁", dim(), dim(), theme::CODE),
+    let amber = theme::c(theme::AMBER);
+    let (mark, mark_color, body) = match l.role {
+        Role::User => ("›", dim(), words(&l.text, theme::BODY, theme::quiet())),
+        Role::Pet => ("◆", tint, rich(&l.text, ink())),
+        Role::System => ("!", amber, words(&l.text, theme::BODY, amber)),
+        Role::Tool => ("⌁", dim(), words(&l.text, theme::CODE, dim())),
     };
-    row()
+    row().w_full().gap(8.0).items_start().child(text(mark).font(theme::CODE).color(mark_color).w(12.0)).child(body)
+}
+
+/// The line that stands for a turn's work: what was done in a sentence and in counts, and, when
+/// pressed, every command, file and click behind it, with the ones that failed marked.
+fn work_line(summary: &str, steps: &[Step], key: i64, open: bool) -> El {
+    let red = theme::c(theme::RED);
+    let head = row()
+        .key(format!("work-{key}"))
+        .role("button")
+        .label(if open { "Hide the steps" } else { "Show the steps" })
+        .focusable(true)
         .w_full()
         .gap(8.0)
         .items_start()
-        .child(text(mark).font(theme::CODE).color(mark_color).w(12.0))
-        .child(text(l.text.clone()).font(style).color(body_color).wrap().selectable(true).grow(1.0).shrink())
+        .radius(2.0)
+        .hover_fill(dim().alpha(0.08))
+        .child(text(if open { "▾" } else { "▸" }).font(theme::CODE).color(dim()).w(12.0))
+        .child(text(summary.to_owned()).font(theme::CODE).color(dim()).wrap().grow(1.0).shrink())
+        .on_press(move |ui: &mut Ui| {
+            if !ui.expanded.remove(&key) {
+                ui.expanded.insert(key);
+            }
+        });
+    if !open {
+        return head;
+    }
+    let mut list = col().w_full().pl(20.0).gap(3.0);
+    for (i, step) in steps.iter().enumerate() {
+        list = list.child(words(&format!("{}. {}", i + 1, step.what), theme::CODE, if step.failed.is_some() { red } else { theme::quiet() }));
+        if let Some(why) = &step.failed {
+            list = list.child(el().w_full().pl(18.0).child(words(&format!("failed: {why}"), theme::CODE, red.alpha(0.85))));
+        }
+    }
+    col().w_full().gap(5.0).child(head).child(list)
 }
 
-fn transcript_lines(s: &Session, tint: Color, keep: usize) -> El {
+/// A few things to try, shown until the user has said something.
+fn starters(tint: Color) -> El {
+    let fill = |key: &'static str, caption: &'static str, words: &'static str| button(key, caption, tint).on_press(move |ui: &mut Ui, tx: &mut Tx| ui.fill_input(words, tx));
+    let run = |key: &'static str, caption: &'static str, words: &'static str| button(key, caption, tint).on_press(move |ui: &mut Ui| ui.hub.submit(words));
+    col().w_full().pt(6.0).gap(8.0).child(label("Try one", dim())).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(fill("try-note", "note: ...", "note: "))
+            .child(fill("try-todo", "todo: ...", "todo: "))
+            .child(fill("try-focus", "pomodoro 25 on ...", "pomodoro 25 on "))
+            .child(run("try-today", "today", "today"))
+            .child(run("try-help", "help", "help")),
+    )
+}
+
+fn transcript_lines(ui: &Ui, s: &Session, tint: Color, keep: usize) -> El {
     let live = s.progress.live_line();
     let keep = keep.saturating_sub(usize::from(live.is_some()));
     let lines = &s.transcript[s.transcript.len().saturating_sub(keep)..];
-    let mut list = col().w_full().gap(7.0).children(lines.iter().map(|l| line(l, tint)));
+    let mut list = col().w_full().gap(7.0).children(lines.iter().map(|l| {
+        if l.role == Role::Tool && !l.steps.is_empty() { work_line(&l.text, &l.steps, l.at, ui.expanded.contains(&l.at)) } else { line(l, tint) }
+    }));
     if let Some(text) = live {
         // All of the current turn's tool calls collapse into this one periodically refreshed line.
         // Above the counts, the summary model's latest sentence on the work so far, once there is one.
@@ -233,20 +438,22 @@ fn transcript_lines(s: &Session, tint: Color, keep: usize) -> El {
             Some(note) => format!("{note}\n{text}"),
             None => text.to_owned(),
         };
-        let live_line = Line { role: Role::Tool, text, at: 0 };
-        list = list.child(line(&live_line, tint));
+        list = list.child(work_line(&text, s.progress.steps(), LIVE_WORK, ui.expanded.contains(&LIVE_WORK)));
     }
     if !s.streaming.is_empty() {
-        let partial = Line { role: Role::Pet, text: format!("{}▍", s.streaming), at: 0 };
+        let partial = Line::new(Role::Pet, format!("{}▍", s.streaming), 0);
         list = list.child(line(&partial, tint));
+    }
+    if !s.is_busy() && !s.transcript.iter().any(|l| l.role == Role::User) {
+        list = list.child(starters(tint));
     }
     list
 }
 
 /// The whole conversation in a scrolling viewport that follows the newest line. Scrolling up
 /// stays where the user put it until they scroll back to the bottom; the window itself resizes.
-fn transcript(s: &Session, tint: Color) -> El {
-    col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript_lines(s, tint, 200))
+fn transcript(ui: &Ui, s: &Session, tint: Color) -> El {
+    col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript_lines(ui, s, tint, 200))
 }
 
 /// The offer to listen to a meeting that was noticed or is on the calendar, and its answers.
@@ -273,9 +480,11 @@ fn meeting_offer_card(offer: &workmate_core::meeting::Offer) -> El {
         .child(actions)
 }
 
-/// The approval card: what the agent wants to run, and the three answers. `agent_id` is `None`
-/// for the main agent and `Some(id)` for a delegated worker agent.
-fn gate_card(agent_id: Option<String>, gate: &PendingGate, waiting: usize) -> El {
+/// The approval card: what the agent wants to run, and the answers. The two that are nearly
+/// always wanted, allow once and deny, are the buttons; the ones that widen what runs unasked
+/// are behind "More". `agent_id` is `None` for the main agent and `Some(id)` for a delegated
+/// worker agent; `next` is what waits behind this one.
+fn gate_card(ui: &Ui, who: &str, agent_id: Option<String>, gate: &PendingGate, next: Option<&str>, waiting: usize) -> El {
     let red = theme::c(theme::RED);
     let shell = matches!(gate.tool.as_str(), "bash" | "powershell");
     let detail = gate
@@ -286,22 +495,27 @@ fn gate_card(agent_id: Option<String>, gate: &PendingGate, waiting: usize) -> El
         .map(str::to_owned)
         .unwrap_or_else(|| gate.input.to_string());
     let tag = agent_id.as_deref().map(|id| format!("-{id}")).unwrap_or_default();
+    let main = agent_id.is_none();
     let id_allow = agent_id.clone();
     let id_always = agent_id.clone();
     let id_deny = agent_id.clone();
-    let mut actions = row()
+    let more = ui.gate_more;
+    let actions = row()
         .gap(8.0)
-        .child(button(format!("gate-allow{tag}"), "Allow once", theme::c(theme::GREEN)).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_allow.as_deref(), true, false)));
-    if shell {
-        actions = actions.child(button(format!("gate-always{tag}"), "Always allow", theme::c(theme::CYAN)).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_always.as_deref(), true, true)));
-    }
-    actions = actions.child(button(format!("gate-deny{tag}"), "Deny", red).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_deny.as_deref(), false, false)));
-    let more = if agent_id.is_some() {
-        if waiting > 1 { format!("SUBAGENT AUTHORIZATION REQUIRED · {} WAITING", waiting) } else { "SUBAGENT AUTHORIZATION REQUIRED".to_owned() }
-    } else if waiting > 1 {
-        format!("AUTHORIZATION REQUIRED · {} WAITING", waiting)
+        .flex_wrap()
+        .child(button(format!("gate-allow{tag}"), "Allow once", theme::c(theme::GREEN)).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_allow.as_deref(), true, false)))
+        .child(button(format!("gate-deny{tag}"), "Deny", red).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_deny.as_deref(), false, false)));
+    let heading = match (main, waiting > 1) {
+        (true, true) => format!("{who} needs your OK · {} more waiting", waiting - 1),
+        (true, false) => format!("{who} needs your OK"),
+        (false, _) => "A worker needs your OK".to_owned(),
+    };
+    let asks = if shell {
+        "Wants to run this command:".to_owned()
+    } else if gate.input.get("path").is_some() {
+        format!("Wants to {} this file:", gate.tool)
     } else {
-        "AUTHORIZATION REQUIRED".to_owned()
+        format!("Wants to use {}:", gate.tool.replace("mcp__", "").replace("__", " ").replace('_', " "))
     };
     let mut card = col()
         .key(format!("gate{tag}"))
@@ -311,35 +525,155 @@ fn gate_card(agent_id: Option<String>, gate: &PendingGate, waiting: usize) -> El
         .radius(2.0)
         .fill(red.alpha(0.08))
         .border(1.0, red.alpha(0.7))
-        .child(label(more, red))
-        .child(text(format!("The agent wants to use {}:", gate.tool)).font(theme::BODY).color(ink()))
-        .child(
-            el().w_full().padding(8.0).radius(2.0).fill(theme::c(0x000000).alpha(0.45)).child(
-                text(detail).font(theme::CODE).color(ink()).wrap().wrap_anywhere().selectable(true).grow(1.0).shrink(),
-            ),
-        )
-        .child(actions);
-    if agent_id.is_none() {
-        // On its own line: four buttons do not fit the quest bar's width, and Deny must never be the one cut off.
-        let yolo = row()
-            .w_full()
-            .gap(10.0)
-            .items_center()
-            .child(button("gate-yolo", "Stop asking this session", theme::c(theme::AMBER)).on_press(|ui: &mut Ui| ui.hub.set_yolo(true)))
-            .child(text("Approves this and everything after it, until restart.").font(theme::LABEL).color(dim()).wrap().grow(1.0).shrink());
-        card = card.child(yolo);
+        .child(label(heading, red))
+        .child(text(asks).font(theme::BODY).color(ink()))
+        .child(code_box(detail));
+    // The wider answers exist only for a command or the main agent; without them there is no "More".
+    let actions = if shell || main {
+        actions.child(button(format!("gate-more{tag}"), if more { "Less" } else { "More" }, dim()).on_press(|ui: &mut Ui| ui.gate_more = !ui.gate_more))
     } else {
-        card = card.child(text("A worker agent is paused until you answer. Auto-approve, when on, covers workers too.").font(theme::LABEL).color(dim()).wrap());
+        actions
+    };
+    card = card.child(actions);
+    if more && shell {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(button(format!("gate-always{tag}"), "Always allow this", theme::c(theme::CYAN)).on_press(move |ui: &mut Ui| ui.hub.resolve_gate_for(id_always.as_deref(), true, true)))
+                .child(text("This exact command runs unasked from now on. Undo it in Setup.").font(theme::BODY).color(dim()).wrap().grow(1.0).shrink()),
+        );
+    }
+    if more && main {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(button("gate-yolo", "Stop asking", theme::c(theme::AMBER)).on_press(|ui: &mut Ui| ui.hub.set_yolo(true)))
+                .child(text("Approves this and everything after it, until Workmate restarts.").font(theme::BODY).color(dim()).wrap().grow(1.0).shrink()),
+        );
+    }
+    if let Some(next) = next {
+        card = card.child(text(format!("Next: {next}")).font(theme::CODE).color(dim()).truncate());
+    }
+    if !main {
+        card = card.child(text("This worker is paused until you answer.").font(theme::BODY).color(dim()).wrap());
     }
     card
 }
 
-fn input_row(ui: &Ui, tint: Color, busy: bool) -> El {
-    let hint = if busy { "Working. Type to steer, or \"cancel\"." } else { "Give me a quest..." };
-    row()
+/// The approvals waiting on the user: the main agent's first, then each worker's, so a worker's
+/// is never hidden behind the main conversation.
+fn gate_cards(ui: &Ui, s: &Session, who: &str, most_workers: usize) -> Vec<El> {
+    let mut cards = Vec::new();
+    if let Some(gate) = s.gates.front() {
+        cards.push(gate_card(ui, who, None, gate, s.gates.get(1).map(|g| g.summary.as_str()), s.gates.len()));
+    }
+    for agent in ui.hub.agent_snapshots().into_iter().filter(|a| !a.finished && a.gate.is_some()).take(most_workers) {
+        if let Some(gate) = agent.gate {
+            let task = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
+            cards.push(label(format!("Worker: {task}"), theme::c(theme::AMBER)));
+            cards.push(gate_card(ui, who, Some(agent.id), &gate, None, 1));
+        }
+    }
+    cards
+}
+
+/// The requests the user has made in this conversation, newest first, without repeats in a row.
+fn asked(s: &Session) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for l in s.transcript.iter().rev().filter(|l| l.role == Role::User) {
+        if all.last() != Some(&l.text) {
+            all.push(l.text.clone());
+        }
+    }
+    all
+}
+
+/// Esc, wherever it is pressed: it answers what is most pressing. An approval is declined, work
+/// under way is stopped, and only then does it put the quest bar away.
+fn escape(ui: &mut Ui) -> bool {
+    if ui.model_menu {
+        ui.model_menu = false;
+        return true;
+    }
+    let (asking, busy) = {
+        let s = ui.hub.session();
+        (!s.gates.is_empty(), s.is_busy())
+    };
+    if asking {
+        ui.hub.resolve_gate_for(None, false, false);
+    } else if busy {
+        ui.hub.cancel();
+    } else if ui.surface == Surface::Companion && ui.open {
+        ui.hub.toggle_companion();
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Keys the input takes before they are typed: Up and Down walk back through earlier requests,
+/// Tab takes the first suggestion, Cmd+Enter allows what is waiting, Esc stops.
+fn input_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
+    let browsing = ui.recalled.as_ref().is_some_and(|(_, words)| *words == ui.input.text);
+    match event.key {
+        Key::Up if ui.input.text.is_empty() || browsing => {
+            let history = asked(&ui.hub.session());
+            let at = if browsing { ui.recalled.as_ref().map_or(0, |(at, _)| at + 1) } else { 0 };
+            if let Some(words) = history.get(at) {
+                ui.input = TextEdit::new(words.clone());
+                ui.recalled = Some((at, words.clone()));
+            }
+            true
+        }
+        Key::Down if browsing => {
+            let history = asked(&ui.hub.session());
+            match ui.recalled.as_ref().and_then(|(at, _)| at.checked_sub(1)) {
+                Some(at) if at < history.len() => {
+                    ui.input = TextEdit::new(history[at].clone());
+                    ui.recalled = Some((at, history[at].clone()));
+                }
+                _ => {
+                    ui.input = TextEdit::new("");
+                    ui.recalled = None;
+                }
+            }
+            true
+        }
+        Key::Tab if !event.mods.shift => match command::suggest(&ui.input.text).first() {
+            Some(first) => {
+                ui.input = TextEdit::new(first.fill);
+                true
+            }
+            None => false,
+        },
+        Key::Enter if event.mods.cmd && !ui.hub.session().gates.is_empty() => {
+            ui.hub.resolve_gate_for(None, true, false);
+            true
+        }
+        Key::Escape => escape(ui),
+        _ => false,
+    }
+}
+
+fn input_row(ui: &Ui, s: &Session, tint: Color) -> El {
+    let hint = if !s.gates.is_empty() {
+        "Or say what to do instead..."
+    } else if !s.is_busy() {
+        "Give me a quest..."
+    } else if s.settings.queue_while_busy {
+        "Working. Type what comes next."
+    } else {
+        "Working. Type to steer."
+    };
+    let mut field = row()
         .w_full()
-        .h(36.0)
+        .min_h(36.0)
         .px(10.0)
+        .py(7.0)
         .gap(8.0)
         .items_center()
         .radius(2.0)
@@ -347,17 +681,131 @@ fn input_row(ui: &Ui, tint: Color, busy: bool) -> El {
         .border(1.0, tint.alpha(0.45))
         .child(text("›").font(theme::CLOCK).color(tint))
         .child(
+            // Several lines when there are several: Shift+Enter starts one, and a pasted error keeps its shape.
             text_input(&ui.input, theme::BODY)
                 .key("input")
                 .label("Quest")
-                .single_line()
                 .color(ink())
                 .placeholder(hint, dim())
                 .grow(1.0)
                 .shrink()
+                .max_h(120.0)
                 .on_edit(|ui: &mut Ui| &mut ui.input)
+                .on_input_key(input_key)
                 .on_submit(send),
+        );
+    if s.is_busy() {
+        field = field.child(button("stop", "Stop", theme::c(theme::RED)).on_press(|ui: &mut Ui| ui.hub.cancel()));
+    }
+    field
+}
+
+/// Why the agent is not there, and the two things that bring it back.
+fn agent_banner(reason: &str) -> El {
+    let amber = theme::c(theme::AMBER);
+    col()
+        .key("agent-off")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(2.0)
+        .fill(amber.alpha(0.07))
+        .border(1.0, amber.alpha(0.55))
+        .child(text(reason.to_owned()).font(theme::BODY).color(ink()).wrap())
+        .child(
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .child(button("agent-setup", "Open Setup", amber).on_press(|ui: &mut Ui| ui.hub.open_setup()))
+                .child(button("agent-restart", "Restart agent", amber).on_press(|ui: &mut Ui| ui.hub.start_agent())),
         )
+        .child(text("Notes, todos, the timer and the journal work without it.").font(theme::BODY).color(dim()).wrap())
+}
+
+/// Everything around the input: why the agent is off, what is queued, the commands the typing
+/// so far could become, the saved models, the input itself and a line of keys.
+fn composer(ui: &Ui, s: &Session, tint: Color) -> El {
+    let mut all = col().w_full().gap(8.0);
+    if let AgentStatus::Off(reason) = &s.agent {
+        all = all.child(agent_banner(reason));
+    }
+    for (i, queued) in s.queue.iter().enumerate() {
+        all = all.child(
+            row()
+                .key(format!("queued-{i}"))
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(label("Queued", dim()))
+                .child(text(queued.clone()).font(theme::BODY).color(theme::quiet()).truncate().grow(1.0).shrink())
+                .child(button(format!("queued-send-{i}"), "Send now", tint).on_press(move |ui: &mut Ui| ui.hub.send_queued(i)))
+                .child(button(format!("queued-drop-{i}"), "Remove", dim()).on_press(move |ui: &mut Ui| ui.hub.remove_queued(i))),
+        );
+    }
+    let offered = command::suggest(&ui.input.text);
+    if !offered.is_empty() {
+        let mut list = col().key("suggestions").w_full().gap(1.0);
+        for (i, offer) in offered.into_iter().enumerate() {
+            let fill = offer.fill;
+            list = list.child(
+                row()
+                    .key(format!("suggest-{i}"))
+                    .role("button")
+                    .label(format!("{}: {}", offer.shape, offer.what))
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(2.0)
+                    .fill(if i == 0 { tint.alpha(0.08) } else { tint.alpha(0.0) })
+                    .hover_fill(tint.alpha(0.14))
+                    .child(text(offer.shape).font(theme::CODE).color(ink()))
+                    .child(text(offer.what).font(theme::BODY).color(dim()).truncate().grow(1.0).shrink())
+                    .child(label(if i == 0 { "Tab" } else { "" }, dim()))
+                    .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.fill_input(fill, tx)),
+            );
+        }
+        all = all.child(list);
+    }
+    if ui.model_menu {
+        let current = s.settings.model.clone();
+        let mut models = row().key("model-menu").w_full().gap(8.0).flex_wrap();
+        if s.settings.models.is_empty() {
+            models = models.child(text("No saved models yet. Type \"model <id>\" to switch, or add one in Setup.").font(theme::BODY).color(dim()).wrap().grow(1.0).shrink());
+        }
+        for (i, model) in s.settings.models.iter().enumerate() {
+            let id = model.clone();
+            models = models.child(button(format!("pick-model-{i}"), model, if *model == current { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| {
+                ui.model_menu = false;
+                // Typed, so it is refused in the same words when work is under way.
+                ui.hub.submit(&format!("model {id}"));
+            }));
+        }
+        all = all.child(models);
+    }
+    let keys = if !s.gates.is_empty() {
+        "Cmd+Enter allow · Esc deny"
+    } else if s.is_busy() {
+        if s.settings.queue_while_busy { "Enter queue · Esc stop" } else { "Enter steer · Esc stop" }
+    } else if ui.surface == Surface::Companion {
+        "Enter send · Up earlier · Esc hide"
+    } else {
+        "Enter send · Shift+Enter new line · Up earlier"
+    };
+    let model = if s.settings.model.trim().is_empty() { "default model".to_owned() } else { s.settings.model.rsplit('/').next().unwrap_or_default().to_owned() };
+    let chip = el()
+        .key("model-chip")
+        .role("button")
+        .label(format!("Chat model: {model}. Press to switch."))
+        .focusable(true)
+        .px(6.0)
+        .py(2.0)
+        .radius(2.0)
+        .hover_fill(tint.alpha(0.14))
+        .child(label(format!("{model} {}", if ui.model_menu { "▾" } else { "▸" }), dim()))
+        .on_press(|ui: &mut Ui| ui.model_menu = !ui.model_menu);
+    all.child(input_row(ui, s, tint)).child(row().w_full().gap(8.0).items_center().child(label(keys, dim().alpha(0.7)).truncate().grow(1.0).shrink()).child(chip))
 }
 
 fn header(name: &str, status: &str, tint: Color, extra: El) -> El {
@@ -378,15 +826,24 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
     let tint = accent(mood);
     let totem = totems::totem(&s.settings.pet);
     let console = button("open-console", "Console", tint).on_press(|ui: &mut Ui| ui.hub.open_console());
-    // Leave room for the header, input and approval card; the conversation scrolls inside what is left.
-    let transcript_h = ui.transcript_h.clamp(TRANSCRIPT_MIN_H, TRANSCRIPT_MAX_H.min((available - 190.0).max(TRANSCRIPT_MIN_H)));
+    // Leave room for the header, the input and whatever stands above it just now (an approval, the
+    // queue, suggestions, the agent's absence); the conversation scrolls inside what is left.
+    let cards = gate_cards(ui, s, totem.name, 2);
+    let above_input = cards.len() as f32 * 150.0
+        + if s.meeting_offer.is_some() { 130.0 } else { 0.0 }
+        + if s.agent == AgentStatus::Ready { 0.0 } else { 140.0 }
+        + s.queue.len() as f32 * 36.0
+        + command::suggest(&ui.input.text).len() as f32 * 28.0
+        + if ui.model_menu { 44.0 } else { 0.0 }
+        + (ui.input.text.lines().count().clamp(1, 5) - 1) as f32 * 20.0;
+    let transcript_h = ui.transcript_h.clamp(TRANSCRIPT_MIN_H, TRANSCRIPT_MAX_H.min((available - 200.0 - above_input).max(TRANSCRIPT_MIN_H)));
     let conversation = col()
         .key("quest-transcript")
         .w_full()
         .h(transcript_h)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
-        .child(transcript_lines(s, tint, usize::MAX));
+        .child(transcript_lines(ui, s, tint, usize::MAX));
     let resize = row()
         .w_full()
         .hit()
@@ -414,22 +871,7 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
     if let Some(offer) = &s.meeting_offer {
         body = body.child(meeting_offer_card(offer));
     }
-    if let Some(gate) = s.gates.front() {
-        body = body.child(gate_card(None, gate, s.gates.len()));
-    }
-    // A delegated worker's approval is never hidden behind the main conversation.
-    for agent in ui.hub.agent_snapshots().into_iter().filter(|a| !a.finished && a.gate.is_some()).take(2) {
-        if let Some(gate) = agent.gate {
-            let who = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
-            body = body
-                .child(label(format!("Subagent: {who}"), theme::c(theme::AMBER)))
-                .child(gate_card(Some(agent.id), &gate, 1));
-        }
-    }
-    body = body
-        .child(input_row(ui, tint, s.is_busy()))
-        .child(label("Enter send · Esc hide · \"help\" lists commands", dim().alpha(0.7)))
-        .child(resize);
+    body = body.children(cards).child(composer(ui, s, tint)).child(resize);
     bar = bar.child(body);
     col().w_full().child(bar)
 }
@@ -498,6 +940,13 @@ fn bubble(ui: &Ui, l: &Line, tint: Color) -> El {
                     .child(text(l.text.clone()).font(theme::BODY).color(ink()).wrap().selectable(true).grow(1.0).shrink()),
             ),
         )
+        // It stays while the pointer is on it, and a little after: a long reply takes reading.
+        .on_hover_change(|ui: &mut Ui, inside: bool, _: &mut Tx| {
+            ui.bubble_held = inside;
+            if !inside {
+                ui.bubble_grace = now_ms() + BUBBLE_GRACE_MS;
+            }
+        })
         .on_press(|ui: &mut Ui| ui.hub.toggle_companion())
 }
 
@@ -579,7 +1028,7 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     if show_bar {
         panels.push(quest_bar(ui, &s, now, available));
-    } else if let Some(reply) = s.last_reply().filter(|l| now - l.at < bubble_ms(l)) {
+    } else if let Some(reply) = s.last_reply().filter(|l| ui.bubble_shows(l, now)) {
         panels.push(bubble(ui, reply, tint));
     }
     if s.policy.yolo {
@@ -600,11 +1049,17 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
 }
 
 pub fn companion_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
-    if event.key == Key::Escape && ui.open {
-        ui.hub.toggle_companion();
+    event.key == Key::Escape && escape(ui)
+}
+
+/// Keys in the console that no control took: Cmd+1 to Cmd+6 change tab, Esc stops the agent.
+pub fn console_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
+    let tabs = [Tab::Link, Tab::Journal, Tab::Agents, Tab::Sessions, Tab::Skills, Tab::Setup];
+    if let Some(tab) = ('1'..='6').zip(tabs).find(|(digit, _)| event.is_command(*digit)).map(|(_, tab)| tab) {
+        ui.tab = tab;
         return true;
     }
-    false
+    event.key == Key::Escape && ui.tab == Tab::Link && escape(ui)
 }
 
 fn tab_button(ui: &Ui, tab: Tab, caption: &str, tint: Color) -> El {
@@ -634,9 +1089,36 @@ fn kind_color(kind: Kind) -> Color {
     })
 }
 
-fn journal_tab(s: &Session) -> El {
-    let entries = s.journal.recent(80).unwrap_or_default();
+/// A small choice among a few: lit when it is the one chosen.
+fn chip(key: String, caption: &str, active: bool, tint: Color) -> El {
+    el().key(key)
+        .role("button")
+        .label(caption.to_owned())
+        .focusable(true)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(2.0)
+        .fill(if active { tint.alpha(0.16) } else { tint.alpha(0.0) })
+        .hover_fill(tint.alpha(0.08))
+        .border(1.0, if active { tint.alpha(0.7) } else { tint.alpha(0.18) })
+        .child(label(caption, if active { tint } else { dim() }))
+}
+
+/// The journal: everything logged, newest first, narrowed by words or by kind. Todos are ticked
+/// off here as well as with `done`.
+fn journal_tab(ui: &Ui, s: &Session, tint: Color) -> El {
+    let query = ui.journal_input.text.trim().to_owned();
+    let found = if query.is_empty() { s.journal.recent(300) } else { s.journal.search(&query, 120) };
+    let mut entries: Vec<Entry> = found.unwrap_or_default().into_iter().filter(|e| ui.shelf.holds(e.kind)).take(120).collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     let offset = s.utc_offset_secs;
+    let shelves = [(Shelf::All, "All"), (Shelf::Notes, "Notes"), (Shelf::Todos, "Todos"), (Shelf::Stickies, "Stickies"), (Shelf::Focus, "Focus"), (Shelf::Agent, "Agent")];
+    let top = col()
+        .w_full()
+        .gap(8.0)
+        .child(row().w_full().child(field("journal-search", "Search the journal", &ui.journal_input, "Search the journal...", |ui| &mut ui.journal_input, false)))
+        .child(row().w_full().gap(6.0).flex_wrap().children(shelves.into_iter().map(|(shelf, caption)| chip(format!("shelf-{caption}"), caption, ui.shelf == shelf, tint).on_press(move |ui: &mut Ui| ui.shelf = shelf))));
     let mut list = col().w_full().gap(2.0);
     let mut day = String::new();
     for e in &entries {
@@ -645,28 +1127,48 @@ fn journal_tab(s: &Session) -> El {
             day = stamp[..10].to_owned();
             list = list.child(el().pt(10.0).pb(4.0).child(label(day.clone(), dim())));
         }
-        let body = if e.kind == Kind::Todo { format!("{} {}", if e.done { "[x]" } else { "[ ]" }, e.body) } else { e.body.clone() };
-        list = list.child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .py(5.0)
-                .items_start()
-                .child(text(format_clock(e.created_at, offset)).font(theme::CODE).color(dim()).w(44.0))
-                .child(el().w(58.0).child(label(e.kind.as_str(), kind_color(e.kind))))
-                .child(text(body).font(theme::BODY).color(if e.done { dim() } else { ink() }).wrap().max_lines(6).selectable(true).grow(1.0).shrink()),
-        );
+        // A meeting's entry holds its whole transcript; its first line says which meeting.
+        let body = words(&e.body, theme::BODY, if e.done { dim() } else { ink() }).max_lines(6);
+        let mut item = row()
+            .w_full()
+            .gap(10.0)
+            .py(5.0)
+            .items_start()
+            .child(text(format_clock(e.created_at, offset)).font(theme::CODE).color(dim()).w(44.0))
+            .child(el().w(58.0).child(label(e.kind.as_str(), kind_color(e.kind))));
+        if e.kind == Kind::Todo {
+            let (id, done) = (e.id.clone(), e.done);
+            let green = theme::c(theme::GREEN);
+            item = item.child(
+                el().key(format!("todo-{}", e.id))
+                    .role("button")
+                    .label(if done { "Done. Press to open it again." } else { "Open. Press to mark it done." })
+                    .focusable(true)
+                    .size(16.0, 16.0)
+                    .mt(2.0)
+                    .center()
+                    .radius(2.0)
+                    .border(1.0, if done { green.alpha(0.7) } else { dim().alpha(0.7) })
+                    .hover_fill(green.alpha(0.2))
+                    .child(el().size(8.0, 8.0).radius(1.0).fill(if done { green } else { green.alpha(0.0) }))
+                    .on_press(move |ui: &mut Ui| ui.hub.set_todo_done(&id, !done)),
+            );
+        }
+        list = list.child(item.child(body));
     }
     if entries.is_empty() {
-        list = list.child(text("Nothing logged yet. Try: note: my first note").font(theme::BODY).color(dim()));
+        let nothing = if query.is_empty() && ui.shelf == Shelf::All { "Nothing logged yet. Try: note: my first note" } else { "Nothing in the journal matches." };
+        list = list.child(text(nothing).font(theme::BODY).color(dim()));
     }
-    col().key("journal").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
+    col().w_full().grow(1.0).min_h(0.0).gap(8.0).child(top).child(col().key("journal").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
 
 /// Delegated worker agents: what each was asked, what it is doing, its approvals, and its
 /// whole conversation.
 fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
-    let agents = ui.hub.agent_snapshots();
+    let mut agents = ui.hub.agent_snapshots();
+    // Those still at work, and so able to need the user, come first.
+    agents.sort_by_key(|a| a.finished);
     let mut list = col().w_full().gap(14.0);
     if agents.is_empty() {
         list = list.child(
@@ -687,6 +1189,29 @@ fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
             tint
         };
         let title = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
+        // A finished worker is one line until asked for: its report is already in the conversation.
+        let folded = agent.finished && !ui.open_agents.contains(&agent.id);
+        if agent.finished {
+            let id = agent.id.clone();
+            list = list.child(
+                row()
+                    .key(format!("agent-fold-{}", agent.id))
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text(if folded { "▸" } else { "▾" }).font(theme::CODE).color(dim()).w(12.0))
+                    .child(text(title.clone()).font(theme::BODY).color(theme::quiet()).truncate().grow(1.0).shrink())
+                    .child(label(agent.status.clone(), color))
+                    .child(button(format!("agent-show-{}", agent.id), if folded { "Show" } else { "Hide" }, dim()).on_press(move |ui: &mut Ui| {
+                        if !ui.open_agents.remove(&id) {
+                            ui.open_agents.insert(id.clone());
+                        }
+                    })),
+            );
+            if folded {
+                continue;
+            }
+        }
         let mut card = col()
             .key(format!("agent-{}", agent.id))
             .w_full()
@@ -715,12 +1240,16 @@ fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
         }
         if let Some(gate) = &agent.gate {
             if !agent.finished {
-                card = card.child(gate_card(Some(agent.id.clone()), gate, 1));
+                card = card.child(gate_card(ui, "", Some(agent.id.clone()), gate, None, 1));
             }
         }
         for entry_line in &agent.transcript {
             // Full lines, never clamped: the agents tab scrolls.
-            card = card.child(line(entry_line, color));
+            card = card.child(if entry_line.role == Role::Tool && !entry_line.steps.is_empty() {
+                work_line(&entry_line.text, &entry_line.steps, entry_line.at, ui.expanded.contains(&entry_line.at))
+            } else {
+                line(entry_line, color)
+            });
         }
         if !agent.finished {
             let id = agent.id.clone();
@@ -736,19 +1265,24 @@ fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
 fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     let history = ui.hub.history();
     let current_id = s.session_id.clone();
+    let query = ui.session_input.text.trim().to_lowercase();
     let mut list = col().w_full().gap(8.0);
+    // Workers' conversations are kept, but they are not the user's own: they go below.
+    let mut workers = col().w_full().gap(8.0);
+    let mut any_worker = false;
     if history.is_empty() {
         list = list.child(text("No saved sessions yet. Every conversation is saved automatically.").font(theme::BODY).color(dim()).wrap());
+    } else if !query.is_empty() && !history.iter().any(|e| e.title.to_lowercase().contains(&query)) {
+        list = list.child(text("No session has that in its title.").font(theme::BODY).color(dim()).wrap());
     }
-    for entry in history.iter() {
+    for entry in history.iter().filter(|e| query.is_empty() || e.title.to_lowercase().contains(&query)) {
         let id = entry.id.clone();
         let current = id == current_id;
         let stamp = workmate_core::format_stamp(entry.updated_at, s.utc_offset_secs);
         let meta = format!(
-            "{stamp} · {} message{}{}{}",
+            "{stamp} · {} message{}{}",
             entry.message_count,
             if entry.message_count == 1 { "" } else { "s" },
-            if entry.parent_id.is_some() { " · worker session" } else { "" },
             if entry.imported { " · found in Pi's history" } else { "" }
         );
         let mut card = col()
@@ -773,27 +1307,27 @@ fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 }),
             );
         }
-        list = list.child(card);
+        if entry.parent_id.is_some() {
+            any_worker = true;
+            workers = workers.child(card);
+        } else {
+            list = list.child(card);
+        }
     }
     let top = row()
         .w_full()
         .gap(10.0)
         .items_center()
+        .child(field("session-search", "Search sessions", &ui.session_input, "Search by title...", |ui| &mut ui.session_input, false))
         .child(button("session-new", "New session", tint).on_press(|ui: &mut Ui| {
             ui.hub.new_session();
             ui.tab = Tab::Link;
-        }))
-        .child(
-            text("Opening a session restores its conversation and continues it with the agent. Type \"sessions\" in the quest bar for the same list.")
-                .font(theme::BODY)
-                .color(dim())
-                .wrap()
-                .grow(1.0)
-                .shrink(),
-        );
-    col().key("sessions").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(
-        col().w_full().gap(14.0).child(top).child(section("Previous sessions", tint)).child(list),
-    )
+        }));
+    let mut all = col().w_full().gap(14.0).child(section("Your conversations", tint)).child(list);
+    if any_worker {
+        all = all.child(section("Workers' conversations", tint)).child(workers);
+    }
+    col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(top).child(col().key("sessions").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(all))
 }
 
 fn skills_tab(ui: &Ui, s: &Session, tint: Color) -> El {
@@ -928,13 +1462,13 @@ fn save_key(ui: &mut Ui) {
 fn save_summary(ui: &mut Ui) {
     let model = ui.summary_input.text.trim().to_owned();
     ui.hub.set_summary_model(&model);
-    ui.setup_note = "Summary model saved.".into();
+    ui.models_note = "Summary model saved.".into();
 }
 
 fn save_decider(ui: &mut Ui) {
     let model = ui.decider_input.text.trim().to_owned();
     ui.hub.set_decision_model(&model);
-    ui.setup_note = if model.is_empty() { "Decisions model off.".into() } else { "Decisions model saved.".into() };
+    ui.models_note = if model.is_empty() { "Decisions model off.".into() } else { "Decisions model saved.".into() };
 }
 
 fn save_model(ui: &mut Ui) {
@@ -945,6 +1479,63 @@ fn save_model(ui: &mut Ui) {
 
 fn section(title: &str, tint: Color) -> El {
     col().w_full().gap(8.0).child(label(title, tint)).child(rule(tint))
+}
+
+/// A setting that is on or off: a switch, what it is, and what it does, all one press target.
+/// The caller adds the press.
+fn switch(key: &'static str, on: bool, title: &str, detail: &str) -> El {
+    let green = theme::c(theme::GREEN);
+    let track = el()
+        .w(32.0)
+        .h(18.0)
+        .mt(1.0)
+        .radius(9.0)
+        .fill(if on { green.alpha(0.3) } else { theme::c(0x000000).alpha(0.4) })
+        .border(1.0, if on { green.alpha(0.8) } else { dim().alpha(0.6) })
+        .child(el().absolute(if on { 17.0 } else { 3.0 }, 3.0).size(10.0, 10.0).radius(5.0).fill(if on { green } else { dim() }));
+    let mut words_col = col().grow(1.0).shrink().gap(2.0).child(text(title.to_owned()).font(theme::BODY).color(ink()).wrap());
+    if !detail.is_empty() {
+        words_col = words_col.child(text(detail.to_owned()).font(theme::BODY).color(dim()).wrap());
+    }
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{title}: {}", if on { "on" } else { "off" }))
+        .focusable(true)
+        .w_full()
+        .gap(12.0)
+        .px(6.0)
+        .py(5.0)
+        .items_start()
+        .radius(2.0)
+        .hover_fill(dim().alpha(0.07))
+        .child(track)
+        .child(words_col)
+}
+
+/// A numbered step of setting the agent up.
+fn step(number: &str, what: &str, tint: Color) -> El {
+    row().w_full().gap(8.0).items_center().pt(4.0).child(el().size(18.0, 18.0).center().radius(9.0).border(1.0, tint.alpha(0.6)).child(label(number, tint))).child(text(what.to_owned()).font(theme::BODY).color(ink()))
+}
+
+/// A small whole number with a button either side.
+fn stepper(key: &'static str, caption: &str, value: u32, range: (u32, u32), tint: Color, set: fn(&mut settings::Settings, u32)) -> El {
+    let (least, most) = range;
+    row()
+        .gap(8.0)
+        .items_center()
+        .child(text(caption.to_owned()).font(theme::BODY).color(ink()).w(170.0))
+        .child(button(format!("{key}-less"), "-", if value > least { tint } else { dim() }).on_press(move |ui: &mut Ui| {
+            if value > least {
+                ui.hub.update_settings(move |s| set(s, value - 1));
+            }
+        }))
+        .child(el().w(26.0).center().child(text(value.to_string()).font(theme::CLOCK).color(ink())))
+        .child(button(format!("{key}-more"), "+", if value < most { tint } else { dim() }).on_press(move |ui: &mut Ui| {
+            if value < most {
+                ui.hub.update_settings(move |s| set(s, value + 1));
+            }
+        }))
 }
 
 fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
@@ -1002,8 +1593,6 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     let calendar_note = crate::meeting::calendar_note(meeting_calendar);
     let max_children = s.settings.max_children.max(1);
     let max_depth = s.settings.max_depth.max(1);
-    let workers_caption = format!("Workers at once: {max_children}");
-    let depth_caption = format!("Delegation depth: {max_depth}");
     // macOS asks for these two; other platforms report "unsupported" and need neither.
     let ungranted: Vec<&str> = [(rune::privacy::Permission::Accessibility, "Accessibility"), (rune::privacy::Permission::ScreenRecording, "Screen Recording")]
         .into_iter()
@@ -1064,34 +1653,55 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
             ui.hub.set_decision_model(&id);
         })
     }));
+    let queue = s.settings.queue_while_busy;
+    let agent_off = s.agent != AgentStatus::Ready;
+    let mut status = row().w_full().gap(10.0).items_center().child(text(agent_text).font(theme::BODY).color(agent_color).wrap().grow(1.0).shrink());
+    if agent_off {
+        status = status.child(button("setup-restart", "Restart agent", tint).on_press(|ui: &mut Ui| ui.hub.start_agent()));
+    }
+    // What a new user must do comes first and in order: provider, key, and only then the rest.
+    let mut agent = section("Agent · bring your own key", tint)
+        .child(status)
+        .child(step("1", "Choose who runs the model", tint))
+        .child(providers)
+        .child(step("2", "Paste your API key for them", tint))
+        .child(row().w_full().gap(8.0).child(field("api-key", "API key", &ui.key_input, &format!("Paste API key (stored in {}, never in settings)", hub::storage_place()), |ui| &mut ui.key_input, true)).child(button("key-save", "Save key", tint).on_press(save_key)))
+        .child(step("3", "Pick a chat model, or leave it to the provider", tint))
+        .child(row().w_full().gap(8.0).child(field("model", "Model", &ui.model_input, "Model id (optional; blank uses the provider default)", |ui| &mut ui.model_input, false)).child(button("model-save", "Save", tint).on_press(save_model)))
+        .child(models);
+    if !ui.setup_note.is_empty() {
+        agent = agent.child(text(ui.setup_note.clone()).font(theme::BODY).color(tint).wrap());
+    }
+    let mut more_models = section("Helper models", tint)
+        .child(text("Summary model: writes one sentence on what I did after a task with several steps. Blank uses the chat model; a small, cheap chat model is a good choice. \"off\" shows plain counts.").font(theme::BODY).color(dim()).wrap())
+        .child(row().w_full().gap(8.0).child(field("summary", "Summary model", &ui.summary_input, "Summary model id (blank: the chat model; off: none)", |ui| &mut ui.summary_input, false)).child(button("summary-save", "Save", tint).on_press(save_summary)))
+        .child(text("Decisions model: not a chat model. Used only with computer use, on OpenRouter, to find things on screen and check what it shows. Blank turns it off.").font(theme::BODY).color(dim()).wrap())
+        .child(row().w_full().gap(8.0).child(field("decider", "Decisions model", &ui.decider_input, "Decisions model id, e.g. typesafe/jev-1.14 (optional)", |ui| &mut ui.decider_input, false)).child(button("decider-save", "Save", tint).on_press(save_decider)))
+        .child(deciders);
+    if !ui.models_note.is_empty() {
+        more_models = more_models.child(text(ui.models_note.clone()).font(theme::BODY).color(tint).wrap());
+    }
     let content = col()
         .w_full()
         .gap(18.0)
-        .child(section("Your mutupo", tint).child(pets).child(text(chosen.praise).font(theme::BODY).color(dim())))
+        .child(agent)
         .child(
-            section("Agent · bring your own key", tint)
-                .child(providers)
-                .child(row().w_full().gap(8.0).child(field("model", "Model", &ui.model_input, "Model id (optional; blank uses the provider default)", |ui| &mut ui.model_input, false)).child(button("model-save", "Save", tint).on_press(save_model)))
-                .child(models)
-                .child(text("Summary model: writes one sentence on what I did after a task with several steps. Blank uses the chat model; a small, cheap chat model is a good choice. \"off\" shows plain counts.").font(theme::BODY).color(dim()).wrap())
-                .child(row().w_full().gap(8.0).child(field("summary", "Summary model", &ui.summary_input, "Summary model id (blank: the chat model; off: none)", |ui| &mut ui.summary_input, false)).child(button("summary-save", "Save", tint).on_press(save_summary)))
-                .child(text("Decisions model: not a chat model. Used only with computer use, on OpenRouter, to find things on screen and check what it shows. Blank turns it off.").font(theme::BODY).color(dim()).wrap())
-                .child(row().w_full().gap(8.0).child(field("decider", "Decisions model", &ui.decider_input, "Decisions model id, e.g. typesafe/jev-1.14 (optional)", |ui| &mut ui.decider_input, false)).child(button("decider-save", "Save", tint).on_press(save_decider)))
-                .child(deciders)
-                .child(row().w_full().gap(8.0).child(field("api-key", "API key", &ui.key_input, &format!("Paste API key (stored in {}, never in settings)", hub::storage_place()), |ui| &mut ui.key_input, true)).child(button("key-save", "Save key", tint).on_press(save_key)))
-                .child(text(agent_text).font(theme::BODY).color(agent_color).wrap().grow(1.0).shrink())
-                .child(text(ui.setup_note.clone()).font(theme::BODY).color(dim()).wrap()),
+            section("Your mutupo", tint)
+                .child(pets)
+                .child(text(chosen.praise).font(theme::BODY).color(dim()))
+                .child(switch("roam", roam, "Walks around", "Strolls along the screen when you are not talking to it. Drag it anywhere; it keeps to the level you put it down at.").on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.roam = !roam))),
         )
         .child(
-            section("Wandering", tint)
-                .child(row().gap(10.0).items_center().child(
-                    button("roam", if roam { "Walks around: on" } else { "Walks around: off" }, if roam { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.roam = !roam)),
-                ))
-                .child(text("The pet strolls along the screen when you are not talking to it. Drag it anywhere to move it; it keeps to the level you put it down at.").font(theme::BODY).color(dim()).wrap()),
+            section("While I work", tint)
+                .child(switch("queue", queue, "New requests wait their turn", "On: what you type while I work is queued and sent when I finish; \"Send now\" on a queued request interrupts. Off: it reaches me at once and steers the work.").on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.queue_while_busy = !queue)))
+                .child(switch("yolo", yolo, "Approve everything without asking, this session", "Not saved: it resets when Workmate restarts. Catastrophic commands and dangerous key combinations are still refused.").on_press(move |ui: &mut Ui| ui.hub.set_yolo(!yolo)))
+                .child(el().pt(4.0).child(text("Commands I may run without asking").font(theme::BODY).color(ink())))
+                .child(allow)
+                .child(text("Everything else asks first. Commands that chain, pipe or redirect always ask.").font(theme::BODY).color(dim()).wrap()),
         )
         .child(
             section("Voice", tint)
-                .child(row().gap(10.0).items_center().child(button("speak", if speak { "Speaking typed replies: on" } else { "Speaking typed replies: off" }, if speak { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.speak = !speak))))
+                .child(switch("speak", speak, "Speak typed replies aloud", "What you say aloud is always answered aloud.").on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.speak = !speak)))
                 .child(row().gap(10.0).items_center().child(
                     button("voice-model", if voice_ready { "Speech model: ready" } else { "Download speech model" }, if voice_ready { theme::c(theme::GREEN) } else { tint }).on_press(|ui: &mut Ui| crate::ear::download(&ui.hub)),
                 ))
@@ -1099,76 +1709,39 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
         )
         .child(
             section("Meetings", tint)
-                .child(
-                    row()
-                        .gap(10.0)
-                        .items_center()
-                        .flex_wrap()
-                        .child(button("meeting-now", if in_meeting { "Stop listening" } else { "Listen to a meeting now" }, if in_meeting { theme::c(theme::GREEN) } else { tint }).on_press(move |ui: &mut Ui| ui.hub.submit(if in_meeting { "meeting stop" } else { "meeting" })))
-                        .child(button("meeting-detect", if meeting_detect { "Noticing calls: on" } else { "Noticing calls: off" }, if meeting_detect { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_detect = !meeting_detect)))
-                        .child(button("meeting-auto", if meeting_auto { "Listening without asking: on" } else { "Listening without asking: off" }, if meeting_auto { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_auto = !meeting_auto)))
-                        .child(button("meeting-calendar", if meeting_calendar { "Reading the calendar: on" } else { "Reading the calendar: off" }, if meeting_calendar { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| {
-                            if !meeting_calendar {
-                                crate::meeting::ask_for_calendar();
-                            }
-                            ui.hub.update_settings(|s| s.meeting_calendar = !meeting_calendar)
-                        }))
-                        .child(button("meeting-notes", if meeting_notes { "Notes by the agent: on" } else { "Notes by the agent: off" }, if meeting_notes { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_notes = !meeting_notes))),
-                )
+                .child(row().gap(10.0).items_center().child(button("meeting-now", if in_meeting { "Stop listening" } else { "Listen to a meeting now" }, if in_meeting { theme::c(theme::GREEN) } else { tint }).on_press(move |ui: &mut Ui| ui.hub.submit(if in_meeting { "meeting stop" } else { "meeting" }))))
+                .child(switch("meeting-detect", meeting_detect, "Notice calls", "When Zoom, Teams, FaceTime, Slack or a browser keeps the microphone, I put up a card offering to listen.").on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_detect = !meeting_detect)))
+                .child(switch("meeting-auto", meeting_auto, "Listen without asking", "Start as soon as a call is noticed, with no card.").on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_auto = !meeting_auto)))
+                .child(switch("meeting-calendar", meeting_calendar, "Read the calendar", &calendar_note).on_press(move |ui: &mut Ui| {
+                    if !meeting_calendar {
+                        crate::meeting::ask_for_calendar();
+                    }
+                    ui.hub.update_settings(|s| s.meeting_calendar = !meeting_calendar)
+                }))
+                .child(switch("meeting-notes", meeting_notes, "Notes by the agent", "When a meeting ends, the transcript is sent to your model provider for a summary, decisions and action items. Off keeps it on this computer.").on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_notes = !meeting_notes)))
                 .child(text(if crate::ear::BUILT {
-                    "I don't join the call: I listen on this computer. Your microphone is \"Me\", the computer's sound is \"Them\", and both are turned into text here with the speech model above; no audio is saved. When Zoom, Teams, FaceTime, Slack or a browser keeps the microphone I put up a card offering to listen (or just start, if you switch that on) and stop when the call ends. The transcript goes to the journal and the meetings folder. Notes by the agent send the transcript to your model provider."
+                    "I don't join the call: I listen on this computer. Your microphone is \"Me\", the computer's sound is \"Them\", and both are turned into text here with the speech model above; no audio is saved. I stop when the call ends. The transcript goes to the journal and the meetings folder."
                 } else {
                     "This build cannot listen. Rebuild with: cargo build --release -p workmate --features voice"
-                }).font(theme::BODY).color(dim()).wrap())
-                .child(text(calendar_note).font(theme::BODY).color(dim()).wrap()),
+                }).font(theme::BODY).color(dim()).wrap()),
         )
         .child(
-            section("Computer use", tint)
-                .child(row().gap(10.0).items_center().child(
-                    button("computer-use", if computer { "Controlling apps: on" } else { "Controlling apps: off" }, if computer { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| {
-                        if !computer && crate::COMPUTER_USE_BUILT {
-                            // The driver never prompts when it is linked into an app; the app asks.
-                            rune::privacy::request(rune::privacy::Permission::Accessibility, |_| {});
-                            rune::privacy::request(rune::privacy::Permission::ScreenRecording, |_| {});
-                        }
-                        ui.hub.update_settings(|s| s.computer_use = !computer);
-                    }),
-                ))
-                .child(text(computer_note).font(theme::BODY).color(dim()).wrap()),
-        )
-        .child(
-            section("Approvals", tint)
-                .child(row().gap(10.0).items_center().child(
-                    button("yolo", if yolo { "Auto-approving this session: on" } else { "Auto-approving this session: off" }, if yolo { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.set_yolo(!yolo)),
-                ))
-                .child(text("While on, every tool call is approved without asking. Not saved: it resets when Workmate restarts. Catastrophic commands and dangerous key combinations are still refused.").font(theme::BODY).color(dim()).wrap()),
+            section("Computer use", tint).child(switch("computer-use", computer, "Control other apps", &computer_note).on_press(move |ui: &mut Ui| {
+                if !computer && crate::COMPUTER_USE_BUILT {
+                    // The driver never prompts when it is linked into an app; the app asks.
+                    rune::privacy::request(rune::privacy::Permission::Accessibility, |_| {});
+                    rune::privacy::request(rune::privacy::Permission::ScreenRecording, |_| {});
+                }
+                ui.hub.update_settings(|s| s.computer_use = !computer);
+            })),
         )
         .child(
             section("Delegation", tint)
-                .child(
-                    row()
-                        .gap(10.0)
-                        .items_center()
-                        .child(
-                            button("max-children", &workers_caption, tint).on_press(move |ui: &mut Ui| {
-                                let next = if max_children >= 5 { 1 } else { max_children + 1 };
-                                ui.hub.update_settings(|s| s.max_children = next);
-                            }),
-                        )
-                        .child(
-                            button("max-depth", &depth_caption, tint).on_press(move |ui: &mut Ui| {
-                                let next = if max_depth >= 3 { 1 } else { max_depth + 1 };
-                                ui.hub.update_settings(|s| s.max_depth = next);
-                            }),
-                        ),
-                )
+                .child(stepper("max-children", "Workers at once", max_children, (1, 5), tint, |s, n| s.max_children = n))
+                .child(stepper("max-depth", "Delegation depth", max_depth, (1, 3), tint, |s, n| s.max_depth = n))
                 .child(text("Workers get a fresh conversation, the same tools, and their own approval prompts (auto-approve, when on, covers them too); only their final report and a receipt return. Depth 1 means workers cannot delegate again. Each further worker counts against the limit; changing this restarts the agent.").font(theme::BODY).color(dim()).wrap()),
         )
-        .child(
-            section("Commands the agent may run without asking", tint)
-                .child(allow)
-                .child(text("Everything else asks first. Commands that chain, pipe or redirect always ask.").font(theme::BODY).color(dim()).wrap()),
-        );
+        .child(more_models);
     col().key("setup").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
 }
 
@@ -1198,8 +1771,26 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         let open = s.journal.of_kind(Kind::Todo, true, 500).map(|t| t.len()).unwrap_or(0);
         [("Focus min", focus.to_string()), ("Notes", count(Kind::Note).to_string()), ("Todos", open.to_string())]
     };
-    let stats = row().w_full().gap(8.0).children(today.into_iter().map(|(name, value)| {
-        col().grow(1.0).py(8.0).items_center().gap(2.0).radius(2.0).border(1.0, tint.alpha(0.2)).child(text(value).font(theme::CLOCK).color(ink())).child(label(name, dim()))
+    // Each count opens the journal on what it counts.
+    let stats = row().w_full().gap(8.0).children(today.into_iter().zip([Shelf::Focus, Shelf::Notes, Shelf::Todos]).map(|((name, value), shelf)| {
+        col().key(format!("stat-{name}"))
+            .role("button")
+            .label(format!("{value} {name}. Press to see them in the journal."))
+            .focusable(true)
+            .grow(1.0)
+            .py(8.0)
+            .items_center()
+            .gap(2.0)
+            .radius(2.0)
+            .border(1.0, tint.alpha(0.2))
+            .hover_fill(tint.alpha(0.1))
+            .child(text(value).font(theme::CLOCK).color(ink()))
+            .child(label(name, dim()))
+            .on_press(move |ui: &mut Ui| {
+                ui.journal_input = TextEdit::new("");
+                ui.shelf = shelf;
+                ui.tab = Tab::Journal;
+            })
     }));
     let phase = match &s.pomodoro.phase {
         pomodoro::Phase::Focus { topic, .. } if !topic.is_empty() => format!("Focus: {topic}"),
@@ -1225,8 +1816,10 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let active_agents = agents.iter().filter(|a| !a.finished).count();
     let waiting_gates = agents.iter().filter(|a| !a.finished && a.gate.is_some()).count();
     let tabs = row()
+        .w_full()
         .gap(6.0)
-        .child(tab_button(ui, Tab::Link, "Link", tint))
+        .flex_wrap()
+        .child(tab_button(ui, Tab::Link, "Chat", tint))
         .child(tab_button(ui, Tab::Journal, "Journal", tint))
         .child(tab_button(ui, Tab::Agents, "Agents", if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint }))
         .child(tab_button(ui, Tab::Sessions, "Sessions", tint))
@@ -1234,7 +1827,7 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(tab_button(ui, Tab::Setup, "Setup", tint));
     let body = match ui.tab {
         Tab::Link => {
-            let mut link = col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(transcript(&s, tint));
+            let mut link = col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(transcript(ui, &s, tint));
             if active_agents > 0 || waiting_gates > 0 {
                 let color = if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint };
                 link = link.child(
@@ -1242,32 +1835,24 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                         .w_full()
                         .gap(8.0)
                         .items_center()
-                        .child(label(format!("Subagents: {active_agents} active · {waiting_gates} waiting for approval"), color).grow(1.0).shrink())
+                        .child(label(format!("Workers: {active_agents} active · {waiting_gates} waiting for approval"), color).grow(1.0).shrink())
                         .child(button("open-agents", "View agents", tint).on_press(|ui: &mut Ui| ui.tab = Tab::Agents)),
                 );
             }
             if let Some(offer) = &s.meeting_offer {
                 link = link.child(meeting_offer_card(offer));
             }
-            if let Some(gate) = s.gates.front() {
-                link = link.child(gate_card(None, gate, s.gates.len()));
-            }
-            for agent in agents.iter().filter(|a| !a.finished && a.gate.is_some()) {
-                if let Some(gate) = &agent.gate {
-                    let who = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
-                    link = link.child(label(format!("Subagent: {who}"), theme::c(theme::AMBER))).child(gate_card(Some(agent.id.clone()), gate, 1));
-                }
-            }
-            link.child(input_row(ui, tint, s.is_busy()))
+            link.children(gate_cards(ui, &s, totem.name, usize::MAX)).child(composer(ui, &s, tint))
         }
-        Tab::Journal => journal_tab(&s),
+        Tab::Journal => journal_tab(ui, &s, tint),
         Tab::Agents => agents_tab(ui, &s, tint),
         Tab::Sessions => sessions_tab(ui, &s, tint),
         Tab::Skills => skills_tab(ui, &s, tint),
         Tab::Setup => setup_tab(ui, &s, tint),
     };
     let main = panel(tint).grow(1.0).min_w(0.0).h_full().child(
-        col().w_full().h_full().min_h(0.0).padding(18.0).gap(14.0).child(header("Workmate", &s.status(now), tint, tabs)).child(rule(tint)).child(body),
+        // The six tabs have a row to themselves: beside the name they pushed the status, and the last of them, off the edge.
+        col().w_full().h_full().min_h(0.0).padding(18.0).gap(12.0).child(header("Workmate", &s.status(now), tint, el())).child(tabs).child(rule(tint)).child(body),
     );
     row()
         .w_full()
@@ -1320,6 +1905,43 @@ pub fn demo_long_reply(ui: &mut Ui) {
     }
 }
 
+/// A turn with several steps, one of them failed, opened to show them; and a request waiting its turn.
+pub fn demo_work(ui: &mut Ui) {
+    use workmate_core::pi::PiEvent;
+    demo(ui);
+    let now = now_ms();
+    let mut s = ui.hub.session();
+    s.settings.queue_while_busy = true;
+    s.settings.model = "anthropic/claude-sonnet-5-5".into();
+    s.settings.models = vec!["anthropic/claude-sonnet-5-5".into(), "anthropic/claude-haiku-5-5".into()];
+    s.submit("tidy the old build folders in my shop project", now - 60_000);
+    for (i, (tool, args, error)) in [
+        ("ls", serde_json::json!({"path": "~/code/shop"}), None),
+        ("bash", serde_json::json!({"command": "du -sh ~/code/shop/dist ~/code/shop/.cache"}), None),
+        ("bash", serde_json::json!({"command": "rm -rf ~/code/shop/.cache"}), Some("rm: ~/code/shop/.cache/lock: Permission denied")),
+        ("bash", serde_json::json!({"command": "rm -rf ~/code/shop/dist"}), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: tool.into(), args }, now - 50_000);
+        s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: tool.into(), is_error: error.is_some(), output: error.unwrap_or_default().into() }, now - 49_000);
+    }
+    s.on_agent(PiEvent::MessageEnd { text: "The `dist` folder is gone and 412 MB is free.\n\n- `dist`: removed\n- `.cache`: one lock file would not delete\n\nTo finish it by hand:\n```\nsudo rm -rf ~/code/shop/.cache\n```".into(), error: None }, now - 40_000);
+    s.on_agent(PiEvent::Settled { aborted: false }, now - 40_000);
+    let work = s.transcript.iter().find(|l| !l.steps.is_empty()).map(|l| l.at);
+    s.submit("which other projects have a dist folder?", now - 5_000);
+    s.submit("and how big are they?", now - 2_000);
+    drop(s);
+    ui.expanded.extend(work);
+    ui.input = TextEdit::new("to");
+}
+
+/// A first launch: nothing said yet, and no agent set up.
+pub fn demo_first(ui: &mut Ui) {
+    ui.hub.session().agent = AgentStatus::Off("No AI provider is set up yet. Choose one under Setup.".into());
+}
+
 pub fn demo_yolo(ui: &mut Ui) {
     demo(ui);
     ui.hub.session().set_yolo(true, now_ms());
@@ -1332,6 +1954,7 @@ pub fn demo_gate(ui: &mut Ui) {
     s.submit("clean up the old build folders in my project", now - 4_000);
     s.on_agent(workmate_core::pi::PiEvent::ToolStart { id: "t1".into(), tool: "ls".into(), args: serde_json::json!({"path": "~/code/shop"}) }, now - 3_000);
     s.on_agent(workmate_core::pi::PiEvent::Gate { request_id: "g1".into(), tool: "bash".into(), input: serde_json::json!({"command": "rm -rf ~/code/shop/dist ~/code/shop/.cache"}) }, now - 1_000);
+    s.on_agent(workmate_core::pi::PiEvent::Gate { request_id: "g2".into(), tool: "write".into(), input: serde_json::json!({"path": "~/code/shop/.gitignore"}) }, now - 900);
 }
 
 /// A short morning, for the meeting scenes: little enough that the whole panel shows.
@@ -1401,8 +2024,8 @@ mod tests {
 
     #[test]
     fn long_replies_get_more_bubble_time_and_a_taller_scroll_viewport() {
-        let short = Line { role: Role::Pet, text: "Done.".into(), at: 0 };
-        let long = Line { role: Role::Pet, text: "word ".repeat(700), at: 0 };
+        let short = Line::new(Role::Pet, "Done.", 0);
+        let long = Line::new(Role::Pet, "word ".repeat(700), 0);
         assert_eq!(bubble_ms(&short), BUBBLE_MS + 5 * 50);
         assert!(bubble_ms(&long) > bubble_ms(&short));
         assert_eq!(bubble_ms(&long), 120_000, "capped at two minutes");

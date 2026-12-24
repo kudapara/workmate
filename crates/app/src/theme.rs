@@ -25,6 +25,11 @@ pub fn dim() -> Color {
     c(0x7FA6BA)
 }
 
+/// What the user said, and other text that is read less than the replies.
+pub fn quiet() -> Color {
+    c(0xA9C6D6)
+}
+
 /// The glass itself.
 pub fn glass() -> Color {
     c(0x050D16).alpha(0.9)
@@ -50,6 +55,8 @@ pub const fn mono(size: f32, weight: f32) -> TextStyle {
 pub const LABEL: TextStyle = mono(10.0, 600.0).tracking(1.4);
 pub const READOUT: TextStyle = mono(11.0, 500.0).tracking(0.6);
 pub const BODY: TextStyle = TextStyle::new(13.0, 400.0);
+/// Headings inside a reply.
+pub const STRONG: TextStyle = TextStyle::new(13.0, 650.0);
 pub const CODE: TextStyle = mono(12.0, 400.0);
 pub const CLOCK: TextStyle = mono(22.0, 500.0).tracking(1.0);
 pub const TITLE: TextStyle = mono(13.0, 600.0).tracking(2.4);

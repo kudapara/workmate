@@ -34,7 +34,21 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   worktree.
 - **Approval gate.** Every tool call is checked before it runs. Reading is free unless it touches
   a path that usually holds secrets; writing and shell commands ask first; a few catastrophic
-  commands are always refused. You can put a command on an always-allow list.
+  commands are always refused. The card's buttons are "Allow once" and "Deny" (`Cmd+Enter` and
+  `Esc`); "More" holds the answers that widen what runs unasked: always allowing that command,
+  and not asking again this session. Typing a reply instead declines what is waiting and tells
+  the agent what to do instead.
+- **Seeing the work.** A turn's tool calls fold into one line (a sentence and counts). Press it
+  to see every command, file and click behind it, with the ones that failed marked; the steps
+  are saved with the conversation.
+- **While it works.** `Esc`, the Stop button or `cancel` stops the agent (`stop` does too when
+  no timer is running). What you type meanwhile steers the work, or, with "New requests wait
+  their turn" on in Setup, is queued and sent when the work ends; a queued request has "Send
+  now" and "Remove". When work that took a while ends or fails and Workmate is not in front of
+  you, a notification says so.
+- **The input.** Several lines (`Shift+Enter`), `Up` for earlier requests, and the built-in
+  commands offered as you type (`Tab` takes the first). The chat model is shown under it; press
+  it to switch to a saved one.
 - **Yolo mode.** Type `yolo`, or press "Stop asking this session" on an approval card, and the
   agent stops asking: every call that would have asked is approved, including reading files that
   usually hold secrets and controlling other apps. The always-refused commands stay refused, each
@@ -318,6 +332,10 @@ Every screen can be rendered without a display, which is how the UI is checked:
 cargo run -p workmate -- --list-scenes
 cargo run -p workmate -- --scene companion-gate --snap gate.png
 ```
+
+`link-work` and `companion-work` show an opened work line, a queued request and the command
+suggestions; `link-first` and `companion-first` a first launch with no agent set up; `link-draft`
+an input of several lines.
 
 The meeting screens are scenes too: `companion-meeting` (the offer card), `companion-meeting-live`
 and `companion-meeting-notes`. `media/README.md` says how the pictures in `media/` are made from

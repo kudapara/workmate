@@ -63,6 +63,11 @@ pub struct Settings {
     pub max_depth: u32,
     /// Model for delegated workers; empty uses the main model.
     pub child_model: String,
+    /// What a request typed while the agent works does: wait until the work is done (true), or
+    /// reach the agent at once and steer it (false).
+    pub queue_while_busy: bool,
+    /// The quest bar's width and its conversation's height, as last dragged.
+    pub panel_size: Option<[f32; 2]>,
 }
 
 impl Default for Settings {
@@ -94,6 +99,8 @@ impl Default for Settings {
             max_children: 3,
             max_depth: 1,
             child_model: String::new(),
+            queue_while_busy: false,
+            panel_size: None,
         }
     }
 }

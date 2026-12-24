@@ -278,14 +278,14 @@ pub fn read_pi_session(path: &Path) -> Result<(PiSessionInfo, StoredSession), St
                     "user" => {
                         let body = text_of(message.get("content").unwrap_or(&Value::Null));
                         if !body.is_empty() {
-                            lines.push(Line { role: Role::User, text: body, at });
+                            lines.push(Line::new(Role::User, body, at));
                             last_at = last_at.max(at);
                         }
                     }
                     "assistant" => {
                         let body = text_of(message.get("content").unwrap_or(&Value::Null));
                         if !body.is_empty() {
-                            lines.push(Line { role: Role::Pet, text: body, at });
+                            lines.push(Line::new(Role::Pet, body, at));
                             last_at = last_at.max(at);
                         }
                     }
@@ -456,8 +456,8 @@ mod tests {
             parent_id: None,
             role: String::new(),
             lines: vec![
-                Line { role: Role::Pet, text: "Hello.".into(), at: 1_000 },
-                Line { role: Role::User, text: "Book flights for the trip".into(), at: 1_200 },
+                Line::new(Role::Pet, "Hello.", 1_000),
+                Line::new(Role::User, "Book flights for the trip", 1_200),
             ],
         };
         let b = StoredSession {

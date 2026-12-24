@@ -23,6 +23,8 @@ pub enum Command {
     Help,
     /// Stop whatever the agent is doing.
     Cancel,
+    /// Start the agent process again, after it stopped or to pick up a change.
+    RestartAgent,
     /// Show the agent's model (`None`) or switch to one by id or by part of a saved name.
     Model(Option<String>),
     /// Show (`None`) or set the summary model; `Some("")` means the chat model, `Some("off")` none.
@@ -103,6 +105,7 @@ pub fn parse(input: &str) -> Command {
         "help" | "commands" | "what can you do" => return Command::Help,
         "stop" | "stop timer" | "cancel timer" | "end pomodoro" | "stop pomodoro" => return Command::StopTimer,
         "cancel" | "abort" | "never mind" | "nevermind" => return Command::Cancel,
+        "restart agent" | "restart the agent" | "start agent" | "start the agent" => return Command::RestartAgent,
         "yolo" | "yolo on" | "auto approve" | "auto-approve" | "auto approve on" | "auto-approve on" => return Command::Yolo(true),
         "yolo off" | "auto approve off" | "auto-approve off" => return Command::Yolo(false),
         "break" | "take a break" => return Command::Break { minutes: DEFAULT_BREAK_MIN },
@@ -160,8 +163,57 @@ pub fn parse(input: &str) -> Command {
     }
 }
 
+/// One built-in command as the quest bar offers it while the user types.
+pub struct Suggestion {
+    /// What is put in the input: a whole command, or its start, ending in a space, to finish.
+    pub fill: &'static str,
+    /// How it is shown, with what is still to type in angle brackets.
+    pub shape: &'static str,
+    pub what: &'static str,
+}
+
+pub const SUGGESTIONS: &[Suggestion] = &[
+    Suggestion { fill: "note: ", shape: "note: <text>", what: "Save a note in the journal" },
+    Suggestion { fill: "todo: ", shape: "todo: <text>", what: "Add a todo" },
+    Suggestion { fill: "todos", shape: "todos", what: "List open todos" },
+    Suggestion { fill: "done ", shape: "done <words>", what: "Tick off the todo that matches" },
+    Suggestion { fill: "sticky: ", shape: "sticky: <text>", what: "Pin a note beside the pet" },
+    Suggestion { fill: "find ", shape: "find <words>", what: "Search the journal" },
+    Suggestion { fill: "today", shape: "today", what: "What you did today" },
+    Suggestion { fill: "yesterday", shape: "yesterday", what: "What you did yesterday" },
+    Suggestion { fill: "pomodoro 25 on ", shape: "pomodoro 25 on <topic>", what: "Start a focus timer" },
+    Suggestion { fill: "break 5", shape: "break 5", what: "Start a break" },
+    Suggestion { fill: "stop", shape: "stop", what: "Stop the timer" },
+    Suggestion { fill: "cancel", shape: "cancel", what: "Stop what the agent is doing" },
+    Suggestion { fill: "meeting", shape: "meeting", what: "Listen to a call and take notes" },
+    Suggestion { fill: "meeting stop", shape: "meeting stop", what: "Stop listening" },
+    Suggestion { fill: "meetings", shape: "meetings", what: "What the calendar holds next" },
+    Suggestion { fill: "model ", shape: "model <name>", what: "Show or switch the chat model" },
+    Suggestion { fill: "sessions", shape: "sessions", what: "List previous conversations" },
+    Suggestion { fill: "new session", shape: "new session", what: "Start a fresh conversation" },
+    Suggestion { fill: "open session ", shape: "open session <number>", what: "Continue a previous conversation" },
+    Suggestion { fill: "skills", shape: "skills", what: "List installed skills" },
+    Suggestion { fill: "skill add ", shape: "skill add <folder|name|URL>", what: "Install a skill" },
+    Suggestion { fill: "yolo", shape: "yolo", what: "Approve everything without asking, until restart" },
+    Suggestion { fill: "yolo off", shape: "yolo off", what: "Ask before acting again" },
+    Suggestion { fill: "restart agent", shape: "restart agent", what: "Start the agent process again" },
+    Suggestion { fill: "help", shape: "help", what: "The whole command list" },
+];
+
+/// The commands that what has been typed so far could become: those that start with it, while
+/// it is still one short word or the start of a command. Nothing once it reads as a sentence, or
+/// once a command that takes text has been begun and is being filled in.
+pub fn suggest(typed: &str) -> Vec<&'static Suggestion> {
+    let typed = typed.trim_start().to_lowercase();
+    if typed.is_empty() || typed.len() > 24 || typed.contains('\n') {
+        return Vec::new();
+    }
+    SUGGESTIONS.iter().filter(|s| s.fill.starts_with(&typed) && s.fill != typed).take(5).collect()
+}
+
 /// The cheat sheet shown for [`Command::Help`].
 pub const HELP: &str = "pomodoro 25 on <topic> · break 5 · stop\n\
+cancel (stop what I am doing; Esc does the same) · restart agent\n\
 note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
@@ -176,6 +228,20 @@ Anything else goes to the agent.";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggestions_follow_what_is_typed_and_every_one_parses_as_its_command() {
+        assert!(suggest("").is_empty());
+        assert_eq!(suggest("no").iter().map(|s| s.fill).collect::<Vec<_>>(), vec!["note: "]);
+        assert!(suggest("to").iter().any(|s| s.fill == "todos"));
+        assert!(suggest("what is still open from this morning").is_empty());
+        assert!(suggest("note: call Tariro").is_empty(), "nothing once the command is being filled in");
+        for s in SUGGESTIONS {
+            let typed = if s.fill.ends_with(' ') { format!("{}x", s.fill) } else { s.fill.to_owned() };
+            assert!(!matches!(parse(&typed), Command::Ask(_) | Command::Empty), "{} is not a command", s.fill);
+        }
+        assert_eq!(parse("restart agent"), Command::RestartAgent);
+    }
 
     #[test]
     fn meeting_forms() {

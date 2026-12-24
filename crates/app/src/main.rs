@@ -170,6 +170,22 @@ fn main() -> std::process::ExitCode {
             ("setup", |ui| ui.tab = Tab::Setup),
             ("skills", |ui| ui.tab = Tab::Skills),
             ("gate", ui::demo_gate),
+            ("link-work", ui::demo_work),
+            ("link-first", ui::demo_first),
+            ("link-draft", |ui| {
+                ui::demo(ui);
+                ui.input = rune::TextEdit::new("Here is the error from the build:\nerror[E0308]: mismatched types in crates/shop/src/cart.rs, expected `u32` and found `usize` on the line that adds the totals\nWhat is the smallest fix?");
+            }),
+            ("companion-work", |ui| {
+                ui::demo_work(ui);
+                ui.surface = Surface::Companion;
+                ui.open = true;
+            }),
+            ("companion-first", |ui| {
+                ui::demo_first(ui);
+                ui.surface = Surface::Companion;
+                ui.open = true;
+            }),
             ("companion", |ui| {
                 ui::demo(ui);
                 ui.surface = Surface::Companion;
@@ -221,11 +237,14 @@ fn main() -> std::process::ExitCode {
             }),
         ],
         min_size: Some(ui::CONSOLE_MIN_SIZE),
+        on_key: Some(ui::console_key),
         ..AppSpec::new("Workmate", ui::CONSOLE_SIZE, ui::init_console, ui::console)
     };
     let mut app = App::new(spec)
         .keep_running()
         .window_options(rune::WindowOptions::default().resizable(true).min_size(ui::CONSOLE_MIN_SIZE))
+        // While the console is in front, the end of a piece of work needs no notification.
+        .on_focus(|ui: &mut Ui, focused: bool, _: &mut Tx| ui.hub.console_is_focused(focused))
         .on_quit(on_quit);
     if !headless {
         app = app.windowless().accessory().global_shortcut_named(&hotkey, "workmate.quest-bar", "Open the Workmate quest bar", on_hotkey);

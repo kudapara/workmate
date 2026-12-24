@@ -93,6 +93,10 @@ pub struct Hub {
     /// Listening to meetings: the one under way, and the call the watcher sees.
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub meeting: crate::meeting::State,
+    /// Whether the quest bar is open and whether the console window has the user's attention:
+    /// while either is so, the end of a piece of work is on screen and needs no notification.
+    bar_open: AtomicBool,
+    console_focused: AtomicBool,
     /// Rendering for a snapshot or test: no agent, no timers, nothing written to disk.
     pub headless: bool,
 }
@@ -143,6 +147,7 @@ pub fn install(headless: bool) -> Arc<Hub> {
             role: Role::Pet,
             text: format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name),
             at: now,
+            steps: Vec::new(),
         });
     }
     let hub = Arc::new(Hub {
@@ -157,6 +162,8 @@ pub fn install(headless: bool) -> Arc<Hub> {
         history: Mutex::new(None),
         ear: crate::ear::State::default(),
         meeting: crate::meeting::State::default(),
+        bar_open: AtomicBool::new(false),
+        console_focused: AtomicBool::new(false),
         headless,
     });
     // No worker outlives the app, so anything still open in the journal is from an earlier run.
@@ -228,6 +235,14 @@ impl Hub {
         }
     }
 
+    /// Opens the console window on its Setup tab.
+    pub fn open_setup(&self) {
+        if let Some(console) = self.console() {
+            console.update(|ui, _| ui.tab = crate::ui::Tab::Setup);
+        }
+        self.open_console();
+    }
+
     /// Opens or closes the quest bar beside the pet. Falls back to the console window on desktops
     /// that cannot show overlays.
     pub fn toggle_companion(&self) {
@@ -236,8 +251,12 @@ impl Hub {
             return self.open_console();
         }
         let keys = companion.clone();
+        let hub = HUB.get().cloned();
         companion.update(move |ui, tx| {
             ui.open = !ui.open;
+            if let Some(hub) = &hub {
+                hub.bar_open.store(ui.open, Ordering::Relaxed);
+            }
             if ui.open {
                 keys.request_keys();
                 tx.focus_when_shown("input", false);
@@ -270,6 +289,44 @@ impl Hub {
 
     fn record_worker_auto_approval(&self, tool: &str, summary: &str) {
         let _ = self.session().journal.add(workmate_core::journal::Kind::Action, summary, serde_json::json!({"tool": tool, "verdict": "approved (session auto, worker)"}), now_ms());
+    }
+
+    /// The console window says whether it is in front, each time it draws.
+    pub fn console_is_focused(&self, focused: bool) {
+        self.console_focused.store(focused, Ordering::Relaxed);
+    }
+
+    /// Whether the user has Workmate in front of them right now.
+    fn watching(&self) -> bool {
+        self.bar_open.load(Ordering::Relaxed) || self.console_focused.load(Ordering::Relaxed)
+    }
+
+    /// Stops whatever the agent is doing: the Esc key and the Stop button.
+    pub fn cancel(self: &Arc<Self>) {
+        let effects = self.session().cancel(now_ms());
+        self.run(effects);
+        self.save_session();
+        self.nudge();
+    }
+
+    /// Sends a queued request now instead of in its turn.
+    pub fn send_queued(self: &Arc<Self>, index: usize) {
+        let effects = self.session().send_queued(index, now_ms());
+        self.run(effects);
+        self.save_session();
+        self.nudge();
+    }
+
+    /// Drops a queued request unsent.
+    pub fn remove_queued(&self, index: usize) {
+        self.session().remove_queued(index);
+        self.nudge();
+    }
+
+    /// Ticks a todo off, or opens it again.
+    pub fn set_todo_done(&self, id: &str, done: bool) {
+        self.session().journal.set_done(id, done, now_ms()).ok();
+        self.nudge();
     }
 
     /// Handles something the user typed or said.
@@ -607,7 +664,7 @@ impl Hub {
 
     fn say_system(&self, text: String) {
         let mut session = self.session();
-        session.transcript.push(workmate_core::session::Line { role: Role::System, text, at: now_ms() });
+        session.transcript.push(workmate_core::session::Line::new(Role::System, text, now_ms()));
     }
 
     /// Carries out what the session asked for.
@@ -627,6 +684,11 @@ impl Hub {
                 Effect::AnswerGate { request_id, allow } => self.to_agent(|pi| pi.answer_gate(&request_id, allow)),
                 Effect::Speak(text) => self.speak(text),
                 Effect::Notify { title, body } => notify(&title, &body),
+                Effect::Attention { title, body } => {
+                    if !self.watching() {
+                        notify(&title, &body);
+                    }
+                }
                 Effect::SaveSettings => self.save_settings(),
                 Effect::RestartAgent => {
                     *lock(&self.skills) = None;
@@ -1071,7 +1133,7 @@ impl Hub {
             let mut primary = self.session();
             let _ = primary.journal.finish_delegation(&d.id, "failed", "", error, "", None, now);
             if d.parent_id == primary.session_id {
-                primary.transcript.push(Line { role: Role::Tool, text: format!("Subagent could not start: {} ({error})", d.goal), at: now });
+                primary.transcript.push(Line::new(Role::Tool, format!("Subagent could not start: {} ({error})", d.goal), now));
             }
         }
         self.nudge();
@@ -1162,7 +1224,8 @@ impl Hub {
                 }
                 Effect::Notify { title, body } => notify(&format!("Subagent: {title}"), &body),
                 // Workers never speak aloud, save settings, summarise, manage skills or sit in meetings.
-                Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } => {}
+                // Nor call the user back themselves: the main agent reports what they did.
+                Effect::Attention { .. } | Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } => {}
             }
         }
     }
@@ -1186,14 +1249,14 @@ impl Hub {
             let mut primary = self.session();
             let _ = primary.journal.finish_delegation(&child.delegation_id, status, result, error, receipt, Some(&child.id), now);
             if child.parent_id == primary_id {
-                primary.transcript.push(Line { role: Role::Tool, text: note.clone(), at: now });
+                primary.transcript.push(Line::new(Role::Tool, note.clone(), now));
             }
         }
         if child.parent_id != primary_id {
             let parent = lock(&self.children).iter().find(|c| c.id == child.parent_id).cloned();
             if let Some(parent) = parent {
                 let mut p = lock(&parent.session);
-                p.transcript.push(Line { role: Role::Tool, text: note.clone(), at: now });
+                p.transcript.push(Line::new(Role::Tool, note.clone(), now));
             }
         }
         if let Some(pi) = lock(&child.pi).take() {
