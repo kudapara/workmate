@@ -148,6 +148,21 @@ pub fn relative_drag(name: &str, args: &mut Value) {
     }
 }
 
+/// A drag shorter than this, in screenshot pixels, is a nudge: turning a knob on its ring or
+/// shifting a piece a little. Placing a piece from a tray onto a board is several times longer.
+pub const NUDGE: f64 = 120.0;
+
+/// Whether a move, with its ends already worked out, is a nudge. Nudges are `adjust`'s work:
+/// made one by one through `operate` each costs a turn of the chat model, which is what made
+/// every long run long.
+pub fn is_nudge(tool: &str, args: &Value) -> bool {
+    let at = |name: &str| args[name].as_f64();
+    match (tool, at("from_x"), at("from_y"), at("to_x"), at("to_y")) {
+        ("drag", Some(fx), Some(fy), Some(tx), Some(ty)) => ((tx - fx).powi(2) + (ty - fy).powi(2)).sqrt() < NUDGE,
+        _ => false,
+    }
+}
+
 /// How a handle is moved by `adjust`: around a centre, or along the screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
@@ -163,21 +178,60 @@ impl Motion {
             Motion::Slide => &[("left", "right"), ("right", "left"), ("up", "down"), ("down", "up")],
         }
     }
+}
 
-    /// The choices put to the decisions model: one per direction, each true when moving the
-    /// handle that way would bring the objective closer.
-    pub fn choices(self, control: &str, objective: &str) -> Vec<Move> {
-        let verb = if self == Motion::Turn { "Turning" } else { "Moving" };
-        self.directions()
-            .iter()
-            .map(|(direction, _)| Move {
-                name: (*direction).to_owned(),
-                when: format!("{verb} {control} {direction} from where it is now would bring this closer to being true: {objective}"),
-                tool: "drag".into(),
-                args: json!({}),
-            })
-            .collect()
+/// A thing to find, without a leading "the centre of": a decisions model finds a named thing
+/// and its box's middle is the centre, but asked for "the centre of" something it answers with
+/// a place far off (measured: up to 150 px, against 12 px for the thing itself).
+pub fn named(target: &str) -> String {
+    let lower = target.to_lowercase();
+    for lead in ["the centre of ", "the center of ", "centre of ", "center of ", "the middle of ", "middle of "] {
+        if lower.starts_with(lead) {
+            return target[lead.len()..].to_owned();
+        }
     }
+    target.to_owned()
+}
+
+/// One look of an adjusting loop: is the objective true, did the last nudge help, and where are
+/// the handle and what it turns around.
+pub struct Compared {
+    pub done: Option<f64>,
+    pub nudge: Option<decisions::Nudge>,
+    pub found: Vec<Option<(u32, u32)>>,
+}
+
+pub fn compare(decider: &Decider, objective: &str, targets: &[String], before: Option<&Shot>, after: &Shot) -> Result<Compared, String> {
+    let answer = decider.ask(&decisions::compare_request(&decider.model, objective, targets, before, after))?;
+    let (done, nudge) = decisions::read_compared(&answer);
+    Ok(Compared { done, nudge, found: (0..targets.len()).map(|i| decisions::read_step_target(&answer, i, after)).collect() })
+}
+
+/// The part of a `width` x `height` screenshot that the driver's `zoom` shows when asked for
+/// `reach` pixels each way from `at`: it adds a fifth of the region on every side and stops at
+/// the picture's edges. Returns the region to ask for and the part shown, both as left, top,
+/// right, bottom.
+pub fn zoomed(at: (f64, f64), reach: f64, width: u32, height: u32) -> ([f64; 4], [f64; 4]) {
+    let (w, h) = (f64::from(width), f64::from(height));
+    let ask = [(at.0 - reach).max(0.0), (at.1 - reach).max(0.0), (at.0 + reach).min(w), (at.1 + reach).min(h)];
+    let (pad_x, pad_y) = ((ask[2] - ask[0]) * 0.2, (ask[3] - ask[1]) * 0.2);
+    (ask, [(ask[0] - pad_x).max(0.0), (ask[1] - pad_y).max(0.0), (ask[2] + pad_x).min(w), (ask[3] + pad_y).min(h)])
+}
+
+/// A box found in a zoomed picture, as fractions of it, in the pixels of the whole screenshot.
+pub fn unzoomed(found: [f64; 4], shown: [f64; 4]) -> [f64; 4] {
+    let (w, h) = (shown[2] - shown[0], shown[3] - shown[1]);
+    [shown[0] + found[0] * w, shown[1] + found[1] * h, shown[0] + found[2] * w, shown[1] + found[3] * h]
+}
+
+/// What the handle of a turning control sits on, asked for so its middle can be the centre.
+pub const RING: &str = "the whole circle or ring that the handle sits on and moves along, edge to edge";
+
+/// Finds things in a close-up, several times more finely than in the whole window: a handle a
+/// few pixels across has to be taken hold of exactly, or the drag takes hold of what is next to it.
+pub fn closely(decider: &Decider, targets: &[String], close_up: &Shot, shown: [f64; 4]) -> Result<Vec<Option<[f64; 4]>>, String> {
+    let answer = decider.ask(&decisions::boxes_request(&decider.model, "A close-up of part of a window of a desktop app.", targets, close_up))?;
+    Ok((0..targets.len()).map(|i| decisions::read_box(&answer, i).map(|found| unzoomed(found, shown))).collect())
 }
 
 /// Where a handle at `from` ends up after one nudge: `amount` degrees around `centre` for a
@@ -203,14 +257,14 @@ pub fn nudged(motion: Motion, direction: &str, amount: f64, from: (f64, f64), ce
 pub fn adjust_declaration() -> Value {
     json!({
         "name": "adjust",
-        "description": "Gets one thing into position by feel, the way a hand does: it drags a handle a little, looks at the window, asks the decisions model which way is better, and homes in, about two seconds a nudge, with no turn of yours in between. Use it whenever something must be turned or slid until the window looks right: a mirror turned until its beam reaches a target, a slider moved until a value shows, a piece moved until it sits on a line. Starts with large nudges and halves them each time the better direction flips. Stops when the objective is visibly true, when the nudges have become too small to matter, or after max_steps; it returns what it did with a picture.",
+        "description": "Gets one thing into position by feel, the way a hand does: it drags a handle a little, compares the window before and after, keeps going if that helped and turns back with a smaller nudge if it did not, and so homes in, about two seconds a nudge, with no turn of yours in between. Use it whenever something must be turned or slid until the window looks right: a mirror turned until its beam reaches a target, a slider moved until a value shows, a piece moved until it sits on a line. Starts with large nudges and halves them each time the better direction flips. Stops when the objective is visibly true, when the nudges have become too small to matter, or after max_steps; it returns what it did with a picture.",
         "inputSchema": {"type": "object", "required": ["pid", "window_id", "control", "objective"], "properties": {
             "pid": {"type": "integer"}, "window_id": {"type": "integer"},
             "control": {"type": "string", "description": "The handle to drag, described so it is the only match in the window, for example: the small orange knob on the ring around the mirror at the bottom left."},
-            "around": {"type": "string", "description": "For turning: the thing the handle turns around, for example: the mirror at the bottom left. Give this and the handle is moved along a circle around it. Leave it out to slide the handle left, right, up or down."},
-            "objective": {"type": "string", "description": "One visible fact that is true when the handle is in the right place, for example: The beam reflected off the bottom-left mirror passes through the yellow flower pot."},
-            "step": {"type": "number", "description": "The first nudge: degrees for a turn (default 20), pixels for a slide (default 40)."},
-            "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "description": "How many nudges at most. Default 16."},
+            "around": {"type": "string", "description": "For turning: the thing the handle turns around, named as a thing and not as its centre, for example: the mirror at the bottom left. Give this and the handle is moved along a circle around it. Leave it out to slide the handle left, right, up or down."},
+            "objective": {"type": "string", "description": "One visible fact that is true when the handle is in the right place, and that visibly gets closer as the handle moves the right way, for example: The beam reflected off the bottom-left mirror passes through the yellow flower pot."},
+            "step": {"type": "number", "description": "Leave out unless the handle is already nearly right. The first nudge: degrees for a turn, pixels for a slide (default 40). A turn without it starts by going once round in 30-degree steps to find the best region; with it, that round is skipped and the search starts here."},
+            "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "description": "How many nudges at most. Default 30 for a turn, 16 for a slide."},
             "delivery_mode": {"type": "string", "enum": ["background", "foreground"], "description": "Leave out for background. Foreground takes over the user's mouse: only after a background try visibly did nothing, and only with their say-so."}
         }},
         "annotations": {"readOnlyHint": false}
@@ -222,7 +276,7 @@ pub fn operate_declaration() -> Value {
     let actions: Vec<&str> = workmate_core::approval::COMPUTER_ACT.iter().copied().filter(|t| *t != "operate").collect();
     json!({
         "name": "operate",
-        "description": "Hands a window to the decisions model to operate until a goal is reached. You give the goal and the moves to choose between; it looks at the window, picks the move that fits, makes it, and looks again, several times a second faster than you could, and returns what it did with a picture of the window. Use it for anything that takes repeated looking and adjusting: a game, a puzzle, lining something up, working down a list. It hands back early, with the picture, when no move fits or it is unsure: answer that with better moves and another operate call. Write moves from what you can see: one move per piece to put it where you want it (to_x,to_y), and a pair of small opposite nudges for everything that needs adjusting, each with a when that says what on screen calls for it. Each when must describe something visible in the window that calls for that move (The rainbow passes to the left of the red pot), never an intention (The beam should swing clockwise): the decisions model sees the picture, not your plan. Do not offer a restart or reset as a move.",
+        "description": "Places pieces and presses things; it does not nudge. A drag shorter than 120 px (turning a knob, shifting a piece a little) is refused: that is what adjust is for. Hands a window to the decisions model to operate until a goal is reached. You give the goal and the moves to choose between; it looks at the window, picks the move that fits, makes it, and looks again, several times a second faster than you could, and returns what it did with a picture of the window. Use it for anything that takes repeated looking and adjusting: a game, a puzzle, lining something up, working down a list. It hands back early, with the picture, when no move fits or it is unsure: answer that with better moves and another operate call. Write moves from what you can see: one move per piece to put it where you want it (to_x,to_y), and a pair of small opposite nudges for everything that needs adjusting, each with a when that says what on screen calls for it. Each when must describe something visible in the window that calls for that move (The rainbow passes to the left of the red pot), never an intention (The beam should swing clockwise): the decisions model sees the picture, not your plan. Do not offer a restart or reset as a move.",
         "inputSchema": {"type": "object", "required": ["pid", "window_id", "goal", "moves"], "properties": {
             "pid": {"type": "integer"}, "window_id": {"type": "integer"},
             "goal": {"type": "string", "description": "One sentence that is visibly true of the window when the work is finished, for example: Every flower pot is glowing and in bloom."},
@@ -561,9 +615,18 @@ mod tests {
         assert_eq!(nudged(Motion::Turn, "clockwise", 10.0, (1.0, 1.0), None), None, "a turn needs its centre");
         assert_eq!(nudged(Motion::Slide, "up", 8.0, (10.0, 10.0), None), Some((10.0, 2.0)));
         assert_eq!(nudged(Motion::Slide, "clockwise", 8.0, (10.0, 10.0), None), None);
-        let offered = Motion::Turn.choices("the knob", "The beam hits the pot.");
-        assert_eq!(offered.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["clockwise", "anticlockwise"]);
-        assert!(offered[0].when.contains("Turning the knob clockwise") && offered[0].when.ends_with("The beam hits the pot."));
+        assert_eq!(named("The centre of the grater at the top"), "the grater at the top");
+        assert_eq!(named("the mirror"), "the mirror");
+        // Turning a knob on a 50 px ring is a nudge; carrying a piece from the tray is not.
+        assert!(is_nudge("drag", &json!({"from_x": 548, "from_y": 701, "to_x": 537, "to_y": 752})));
+        assert!(!is_nudge("drag", &json!({"from_x": 225, "from_y": 530, "to_x": 505, "to_y": 330})));
+        assert!(!is_nudge("click", &json!({"x": 5, "y": 5})) && !is_nudge("drag", &json!({"from_x": 1, "from_y": 1})));
+        // 90 px each way from a point near the left edge: the region is cut at the edge, and
+        // the close-up shows a fifth more of the region on the sides that have room.
+        let (ask, shown) = zoomed((50.0, 400.0), 90.0, 1567, 918);
+        assert_eq!(ask, [0.0, 310.0, 140.0, 490.0]);
+        assert_eq!(shown, [0.0, 274.0, 168.0, 526.0]);
+        assert_eq!(unzoomed([0.5, 0.5, 1.0, 1.0], shown), [84.0, 400.0, 168.0, 526.0]);
         assert!(workmate_core::approval::COMPUTER_ACT.contains(&"adjust") && adjust_declaration()["name"] == "adjust");
     }
 

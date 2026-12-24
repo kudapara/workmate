@@ -35,11 +35,26 @@ const JPEG_QUALITY: u32 = 80;
 const LOOP_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// How long one `operate` call may run before it hands back, whatever it has reached.
+/// How much the decisions model's likelihood for one unchanged screen wanders between asks
+/// (measured: about 0.03 on a still screen, up to 0.08 across two-degree turns).
+const SCORE_NOISE: f64 = 0.08;
+/// Once round a turning handle: how many places are scored, how far apart, and the score at
+/// which a place is plainly the one and the round can stop there.
+/// A score this high that no nudge improves is the top of the hill. A decisions model seldom
+/// gives a compound objective 90% even when it plainly holds (measured: 81 to 86%).
+const SETTLED: f64 = 0.6;
+const SWEEP_PLACES: usize = 12;
+const SWEEP_STEP: f64 = 30.0;
+const SWEEP_CLEAR: f64 = 0.75;
+/// Below this everywhere on the round, nowhere is worth refining (an objective that is plainly
+/// not met scores 3 to 12%).
+const SWEEP_NOWHERE: f64 = 0.2;
 const OPERATE_FOR: std::time::Duration = std::time::Duration::from_secs(240);
 /// The single moves the chat model is not offered once a decisions model is attached. It is
 /// slow at them (ten seconds a turn before it has thought at all) and, offered them, it plays
 /// move by move and never hands the loop over. They stay available as moves inside `operate`.
 const THROUGH_OPERATE: &[&str] = &["click", "double_click", "right_click", "drag", "scroll", "type_text", "press_key", "hotkey", "set_value"];
+const USE_ADJUST: &str = "Nudges are not made one by one: call adjust with the handle (control), what it turns around if it turns (around), and one visible fact that is true when it is right (objective). It tries, looks and homes in by itself. To move a piece a little, adjust it with the piece itself as the control and no around. operate is for placing pieces across the board and for clicks.";
 const USE_OPERATE: &str = "With a decisions model attached you do not make single moves: call operate with the goal and this action as one of its moves (one move and max_steps 1 for a single step). It looks, acts and checks faster than a turn of yours.";
 
 /// Calls the client has cancelled, and whether it has gone away. A long call (`operate`,
@@ -101,6 +116,19 @@ impl Computer {
             tools.push(decide::adjust_declaration());
         }
         Ok(tools)
+    }
+
+    /// Looks closely at the part of the window around `at` and finds `targets` there, in the
+    /// pixels of the screenshot the close-up was cut from, whose size is `whole`.
+    fn close_up(&self, decider: &Decider, args: &Value, at: (f64, f64), reach: f64, whole: (u32, u32), targets: &[String]) -> Result<Vec<Option<[f64; 4]>>, String> {
+        let (ask, shown) = decide::zoomed(at, reach, whole.0, whole.1);
+        let zoom = json!({"pid": args["pid"], "window_id": args["window_id"], "x1": ask[0], "y1": ask[1], "x2": ask[2], "y2": ask[3]});
+        let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter("zoom", in_session(&zoom))).map_err(|e| e.to_string())?;
+        if result.is_error {
+            return Err(result.text);
+        }
+        let image = result.images.into_iter().next().ok_or("the close-up gave no picture")?;
+        decide::closely(decider, targets, &decide::shot(image.mime_type, image.data_base64)?, shown)
     }
 
     /// Reads the window afresh and returns its screenshot. The read belongs to this server's
@@ -205,15 +233,42 @@ impl Computer {
         let motion = if around.is_some() { decide::Motion::Turn } else { decide::Motion::Slide };
         let (first, smallest) = if motion == decide::Motion::Turn { (20.0, 1.5) } else { (40.0, 3.0) };
         let mut amount = args["step"].as_f64().filter(|s| *s > 0.0).unwrap_or(first);
-        let limit = args["max_steps"].as_u64().unwrap_or(16).clamp(1, 40) as usize;
-        let choices = motion.choices(&control, &objective);
+        let limit = args["max_steps"].as_u64().unwrap_or(if motion == decide::Motion::Turn { 30 } else { 16 }).clamp(1, 40) as usize;
+        let around = around.map(|thing| decide::named(&thing));
         let targets: Vec<String> = std::iter::once(control.clone()).chain(around.clone()).collect();
         let unit = if motion == decide::Motion::Turn { "°" } else { " px" };
+        let directions = motion.directions();
         let started = std::time::Instant::now();
+        let apart = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        let drag = |from: (f64, f64), to: (f64, f64)| -> Result<(), String> {
+            let mut drag = json!({"pid": args["pid"], "window_id": args["window_id"], "from_x": from.0, "from_y": from.1, "to_x": to.0, "to_y": to.1, "duration_ms": 250, "steps": 10});
+            if let Some(mode) = args["delivery_mode"].as_str() {
+                drag["delivery_mode"] = json!(mode);
+            }
+            match self.runtime.block_on(self.driver.call_tool_from_trusted_adapter("drag", in_session(&drag))) {
+                Ok(result) if !result.is_error => {
+                    std::thread::sleep(LOOP_SETTLE);
+                    Ok(())
+                }
+                Ok(result) => Err(format!("Stopped: the drag was refused ({}).", result.text.lines().next().unwrap_or(""))),
+                Err(e) => Err(format!("Stopped: the drag failed ({e}).")),
+            }
+        };
+        let mut sweep: Option<Vec<(f64, (f64, f64))>> = (motion == decide::Motion::Turn && args["step"].is_null()).then(Vec::new);
         let mut made: Vec<String> = Vec::new();
         let mut last: Option<Shot> = None;
-        let mut before: Option<String> = None;
-        let mut likely = None;
+        // The search always stands at the best place it has found. `here` is the score there
+        // (the decisions model's likelihood that the objective holds) and `before` the picture
+        // of it. A nudge that scores better moves the search; one that scores worse is undone
+        // by the same drag backwards, which lands exactly where it started.
+        let mut here: Option<f64> = None;
+        let mut before: Option<Shot> = None;
+        let mut judging: Option<(f64, f64)> = None;
+        // Where the handle is known to be without looking, and what it turns around.
+        let mut knob: Option<(f64, f64)> = None;
+        let mut fixed: Option<(f64, f64)> = None;
+        let mut grip: Option<(f64, f64)> = None;
+        let (mut heading, mut other_way_tried, mut flat, mut undone) = (0usize, false, 0u32, false);
         let ended = loop {
             if stop_requested() {
                 break "Stopped: the user cancelled.".to_owned();
@@ -225,50 +280,173 @@ impl Computer {
                 Ok(shot) => shot,
                 Err(why) => break format!("Stopped: the window could not be looked at ({why})."),
             };
-            let looked = decide::step(decider, &objective, &choices, &targets, &made, &shot);
-            last = Some(shot);
-            let decide::Looked { done, chosen, found, .. } = match looked {
-                Ok(looked) => looked,
-                Err(why) => break format!("Stopped: the decisions model could not choose ({why})."),
+            let compared = decide::compare(decider, &objective, &targets, before.as_ref().filter(|_| judging.is_some()), &shot);
+            last = Some(shot.clone());
+            undone = false;
+            let decide::Compared { done, nudge, found } = match compared {
+                Ok(compared) => compared,
+                Err(why) => break format!("Stopped: the decisions model could not compare ({why})."),
             };
-            likely = done;
+            // For working on the loop itself: every look and what was made of it, kept on disk.
+            if let Some(folder) = std::env::var_os("WORKMATE_ADJUST_TRACE") {
+                use base64::Engine as _;
+                let name = format!("{:02}_{}_{:.0}", made.len(), made.last().map(|m| m.replace(['.', ' ', '°'], "")).unwrap_or_default(), done.unwrap_or(0.0) * 100.0);
+                let bytes = base64::engine::general_purpose::STANDARD.decode(&shot.base64).unwrap_or_default();
+                let _ = std::fs::write(std::path::Path::new(&folder).join(format!("{name}_{nudge:?}.jpg")), bytes);
+            }
             if done.is_some_and(|p| p >= decide::YES) {
+                here = done;
                 break format!("Done ({:.0}% sure): {objective}", done.unwrap_or(1.0) * 100.0);
             }
-            if made.len() >= limit {
-                break format!("Handed back after {limit} nudges.");
-            }
-            let Some((_, opposite)) = motion.directions().iter().find(|(direction, _)| *direction == chosen) else {
-                break "Handed back: the decisions model saw no direction that would help. The objective may not be reachable with this handle alone, or it is not something visible.".to_owned();
-            };
-            // Coming back the way it went means the best place was passed: look closer.
-            if before.as_deref() == Some(*opposite) {
-                amount /= 2.0;
-                if amount < smallest {
-                    break "Settled: it is as close as this handle gets it.".to_owned();
-                }
-            }
             let point = |index: usize| found.get(index).copied().flatten().map(|(x, y)| (f64::from(x), f64::from(y)));
-            let Some(from) = point(0) else {
+            let size = (shot.width, shot.height);
+            // Where the handle is, exactly. The whole-window look says roughly, to within a
+            // dozen pixels; a handle is smaller than that, and a drag that starts beside it
+            // takes hold of whatever is there instead. So every drag starts from a close-up.
+            let turning = motion == decide::Motion::Turn;
+            let Some(rough) = point(0).or(grip) else {
                 break format!("Handed back: could not find the handle ({control}). Describe something visible in the picture.");
             };
-            let centre = if motion == decide::Motion::Turn { point(1) } else { None };
-            let Some(to) = decide::nudged(motion, &chosen, amount, from, centre) else {
+            let middle = fixed.or(point(1).filter(|_| turning)).unwrap_or(rough);
+            let mut asked = vec![control.clone()];
+            if turning {
+                asked.push(decide::RING.to_owned());
+                asked.extend(around.clone());
+            }
+            let close = self.close_up(decider, args, middle, 90.0_f64.max(apart(rough, middle) * 1.6), size, &asked).unwrap_or_default();
+            let mid = |index: usize| close.get(index).copied().flatten().map(|b: [f64; 4]| ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0));
+            let exact = mid(0).unwrap_or(rough);
+            grip = Some(exact);
+            if turning {
+                // A ring is as wide as it is tall; anything else found is not the ring.
+                let ring = close.get(1).copied().flatten().filter(|b| {
+                    let (w, h) = (b[2] - b[0], b[3] - b[1]);
+                    w > 16.0 && h > 16.0 && (w / h - 1.0).abs() < 0.25
+                });
+                let centre = ring.map(|b| ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)).or(mid(2));
+                // Found once and kept: what a handle turns around stays where it is, and two
+                // close-ups put it up to a dozen pixels apart, which is no reason to think it moved.
+                if fixed.is_none() {
+                    fixed = centre.or(point(1));
+                }
+            }
+            match judging.take() {
+                None => {
+                    here = done;
+                    before = Some(shot);
+                }
+                // Sweeping: each place is only scored, not weighed against the last.
+                Some(_) if sweep.is_some() => {
+                    here = done;
+                    before = Some(shot);
+                }
+                Some(from) => {
+                    // A clear change in the score says what the nudge did. Only when the score
+                    // barely moved is the side-by-side comparison believed: it tells large
+                    // differences apart well and small ones badly.
+                    use workmate_core::decisions::Nudge;
+                    let verdict = match (here, done) {
+                        (Some(was), Some(now)) if now - was > SCORE_NOISE => Nudge::Better,
+                        (Some(was), Some(now)) if was - now > SCORE_NOISE => Nudge::Worse,
+                        _ => nudge.unwrap_or(Nudge::Same),
+                    };
+                    match verdict {
+                        Nudge::Better => {
+                            here = done.or(here);
+                            before = Some(shot);
+                            (flat, other_way_tried) = (0, false);
+                        }
+                        // Nothing to tell apart: keep going the same way, a few times, to find
+                        // where the objective starts to respond.
+                        Nudge::Same => {
+                            here = done.or(here);
+                            before = Some(shot);
+                            flat += 1;
+                            // High and level: this is the top, and walking along it finds
+                            // nothing better. Low and level is somewhere it has no effect yet.
+                            if flat >= 2 && here.is_some_and(|score| score >= SETTLED) {
+                                break "Settled: this is the best place found for this handle.".to_owned();
+                            }
+                            if flat >= 6 {
+                                break "Handed back: six nudges in a row changed nothing visible about the objective. Either the handle did not move (look at the picture: is it the right handle, is the piece selected?) or moving it does not affect this objective.".to_owned();
+                            }
+                        }
+                        // Worse: put it back, then try the other way, and after both ways have
+                        // failed from here, the same again with half the nudge.
+                        Nudge::Worse => {
+                            if let Err(why) = drag(exact, from) {
+                                break why;
+                            }
+                            (knob, undone, flat) = (Some(from), true, 0);
+                            let opposite = directions[heading].1;
+                            heading = directions.iter().position(|(direction, _)| *direction == opposite).unwrap_or(heading);
+                            if other_way_tried {
+                                amount /= 2.0;
+                                if amount < smallest {
+                                    break "Settled: this is the best place found for this handle.".to_owned();
+                                }
+                            }
+                            other_way_tried = !other_way_tried;
+                        }
+                    }
+                }
+            }
+            if made.len() >= limit {
+                break format!("Handed back after {limit} nudges, at the best place found.");
+            }
+            // Just after an undo the handle is back where the undone drag began.
+            let from = knob.take().unwrap_or(exact);
+            // A turning handle has only one circle of places to be, and the place where the
+            // objective holds can be narrow and far from where it starts, with nothing on the
+            // way to say it is getting warmer. So first it is taken once round in large steps
+            // and each place scored; the search then starts from the best of them.
+            if let Some(samples) = sweep.as_mut() {
+                samples.push((done.unwrap_or(0.0), from));
+                let top = samples.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, from));
+                let round = samples.len() >= SWEEP_PLACES;
+                // Once round and nowhere came close: no place on this circle does it, and
+                // refining the least bad of them would only spend a minute to say the same.
+                if round && top.0 < SWEEP_NOWHERE {
+                    break format!("Handed back: this handle was taken once round and nowhere came close (best {:.0}% likely). The objective cannot be reached by turning this handle with the pieces where they are: move a piece, or aim for something else.", top.0 * 100.0);
+                }
+                if done.is_some_and(|p| p >= SWEEP_CLEAR) || round {
+                    sweep = None;
+                    amount = SWEEP_STEP / 2.0;
+                    if round && apart(top.1, from) > 2.0 {
+                        if let Err(why) = drag(from, top.1) {
+                            break why;
+                        }
+                        made.push(format!("{}. back to the best place of the round", made.len() + 1));
+                        continue;
+                    }
+                } else {
+                    let Some(to) = decide::nudged(motion, "clockwise", SWEEP_STEP, from, fixed) else {
+                        break format!("Handed back: could not find what the handle turns around ({}).", around.clone().unwrap_or_default());
+                    };
+                    if let Err(why) = drag(from, to) {
+                        break why;
+                    }
+                    judging = Some(from);
+                    made.push(format!("{}. round clockwise {SWEEP_STEP:.0}°", made.len() + 1));
+                    continue;
+                }
+            }
+            let chosen = directions[heading].0;
+            let Some(to) = decide::nudged(motion, chosen, amount, from, fixed) else {
                 break format!("Handed back: could not find what the handle turns around ({}).", around.clone().unwrap_or_default());
             };
-            let mut drag = json!({"pid": args["pid"], "window_id": args["window_id"], "from_x": from.0, "from_y": from.1, "to_x": to.0, "to_y": to.1, "duration_ms": 250, "steps": 10});
-            if let Some(mode) = args["delivery_mode"].as_str() {
-                drag["delivery_mode"] = json!(mode);
+            if let Err(why) = drag(from, to) {
+                break why;
             }
-            match self.runtime.block_on(self.driver.call_tool_from_trusted_adapter("drag", in_session(&drag))) {
-                Ok(result) if !result.is_error => {}
-                Ok(result) => break format!("Stopped: the drag was refused ({}).", result.text.lines().next().unwrap_or("")),
-                Err(e) => break format!("Stopped: the drag failed ({e})."),
-            }
+            judging = Some(from);
+            undone = false;
             made.push(format!("{}. {chosen} {amount:.0}{unit}", made.len() + 1));
-            before = Some(chosen);
-            std::thread::sleep(LOOP_SETTLE);
         };
+        // After an undo the last picture taken shows the place that was left, not this one.
+        if undone {
+            last = self.shot(args).ok().or(last);
+        }
+        let likely = here;
         let finished = ended.starts_with("Done");
         let sure = if finished { String::new() } else { format!(" The objective is {:.0}% likely to be true now.", likely.unwrap_or(0.0) * 100.0) };
         let did = if made.is_empty() { "No nudges were made.".to_owned() } else { format!("Nudges: {}.", made.join("; ")) };
@@ -338,6 +516,9 @@ impl Computer {
             call["pid"] = args["pid"].clone();
             call["window_id"] = args["window_id"].clone();
             let sent = self.prepare(&step.tool, &call).and_then(|(call, _, _)| {
+                if decide::is_nudge(&step.tool, &call) {
+                    return Err(USE_ADJUST.to_owned());
+                }
                 let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter(&step.tool, in_session(&call))).map_err(|e| e.to_string())?;
                 if result.is_error { Err(result.text) } else { Ok(()) }
             });
@@ -345,6 +526,9 @@ impl Computer {
                 // A move that cannot be aimed is a bad option, not the end of the loop: say so
                 // in the history the decisions model reads, so it picks another, and hand back
                 // only when that keeps happening.
+                if why == USE_ADJUST {
+                    break format!("Handed back: \"{chosen}\" is a short drag, which is a nudge. {USE_ADJUST}");
+                }
                 missed += 1;
                 let why = why.lines().next().unwrap_or("").to_owned();
                 if missed >= 3 {
@@ -358,7 +542,7 @@ impl Computer {
         };
         // Handing back is the loop working, not an error: the reply to it is better moves and
         // another operate call, not the chat model taking over move by move.
-        let next = if !ended.starts_with("Nothing was done") && !ended.starts_with("Handed back") { "" } else { "\nNext: look at the attached picture, change the moves or their targets, and call operate again. Do not take over and make the moves one by one yourself." };
+        let next = if ended.contains(USE_ADJUST) || !ended.starts_with("Nothing was done") && !ended.starts_with("Handed back") { "" } else { "\nNext: look at the attached picture, change the moves or their targets, and call operate again. Do not take over and make the moves one by one yourself." };
         let ended = format!("{ended}{next}");
         let did = if made.is_empty() { "No moves were made.".to_owned() } else { format!("Moves made: {}.", made.join("; ")) };
         let mut content = vec![json!({"type": "text", "text": format!("{ended}\n{did} Took {:.0} s.{}", started.elapsed().as_secs_f32(), if last.is_some() { "\nAttached: the window as it was last seen." } else { "" })})];

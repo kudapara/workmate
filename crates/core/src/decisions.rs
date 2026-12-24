@@ -158,6 +158,70 @@ pub fn read_step_target(response: &Value, index: usize, shot: &Shot) -> Option<(
     Some((px((left + right) / 2.0, shot.width), px((top + bottom) / 2.0, shot.height)))
 }
 
+/// Asks where several described things are in one picture.
+pub fn boxes_request(model: &str, about: &str, targets: &[String], shot: &Shot) -> Value {
+    let questions: serde_json::Map<String, Value> =
+        targets.iter().enumerate().map(|(i, target)| (format!("t{i}"), json!({ "type": "box", "instructions": format!("The part of the picture that is: {target}") }))).collect();
+    json!({ "model": model, "state": [about, shot.part()], "questions": questions })
+}
+
+/// One answer to [`boxes_request`] as fractions of the picture: left, top, right, bottom.
+pub fn read_box(response: &Value, index: usize) -> Option<[f64; 4]> {
+    let found = answer(response, &format!("t{index}"), "box").ok()?;
+    let edge = |name: &str| found["box"][name].as_f64().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+    let (left, top, right, bottom) = (edge("left")?, edge("top")?, edge("right")?, edge("bottom")?);
+    (right >= left && bottom >= top).then_some([left, top, right, bottom])
+}
+
+/// One turn of an adjusting loop. A decisions model sees what is on a screen well and tells two
+/// screenshots apart well, but it cannot predict what a control will do, so it is never asked
+/// which way to move one. It is asked what it can see: with the screenshot from before the last
+/// nudge and the one from after, which of the two is closer to the objective. The loop tries a
+/// direction and this says whether that helped. `before` is `None` on the first look.
+///
+/// `targets` are found in the newest screenshot, in the same request.
+pub fn compare_request(model: &str, objective: &str, targets: &[String], before: Option<&Shot>, after: &Shot) -> Value {
+    let mut questions = json!({
+        "done": { "type": "noul", "instructions": format!("The newest screenshot shows: {objective}") }
+    });
+    for (i, target) in targets.iter().enumerate() {
+        questions[format!("t{i}")] = json!({ "type": "box", "instructions": format!("In the newest screenshot, the part to click for: {target}") });
+    }
+    let state = match before {
+        Some(before) => {
+            questions["closer"] = json!({ "type": "choice", "instructions": format!("In which screenshot this is closer to being true: {objective}"), "criteria": {
+                "before": "The screenshot from before the move.",
+                "after": "The screenshot from after the move.",
+                "same": "There is no visible difference between them in this respect."
+            }});
+            json!(["Two screenshots of one window of a desktop app. Before the last move:", before.part(), "After the last move, the newest screenshot, which is how the window is now:", after.part()])
+        }
+        None => json!(["Screenshot of one window of a desktop app. It is the newest screenshot.", after.part()]),
+    };
+    json!({ "model": model, "state": state, "questions": questions })
+}
+
+/// What a nudge did, as the decisions model saw it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Nudge {
+    Better,
+    Worse,
+    Same,
+}
+
+/// Reads the answer to [`compare_request`]: how likely the objective holds now, and what the
+/// last nudge did (`None` when two screenshots were not compared or the model did not say).
+pub fn read_compared(response: &Value) -> (Option<f64>, Option<Nudge>) {
+    let done = answer(response, "done", "noul").ok().and_then(|a| a["noul"].as_f64()).map(|p| p.clamp(0.0, 1.0));
+    let nudge = answer(response, "closer", "choice").ok().and_then(|a| match a["choice"].as_str() {
+        Some("after") => Some(Nudge::Better),
+        Some("before") => Some(Nudge::Worse),
+        Some("same") => Some(Nudge::Same),
+        _ => None,
+    });
+    (done, nudge)
+}
+
 /// Reads the answer to [`step_request`]: how likely the goal is reached, and the move chosen
 /// with how likely it is the right one (when the model said).
 pub fn read_step(response: &Value) -> Result<(Option<f64>, String, Option<f64>), String> {
@@ -243,6 +307,32 @@ mod tests {
 
     fn shot() -> Shot {
         Shot { mime: "image/png".into(), base64: "AAAA".into(), width: 1366, height: 855 }
+    }
+
+    #[test]
+    fn boxes_are_asked_for_together_and_read_as_fractions() {
+        let body = boxes_request("m", "Part of a window.", &["the knob".into(), "the ring".into()], &shot());
+        assert!(body["questions"]["t1"]["instructions"].as_str().unwrap().ends_with("the ring"));
+        let said = json!({"answers": {"t0": {"type": "box", "box": {"left": 0.25, "top": 0.5, "right": 0.75, "bottom": 1.0}}, "t1": {"type": "box", "box": {"left": 0.9, "top": 0.5, "right": 0.1, "bottom": 1.0}}}});
+        assert_eq!(read_box(&said, 0), Some([0.25, 0.5, 0.75, 1.0]));
+        assert_eq!(read_box(&said, 1), None, "an inside-out box is no box");
+        assert_eq!(read_box(&said, 2), None);
+    }
+
+    #[test]
+    fn a_comparison_sends_both_screenshots_and_never_asks_which_way_to_move() {
+        let first = compare_request("m", "The beam is on the pot.", &["the knob".into()], None, &shot());
+        assert!(first["questions"]["closer"].is_null() && first["state"].as_array().unwrap().len() == 2);
+        let next = compare_request("m", "The beam is on the pot.", &["the knob".into()], Some(&shot()), &shot());
+        let state = next["state"].as_array().unwrap();
+        assert_eq!(state.iter().filter(|part| part["type"] == "image_url").count(), 2);
+        assert!(next["questions"]["t0"]["instructions"].as_str().unwrap().contains("newest screenshot"));
+        assert_eq!(next["questions"]["closer"]["criteria"].as_object().unwrap().len(), 3);
+        let said = |choice: &str| json!({"answers": {"done": {"type": "noul", "noul": 0.2}, "closer": {"type": "choice", "choice": choice}}});
+        assert_eq!(read_compared(&said("after")), (Some(0.2), Some(Nudge::Better)));
+        assert_eq!(read_compared(&said("before")).1, Some(Nudge::Worse));
+        assert_eq!(read_compared(&said("same")).1, Some(Nudge::Same));
+        assert_eq!(read_compared(&json!({"answers": {}})), (None, None));
     }
 
     #[test]
