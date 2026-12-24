@@ -8,6 +8,7 @@
 //! - [`approval`]: the policy deciding which agent tool calls run, ask first, or never run.
 //! - [`pi`]: the client for the Pi agent sidecar (`pi --mode rpc`, JSON lines over stdio).
 //! - [`mcp`]: a small MCP server exposing the journal to the agent.
+//! - [`meeting`]: listening to a call: noticing it, cutting it into utterances, the transcript.
 //! - [`settings`] and [`paths`]: where things live on each platform.
 
 pub mod approval;
@@ -16,6 +17,7 @@ pub mod decisions;
 pub mod delegation;
 pub mod journal;
 pub mod mcp;
+pub mod meeting;
 pub mod paths;
 pub mod pi;
 pub mod pomodoro;

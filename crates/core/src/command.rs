@@ -3,6 +3,7 @@
 //! These rules work with no AI key and no network. Anything they don't recognise becomes
 //! [`Command::Ask`] and goes to the agent.
 
+use crate::meeting::MeetingAction;
 use crate::pomodoro::{DEFAULT_BREAK_MIN, DEFAULT_FOCUS_MIN};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +39,8 @@ pub enum Command {
     NewSession,
     /// Continue a previous conversation by number, id or title.
     OpenSession(String),
+    /// Listen to a call and write down what is said, stop, or say how it is going.
+    Meeting(MeetingAction),
     /// Free-form request for the agent.
     Ask(String),
     Empty,
@@ -105,6 +108,11 @@ pub fn parse(input: &str) -> Command {
         "break" | "take a break" => return Command::Break { minutes: DEFAULT_BREAK_MIN },
         "sessions" | "session" | "session list" | "history" | "previous sessions" => return Command::Sessions,
         "new session" | "new chat" | "new conversation" => return Command::NewSession,
+        "meeting" | "join meeting" | "join the meeting" | "join my meeting" | "start meeting" | "start the meeting" | "listen in" | "take notes" | "take meeting notes" => {
+            return Command::Meeting(MeetingAction::Start(String::new()));
+        }
+        "meetings" | "upcoming meetings" | "next meeting" | "agenda" | "calendar" => return Command::Meeting(MeetingAction::Upcoming),
+        "stop meeting" | "stop the meeting" | "end meeting" | "end the meeting" | "leave meeting" | "leave the meeting" | "stop listening" => return Command::Meeting(MeetingAction::Stop),
         _ => {}
     }
     let (head, tail) = head_tail(input);
@@ -144,6 +152,10 @@ pub fn parse(input: &str) -> Command {
         "skill" | "skills" if matches!(head_tail(tail).0.as_str(), "remove" | "rm" | "uninstall" | "delete") && !head_tail(tail).1.is_empty() => Command::Skill(SkillAction::Remove(head_tail(tail).1.to_owned())),
         "open" | "resume" | "continue" if matches!(head_tail(tail).0.as_str(), "session" | "conversation" | "chat") && !head_tail(tail).1.is_empty() => Command::OpenSession(head_tail(tail).1.to_owned()),
         "session" if !tail.is_empty() && !tail.contains(char::is_whitespace) => Command::OpenSession(tail.to_owned()),
+        // Only these forms, so a question that starts with "meeting" still reaches the agent.
+        "meeting" if matches!(tail.to_lowercase().as_str(), "stop" | "end" | "done" | "leave" | "off") => Command::Meeting(MeetingAction::Stop),
+        "meeting" if tail.eq_ignore_ascii_case("status") => Command::Meeting(MeetingAction::Status),
+        "meeting" if matches!(head_tail(tail).0.as_str(), "start" | "join") => Command::Meeting(MeetingAction::Start(head_tail(tail).1.to_owned())),
         _ => Command::Ask(input.to_owned()),
     }
 }
@@ -155,6 +167,7 @@ find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
 skills · skill add <folder|name|GitHub URL> · skill remove <name> (Agent Skills the agent loads when useful)\n\
 sessions · open session <number> · new session (previous conversations are saved)\n\
+meeting · meeting start <title> · meeting status · meeting stop · meetings (I listen to a call and write down what is said; meetings lists what the calendar holds next)\n\
 model · model <name> (show or switch the chat model)\n\
 decider · decider <name> · decider off (the decisions model that finds things on screen)\n\
 summarizer · summarizer <name> · summarizer default · summarizer off (the model that sums up what I did)\n\
@@ -163,6 +176,18 @@ Anything else goes to the agent.";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_forms() {
+        assert_eq!(parse("meeting"), Command::Meeting(MeetingAction::Start(String::new())));
+        assert_eq!(parse("Join the meeting."), Command::Meeting(MeetingAction::Start(String::new())));
+        assert_eq!(parse("meeting start Design review"), Command::Meeting(MeetingAction::Start("Design review".into())));
+        assert_eq!(parse("meeting stop"), Command::Meeting(MeetingAction::Stop));
+        assert_eq!(parse("End the meeting"), Command::Meeting(MeetingAction::Stop));
+        assert_eq!(parse("meeting status"), Command::Meeting(MeetingAction::Status));
+        assert_eq!(parse("meetings"), Command::Meeting(MeetingAction::Upcoming));
+        assert!(matches!(parse("meeting notes from Tuesday, where are they?"), Command::Ask(_)));
+    }
 
     fn focus(minutes: u32, topic: &str) -> Command {
         Command::Focus { minutes, topic: topic.into() }

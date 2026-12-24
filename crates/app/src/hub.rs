@@ -23,7 +23,6 @@ use crate::ui::Ui;
 /// The approval gate, shipped inside the binary and written next to Pi's config at start-up.
 const GATE_EXTENSION: &str = include_str!("../../../pi/workmate-gate.ts");
 const SCREENS_EXTENSION: &str = include_str!("../../../pi/workmate-screens.ts");
-const KEYCHAIN_SERVICE: &str = "dev.workmate.api-key";
 const NOTIFY_ID: &str = "dev.workmate";
 
 #[derive(Default)]
@@ -91,6 +90,9 @@ pub struct Hub {
     /// Voice input: the microphone and the speech model.
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub ear: crate::ear::State,
+    /// Listening to meetings: the one under way, and the call the watcher sees.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub meeting: crate::meeting::State,
     /// Rendering for a snapshot or test: no agent, no timers, nothing written to disk.
     pub headless: bool,
 }
@@ -154,6 +156,7 @@ pub fn install(headless: bool) -> Arc<Hub> {
         skills: Mutex::new(None),
         history: Mutex::new(None),
         ear: crate::ear::State::default(),
+        meeting: crate::meeting::State::default(),
         headless,
     });
     // No worker outlives the app, so anything still open in the journal is from an earlier run.
@@ -169,22 +172,19 @@ fn agent_cwd(settings: &Settings) -> std::path::PathBuf {
     if chosen.is_empty() { paths::workspace_dir() } else { chosen.into() }
 }
 
-/// Reads the stored API key for `provider` from the OS keychain.
+/// Reads the stored API key for `provider` from Workmate's credential store.
 pub fn stored_key(provider: &str) -> Option<String> {
-    let store = rune::credentials::Credentials::system();
-    let credential = store.read_account(KEYCHAIN_SERVICE, provider).ok()??;
-    String::from_utf8(credential.secret().to_vec()).ok().filter(|k| !k.trim().is_empty())
+    crate::credentials::stored_key(provider)
 }
 
-/// Stores (or, for an empty key, removes) the API key for `provider` in the OS keychain.
+/// Stores (or, for an empty key, removes) the API key for `provider` in Workmate's credential store.
 pub fn store_key(provider: &str, key: &str) -> Result<(), String> {
-    let store = rune::credentials::Credentials::system();
-    let key = key.trim();
-    if key.is_empty() {
-        store.delete_account(KEYCHAIN_SERVICE, provider).map(|_| ()).map_err(|e| e.to_string())
-    } else {
-        store.write_account(KEYCHAIN_SERVICE, provider, key.as_bytes()).map_err(|e| e.to_string())
-    }
+    crate::credentials::store_key(provider, key)
+}
+
+/// Where API keys are kept, for the Setup tab's text.
+pub fn storage_place() -> &'static str {
+    crate::credentials::storage_place()
 }
 
 impl Hub {
@@ -455,6 +455,15 @@ impl Hub {
         self.complete_agent(&child, "cancelled", "", "Stopped by the user.", &receipt);
     }
 
+    /// A meeting is over: keeps its transcript and asks the agent for notes.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub fn meeting_ended(self: &Arc<Self>, title: &str, minutes: i64, transcript: &str, file: &str) {
+        let effects = self.session().meeting_ended(title, minutes, transcript, file, now_ms());
+        self.run(effects);
+        self.save_session();
+        self.nudge();
+    }
+
     /// Something the pet tells the user on its own account.
     pub fn note(&self, text: impl Into<String>) {
         self.session().note(text, now_ms());
@@ -623,6 +632,7 @@ impl Hub {
                     *lock(&self.skills) = None;
                     self.start_agent()
                 }
+                Effect::Meeting(action) => crate::meeting::act(self, action),
                 Effect::FetchSkill(id) => self.fetch_skill(id),
                 Effect::FetchRepo(url) => self.fetch_repo(url),
                 Effect::Summarise { model, system, prompt, target } => self.summarise(model, system, prompt, target),
@@ -1135,8 +1145,8 @@ impl Hub {
                     }
                 }
                 Effect::Notify { title, body } => notify(&format!("Subagent: {title}"), &body),
-                // Workers never speak aloud, save settings, summarise or manage skills.
-                Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } => {}
+                // Workers never speak aloud, save settings, summarise, manage skills or sit in meetings.
+                Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } => {}
             }
         }
     }
@@ -1389,7 +1399,7 @@ mod tests {
     }
 }
 
-fn notify(title: &str, body: &str) {
+pub(crate) fn notify(title: &str, body: &str) {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     let registered = *REGISTERED.get_or_init(|| rune_notify::register(&rune_notify::Identity::new(NOTIFY_ID, "Workmate")).is_ok());
     if registered && rune_notify::available() {

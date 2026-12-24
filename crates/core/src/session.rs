@@ -90,6 +90,8 @@ pub enum Effect {
     /// Ask the summary model for one sentence, and hand the answer (or `None`) to
     /// [`Session::summary_answered`] with `target`.
     Summarise { model: String, system: &'static str, prompt: String, target: SummaryFor },
+    /// Start or stop listening to a meeting, or say how it is going.
+    Meeting(crate::meeting::MeetingAction),
     /// Download this registry skill, then hand the result to [`Session::skill_fetched`].
     FetchSkill(&'static str),
     /// Download this repository URL, then hand the result to [`Session::repo_fetched`].
@@ -137,6 +139,10 @@ pub struct Session {
     pub streaming: String,
     /// What voice input is doing right now.
     pub ear: crate::voice::Ear,
+    /// The meeting being listened to, if one is.
+    pub meeting: Option<crate::meeting::Live>,
+    /// An offer to listen to a meeting, waiting for the user's answer.
+    pub meeting_offer: Option<crate::meeting::Offer>,
     /// The current request was spoken, so its answer is spoken back whatever the setting says.
     spoken: bool,
     pub activity: Activity,
@@ -179,6 +185,8 @@ impl Session {
             transcript: Vec::new(),
             streaming: String::new(),
             ear: crate::voice::Ear::Idle,
+            meeting: None,
+            meeting_offer: None,
             spoken: false,
             activity: Activity::Idle,
             progress: Progress::new(),
@@ -365,7 +373,9 @@ impl Session {
                     (Kind::Todo, false) => "[ ] ",
                     _ => "",
                 };
-                format!("{} {}{}", crate::format_clock(e.created_at, self.utc_offset_secs), mark, e.body)
+                // A meeting's entry holds its whole transcript; its first line says which meeting.
+                let body = if e.meta.get("meeting").is_some() { e.body.lines().next().unwrap_or_default() } else { e.body.as_str() };
+                format!("{} {}{}", crate::format_clock(e.created_at, self.utc_offset_secs), mark, body)
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -465,7 +475,18 @@ impl Session {
                 Ok(found) => {
                     let lines = found
                         .iter()
-                        .map(|e| format!("{} {}: {}", &crate::format_stamp(e.created_at, self.utc_offset_secs)[5..], e.kind.as_str(), e.body))
+                        .map(|e| {
+                            // Of a meeting, the heading and the few lines that hold the words looked for.
+                            let body = if e.meta.get("meeting").is_some() {
+                                let wanted: Vec<String> = text.to_lowercase().split_whitespace().map(str::to_owned).collect();
+                                let mut lines = e.body.lines();
+                                let heading = lines.next().unwrap_or_default().to_owned();
+                                lines.filter(|l| wanted.iter().any(|w| l.to_lowercase().contains(w))).take(3).fold(heading, |all, l| format!("{all}\n    {l}"))
+                            } else {
+                                e.body.clone()
+                            };
+                            format!("{} {}: {}", &crate::format_stamp(e.created_at, self.utc_offset_secs)[5..], e.kind.as_str(), body)
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     self.say(Role::Pet, lines, now_ms);
@@ -620,6 +641,7 @@ impl Session {
                     Err(e) => self.skill_say(Role::System, e, now_ms),
                 },
             },
+            Command::Meeting(action) => effects.push(Effect::Meeting(action)),
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
                     self.log(Kind::Ask, &text, json!({}), now_ms);
@@ -638,6 +660,30 @@ impl Session {
             },
         }
         effects
+    }
+
+    /// A meeting is over: its transcript goes in the journal, where `find` and the agent can
+    /// reach it, and the agent is asked for notes if it is free to write them.
+    pub fn meeting_ended(&mut self, title: &str, minutes: i64, transcript: &str, file: &str, now_ms: i64) -> Vec<Effect> {
+        self.meeting = None;
+        let heading = format!("Meeting: {title} ({minutes} min)");
+        self.log(Kind::Note, &format!("{heading}\n{transcript}"), json!({"meeting": true, "minutes": minutes, "file": file}), now_ms);
+        let saved = format!("{heading} is over. The transcript is in the journal and at {file}");
+        if !self.settings.meeting_notes {
+            self.say(Role::Pet, format!("{saved}."), now_ms);
+        } else if self.agent != AgentStatus::Ready {
+            self.say(Role::Pet, format!("{saved}. Set up the agent and I will write notes from the next one."), now_ms);
+        } else if self.is_busy() {
+            self.say(Role::Pet, format!("{saved}. I'm in the middle of something else; ask me for the notes when I'm done."), now_ms);
+        } else {
+            self.say(Role::Pet, format!("{saved}. Writing the notes now."), now_ms);
+            self.activity = Activity::Thinking;
+            self.progress.start(now_ms);
+            self.progress_anchor = self.transcript.len();
+            self.progress_request = format!("Write notes for the meeting \"{title}\"");
+            return vec![Effect::Prompt(crate::meeting::notes_prompt(title, minutes, transcript, file))];
+        }
+        Vec::new()
     }
 
     fn stop_timer(&mut self, now_ms: i64, announce: bool) -> Vec<Effect> {
@@ -1114,6 +1160,32 @@ mod tests {
 
     fn last(s: &Session) -> &str {
         &s.transcript.last().unwrap().text
+    }
+
+    #[test]
+    fn a_finished_meeting_is_kept_and_handed_to_the_agent_for_notes() {
+        use crate::meeting::MeetingAction;
+        let mut s = session();
+        assert_eq!(s.submit("meeting start Design review", T0), [Effect::Meeting(MeetingAction::Start("Design review".into()))]);
+        s.meeting = Some(crate::meeting::Live { title: "Design review".into(), started_at: T0, lines: 2 });
+        assert_eq!(s.submit("meeting stop", T0 + 1), [Effect::Meeting(MeetingAction::Stop)]);
+        let effects = s.meeting_ended("Design review", 30, "[00:05] Them: Ship the importer on Friday.\n[00:09] Me: Agreed.", "/data/meetings/m.md", T0 + 2);
+        assert!(matches!(&effects[..], [Effect::Prompt(p)] if p.contains("Ship the importer") && p.contains("/data/meetings/m.md")), "{effects:?}");
+        assert!(s.meeting.is_none() && s.is_busy());
+        assert!(last(&s).contains("Writing the notes now"), "{}", last(&s));
+        // The words can be found again, and the day's recap names the meeting without reciting it.
+        let found = s.journal.search("importer", 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].meta["file"], "/data/meetings/m.md");
+        s.activity = Activity::Idle;
+        s.submit("find importer", T0 + 3);
+        assert!(last(&s).ends_with("note: Meeting: Design review (30 min)\n    [00:05] Them: Ship the importer on Friday."), "{}", last(&s));
+        s.submit("today", T0 + 3);
+        assert!(last(&s).ends_with("09:00 Meeting: Design review (30 min)"), "{}", last(&s));
+        // Without an agent the transcript is still saved, and nothing is sent anywhere.
+        s.agent = AgentStatus::Off("No key.".into());
+        assert!(s.meeting_ended("Zoom", 5, "[00:01] Me: hello", "/data/meetings/z.md", T0 + 4).is_empty());
+        assert!(last(&s).contains("Set up the agent"), "{}", last(&s));
     }
 
     #[test]

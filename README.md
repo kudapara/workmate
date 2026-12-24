@@ -58,9 +58,9 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   OpenRouter key in Setup even when the chat model is on another provider. Only Jev 1.14 and
   later answer `box`; with another decisions model `locate` says so and `judge_screen` still works.
 - **macOS app.** `scripts/bundle-macos.sh` builds `dist/Workmate.app` (computer use and the Pi
-  agent included), so Accessibility, Screen Recording and keychain access are granted to Workmate
-  itself. Without a signing certificate (`CODESIGN_IDENTITY`) it is signed ad hoc and macOS asks
-  for those permissions again after every rebuild.
+  agent included), so Accessibility and Screen Recording are granted to Workmate itself. Without
+  a signing certificate (`CODESIGN_IDENTITY`) it is signed ad hoc and macOS asks for those
+  permissions again after every rebuild.
 - **Computer use.** With a `--features computer-use` build and the switch in Setup on, the agent can
   see and control other apps. On macOS it needs Accessibility and Screen Recording granted to
   Workmate, or to the terminal that launched it; without Accessibility the tools refuse and say so.
@@ -72,6 +72,15 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   answered aloud, and holding the key stops the pet mid-sentence. The speech model (about 148 MB)
   is downloaded once from Setup; after that no audio leaves the computer and none is saved.
   Typed replies are spoken only if you switch that on in Setup.
+- **Meetings.** Type `meeting` (or say "join the meeting") and the pet listens to your call and
+  writes down what is said; `meeting stop` ends it. It does not join as a participant: like
+  OpenWhispr, it listens on this computer. Your microphone is "Me", the sound the computer plays
+  is "Them", and both are turned into text here by the same Whisper model as voice input. No
+  audio is saved. When Zoom, Teams, Webex, FaceTime, Slack, Discord, WhatsApp or a browser keeps
+  the microphone, the quest bar opens with a card offering to listen ("Take notes" / "Not this
+  one"), or the pet just starts if you switch that on in Setup; it stops by itself when the call
+  ends. With the calendar switched on it makes the same offer as a meeting on it starts, with a
+  button that opens the meeting's link. See [Meetings](#meetings).
 
 Not built yet: stickies as separate floating windows, sync between machines, launch at login.
 
@@ -89,8 +98,10 @@ Then:
 
 1. Click the pet, or press `Alt+Space`, to open the quest bar. Type `help`.
 2. For the agent: tray icon, then **Console**, then **Setup**. Choose a provider and paste your API
-   key. The key goes to the OS keychain and is handed to Pi as an environment variable; it is never
-   written to Workmate's files.
+   key. It is stored in the credential store (the OS keychain on Linux and Windows; on macOS an
+   encrypted, owner-only file in Workmate's data folder, because an ad-hoc-signed rebuild would
+   otherwise make the Keychain ask for the login password on every launch) and handed to Pi as an
+   environment variable, never written to `settings.json`.
 
 Without Pi or a key, everything except free-form questions still works.
 
@@ -105,6 +116,62 @@ Without Pi or a key, everything except free-form questions still works.
 
 Only macOS has been run so far. The code avoids platform-specific calls outside Rune, but Linux
 and Windows builds are untested.
+
+## Meetings
+
+Needs a `--features voice` build (the macOS app has it) and the speech model from Setup.
+
+| You type | What happens |
+|---|---|
+| `meeting`, `join the meeting`, `take notes` | Starts listening. |
+| `meeting start Design review` | The same, with a title. |
+| `meeting status` | How long it has run and how many lines are written. |
+| `meeting stop`, `end the meeting` | Stops, saves the transcript, asks the agent for notes. |
+| `meetings` | What the calendar holds for the next day. |
+
+You rarely need to type any of it: the pet offers.
+
+- **The offer card.** When a call is noticed or a meeting on the calendar starts, the quest bar
+  opens with a card and a notification is posted. "Take notes" starts listening, "Join and take
+  notes" (shown when the calendar event has a Zoom, Meet, Teams, Webex, Chime, Whereby or
+  FaceTime link) opens the link first, "Not this one" puts the card away. An unanswered card
+  goes when the call ends, or ten minutes into a calendar meeting.
+- **The calendar.** Off until you switch on "Reading the calendar" in Setup, under Meetings;
+  macOS then asks for access. Workmate reads the calendars the Calendar app shows (add a Google
+  or Exchange account under System Settings, Internet Accounts, to have it there) once a minute
+  and changes nothing. It counts an event as a meeting when it has a link to join or other
+  people invited, and skips all-day, cancelled and declined ones. The offer comes from a minute
+  before the start. A call noticed while a meeting is on the calendar takes that meeting's
+  title, and a meeting started from the calendar ends with its call like any other.
+
+- **What is kept.** The words only, as `[04:12] Them: ...` lines: in the journal (so `find` and
+  the agent's journal tools reach them) and as a Markdown file in the `meetings` folder of the
+  data directory. Audio is transcribed a sentence or so at a time and then dropped.
+- **Notes.** When the meeting ends the transcript is sent to your chat model with a request for
+  a summary, decisions, action items and open questions. This is the one step that leaves the
+  computer; switch it off in Setup, under Meetings, to keep the transcript local.
+- **Noticing calls.** Every few seconds Workmate asks Core Audio which apps have the microphone
+  open. A calling app that holds it for six seconds is a call; the call is over when the app has
+  let go for 45 seconds and the other side has been quiet for 30. Setup has switches for
+  noticing calls at all and for listening without being asked.
+- **Who is "Them".** Everyone else arrives as one mixed sound, so speakers are not told apart.
+  Without headphones the microphone hears them too; lines of yours that repeat theirs within
+  half a minute are dropped as echo, which is good but not perfect. Headphones avoid it.
+- **Tell the others.** Recording or transcribing a call without the other side knowing is
+  against the law in some places and bad manners in the rest.
+
+| Platform | The other side of the call | Needs |
+|---|---|---|
+| macOS 14.6+ | A Core Audio process tap on the output device | Calendar reading is macOS only and needs the bundled app. Microphone, and "System Audio Recording Only" under Screen & System Audio Recording; macOS asks for both the first time. The second is only offered to the bundled app (`scripts/bundle-macos.sh`), not to a `cargo run` from a terminal, where the other side stays silent. |
+| Windows | WASAPI loopback | Untested. Calls are not noticed; start with `meeting`. |
+| Linux | Not built | The microphone side only. |
+
+Known limits: a headset that is one device for both sound and microphone (most USB headsets;
+not AirPods) cannot be tapped, so only your side is heard and the pet says so. The speech model
+is English-only as set up and is Whisper "base", which mishears names. Changing the output
+device in the middle of a call can stop the other side being heard until the meeting is
+restarted. The tap and the echo filter have unit tests and a test on a recorded file, but a
+whole live call has not been run yet.
 
 ## Computer use
 
@@ -163,7 +230,7 @@ cargo test -p workmate-computer --test pi_computer -- --ignored   # needs Pi in 
 | Journal, settings | macOS `~/Library/Application Support/Workmate`, Linux `~/.local/share/workmate`, Windows `%APPDATA%\Workmate` |
 | Pi's config and sessions | `pi/` inside that folder, separate from any Pi you use in a terminal |
 | Agent's scratch workspace | `workspace/` inside that folder |
-| API keys | OS keychain, service `dev.workmate.api-key` |
+| API keys | Linux/Windows: OS keychain, service `dev.workmate.api-key`. macOS: `credentials/<provider>.key` in the data folder, AES-256-GCM encrypted with a key derived from the Mac's hardware UUID (a key left in the Keychain by an older build is moved there on first read and the Keychain item removed). This stops a copied file being read on another Mac; it does not stop another program running as you on this Mac, which the Keychain did |
 
 Set `WORKMATE_HOME` to use a different folder.
 

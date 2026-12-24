@@ -45,7 +45,7 @@ pub fn journal_path() -> PathBuf {
     data_dir().join("journal.sqlite")
 }
 
-/// User settings (never holds API keys; those live in the OS keychain).
+/// User settings (never holds API keys; those live in the credential store).
 pub fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
@@ -58,6 +58,11 @@ pub fn pi_agent_dir() -> PathBuf {
 /// Saved conversations, one JSON file per session.
 pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
+}
+
+/// Meeting transcripts, one Markdown file per meeting.
+pub fn meetings_dir() -> PathBuf {
+    data_dir().join("meetings")
 }
 
 /// Skills installed for Workmate's agent; Pi discovers them automatically at start-up.

@@ -42,7 +42,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>${version:-0.1.0}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Workmate listens while you hold the talk key, and turns what you say into text on this Mac.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Workmate listens while you hold the talk key or it sits in on a meeting, and turns what is said into text on this Mac.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Workmate hears the other people on a call through the sound this Mac plays, to write down what they say. No audio is saved.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Workmate reads your calendar to offer to take notes as a meeting starts. It changes nothing.</string>
+  <key>NSCalendarsUsageDescription</key><string>Workmate reads your calendar to offer to take notes as a meeting starts. It changes nothing.</string>
   <key>NSAppleEventsUsageDescription</key><string>Workmate's agent controls other apps when you ask it to.</string>
 </dict>
 </plist>

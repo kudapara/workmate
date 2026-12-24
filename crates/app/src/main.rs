@@ -3,8 +3,10 @@
 //! `workmate` starts the app. `workmate mcp` runs the journal's MCP server on stdio and
 //! `workmate computer` the computer-use one; the agent starts those itself, you never need to.
 
+mod credentials;
 mod ear;
 mod hub;
+mod meeting;
 mod pet;
 mod theme;
 mod sprite;
@@ -198,6 +200,11 @@ fn main() -> std::process::ExitCode {
                 ui.open = true;
             }),
             ("link-long-reply", ui::demo_long_reply),
+            ("companion-meeting", |ui| {
+                ui::demo_meeting(ui);
+                ui.surface = Surface::Companion;
+            }),
+            ("link-meeting", ui::demo_meeting),
             ("companion-gate", |ui| {
                 ui::demo_gate(ui);
                 ui.surface = Surface::Companion;
@@ -241,6 +248,7 @@ fn main() -> std::process::ExitCode {
         hub.start_agent();
         hub.start_clock();
         hub.start_roaming();
+        meeting::watch(&hub);
     }
     app.run();
     hub.shutdown();

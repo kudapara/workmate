@@ -17,3 +17,11 @@ ureq = "2"
 # On Apple hardware Whisper runs on the GPU, which makes a short sentence near instant.
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
+# Asking Core Audio which apps have the microphone open; cpal brings both in already.
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+# Reading the calendar for meetings about to start (EventKit).
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSDate", "NSArray", "NSURL", "NSError", "NSPredicate", "NSBundle", "NSObject", "NSEnumerator"] }
+objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "EKEventStore", "EKTypes", "EKEvent", "EKCalendarItem", "EKObject", "EKParticipant", "EKCalendar"] }

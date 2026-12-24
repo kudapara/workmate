@@ -113,7 +113,7 @@ fn finish(hub: &Arc<Hub>) {
 
 /// Whisper, loaded on first use and kept.
 #[cfg(feature = "voice")]
-fn listener(hub: &Hub) -> Result<Arc<workmate_voice::Listener>, String> {
+pub(crate) fn listener(hub: &Hub) -> Result<Arc<workmate_voice::Listener>, String> {
     let mut kept = lock(&hub.ear.listener);
     if let Some(listener) = kept.as_ref() {
         return Ok(listener.clone());

@@ -1,5 +1,6 @@
 //! User settings, stored as JSON in the data directory. API keys are never written here: the app
-//! keeps them in the OS keychain and hands them to the agent process as an environment variable.
+//! keeps them in its credential store (the OS keychain, or an encrypted owner-only file on macOS)
+//! and hands them to the agent process as an environment variable.
 
 use std::path::Path;
 
@@ -34,6 +35,14 @@ pub struct Settings {
     pub speak: bool,
     pub focus_minutes: u32,
     pub break_minutes: u32,
+    /// Whether to notice when a calling app takes the microphone and offer to listen in.
+    pub meeting_detect: bool,
+    /// Whether to start listening to a noticed call without being asked.
+    pub meeting_auto: bool,
+    /// Whether to read the calendar and offer to listen as a meeting on it starts.
+    pub meeting_calendar: bool,
+    /// Whether the agent writes notes from the transcript when a meeting ends.
+    pub meeting_notes: bool,
     /// Explicit path to the `pi` program; empty means look on `PATH`.
     pub pi_path: String,
     /// Folder the agent works in; empty means Workmate's scratch workspace.
@@ -68,6 +77,10 @@ impl Default for Settings {
             speak: false,
             focus_minutes: crate::pomodoro::DEFAULT_FOCUS_MIN,
             break_minutes: crate::pomodoro::DEFAULT_BREAK_MIN,
+            meeting_detect: true,
+            meeting_auto: false,
+            meeting_calendar: false,
+            meeting_notes: true,
             pi_path: String::new(),
             agent_cwd: String::new(),
             computer_use: false,

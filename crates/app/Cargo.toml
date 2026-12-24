@@ -11,6 +11,7 @@ workmate-core.workspace = true
 workmate-computer = { workspace = true, optional = true }
 workmate-voice = { workspace = true, optional = true }
 serde_json.workspace = true
+ring.workspace = true
 
 [features]
 # Voice input: hold a key and talk. Builds whisper.cpp, so it needs CMake and a C++ compiler.

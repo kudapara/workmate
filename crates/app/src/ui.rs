@@ -249,6 +249,30 @@ fn transcript(s: &Session, tint: Color) -> El {
     col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript_lines(s, tint, 200))
 }
 
+/// The offer to listen to a meeting that was noticed or is on the calendar, and its answers.
+fn meeting_offer_card(offer: &workmate_core::meeting::Offer) -> El {
+    use workmate_core::meeting::MeetingAction;
+    let green = theme::c(theme::GREEN);
+    let mut actions = row().gap(8.0).flex_wrap();
+    if offer.url.is_some() {
+        actions = actions.child(button("meeting-join", "Join and take notes", green).on_press(|ui: &mut Ui| crate::meeting::act(&ui.hub, MeetingAction::Accept { join: true })));
+    }
+    actions = actions
+        .child(button("meeting-accept", "Take notes", green).on_press(|ui: &mut Ui| crate::meeting::act(&ui.hub, MeetingAction::Accept { join: false })))
+        .child(button("meeting-decline", "Not this one", dim()).on_press(|ui: &mut Ui| crate::meeting::act(&ui.hub, MeetingAction::Decline)));
+    col()
+        .key("meeting-offer")
+        .w_full()
+        .padding(12.0)
+        .gap(9.0)
+        .radius(2.0)
+        .fill(green.alpha(0.08))
+        .border(1.0, green.alpha(0.7))
+        .child(label("MEETING", green))
+        .child(text(format!("{} Shall I listen in and write down what is said?", offer.why)).font(theme::BODY).color(ink()).wrap())
+        .child(actions)
+}
+
 /// The approval card: what the agent wants to run, and the three answers. `agent_id` is `None`
 /// for the main agent and `Some(id)` for a delegated worker agent.
 fn gate_card(agent_id: Option<String>, gate: &PendingGate, waiting: usize) -> El {
@@ -387,6 +411,9 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
                 .child(conversation),
         );
     let mut body = col().w_full().px(14.0).pb(12.0).gap(10.0);
+    if let Some(offer) = &s.meeting_offer {
+        body = body.child(meeting_offer_card(offer));
+    }
     if let Some(gate) = s.gates.front() {
         body = body.child(gate_card(None, gate, s.gates.len()));
     }
@@ -480,6 +507,8 @@ fn status_tag(s: &Session, now: i64) -> Option<El> {
     let tint = accent(s.mood(now));
     let words = if let Some(hearing) = crate::ear::status(&s.ear) {
         text(hearing).font(theme::LABEL).color(theme::c(theme::GREEN))
+    } else if let Some(meeting) = crate::meeting::status(s, now).filter(|_| !s.is_busy() && s.gates.is_empty()) {
+        text(meeting).font(theme::LABEL).color(theme::c(theme::GREEN))
     } else if s.is_busy() || !s.gates.is_empty() {
         text(s.status(now)).font(theme::LABEL).color(tint)
     } else if s.pomodoro.is_running() {
@@ -518,7 +547,7 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let mut roam = ui.roam.clone();
     roam.settle([w, h], PET_BOX, s.settings.pet_at, now);
     let tint = accent(s.mood(now));
-    let show_bar = ui.open || !s.gates.is_empty();
+    let show_bar = ui.open || !s.gates.is_empty() || s.meeting_offer.is_some();
 
     let pose = match roam.gait {
         Gait::Walking => Pose::Walk,
@@ -890,7 +919,7 @@ fn save_key(ui: &mut Ui) {
     ui.key_input.clear();
     ui.setup_note = match hub::store_key(&provider, &key) {
         Ok(()) if key.trim().is_empty() => format!("Removed the stored key for {provider}."),
-        Ok(()) => format!("Key for {provider} saved to the system keychain."),
+        Ok(()) => format!("Key for {provider} saved to {}.", hub::storage_place()),
         Err(e) => format!("Could not save the key: {e}"),
     };
     ui.hub.start_agent();
@@ -967,6 +996,10 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     let computer = s.settings.computer_use;
     let yolo = s.policy.yolo;
     let roam = s.settings.roam;
+    let (meeting_detect, meeting_auto, meeting_notes) = (s.settings.meeting_detect, s.settings.meeting_auto, s.settings.meeting_notes);
+    let in_meeting = s.meeting.is_some();
+    let meeting_calendar = s.settings.meeting_calendar;
+    let calendar_note = crate::meeting::calendar_note(meeting_calendar);
     let max_children = s.settings.max_children.max(1);
     let max_depth = s.settings.max_depth.max(1);
     let workers_caption = format!("Workers at once: {max_children}");
@@ -1045,7 +1078,7 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 .child(text("Decisions model: not a chat model. Used only with computer use, on OpenRouter, to find things on screen and check what it shows. Blank turns it off.").font(theme::BODY).color(dim()).wrap())
                 .child(row().w_full().gap(8.0).child(field("decider", "Decisions model", &ui.decider_input, "Decisions model id, e.g. typesafe/jev-1.14 (optional)", |ui| &mut ui.decider_input, false)).child(button("decider-save", "Save", tint).on_press(save_decider)))
                 .child(deciders)
-                .child(row().w_full().gap(8.0).child(field("api-key", "API key", &ui.key_input, "Paste API key (stored in the system keychain, never on disk)", |ui| &mut ui.key_input, true)).child(button("key-save", "Save key", tint).on_press(save_key)))
+                .child(row().w_full().gap(8.0).child(field("api-key", "API key", &ui.key_input, &format!("Paste API key (stored in {}, never in settings)", hub::storage_place()), |ui| &mut ui.key_input, true)).child(button("key-save", "Save key", tint).on_press(save_key)))
                 .child(text(agent_text).font(theme::BODY).color(agent_color).wrap().grow(1.0).shrink())
                 .child(text(ui.setup_note.clone()).font(theme::BODY).color(dim()).wrap()),
         )
@@ -1063,6 +1096,31 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                     button("voice-model", if voice_ready { "Speech model: ready" } else { "Download speech model" }, if voice_ready { theme::c(theme::GREEN) } else { tint }).on_press(|ui: &mut Ui| crate::ear::download(&ui.hub)),
                 ))
                 .child(text(voice_note).font(theme::BODY).color(dim()).wrap()),
+        )
+        .child(
+            section("Meetings", tint)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .flex_wrap()
+                        .child(button("meeting-now", if in_meeting { "Stop listening" } else { "Listen to a meeting now" }, if in_meeting { theme::c(theme::GREEN) } else { tint }).on_press(move |ui: &mut Ui| ui.hub.submit(if in_meeting { "meeting stop" } else { "meeting" })))
+                        .child(button("meeting-detect", if meeting_detect { "Noticing calls: on" } else { "Noticing calls: off" }, if meeting_detect { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_detect = !meeting_detect)))
+                        .child(button("meeting-auto", if meeting_auto { "Listening without asking: on" } else { "Listening without asking: off" }, if meeting_auto { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_auto = !meeting_auto)))
+                        .child(button("meeting-calendar", if meeting_calendar { "Reading the calendar: on" } else { "Reading the calendar: off" }, if meeting_calendar { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| {
+                            if !meeting_calendar {
+                                crate::meeting::ask_for_calendar();
+                            }
+                            ui.hub.update_settings(|s| s.meeting_calendar = !meeting_calendar)
+                        }))
+                        .child(button("meeting-notes", if meeting_notes { "Notes by the agent: on" } else { "Notes by the agent: off" }, if meeting_notes { theme::c(theme::GREEN) } else { dim() }).on_press(move |ui: &mut Ui| ui.hub.update_settings(|s| s.meeting_notes = !meeting_notes))),
+                )
+                .child(text(if crate::ear::BUILT {
+                    "I don't join the call: I listen on this computer. Your microphone is \"Me\", the computer's sound is \"Them\", and both are turned into text here with the speech model above; no audio is saved. When Zoom, Teams, FaceTime, Slack or a browser keeps the microphone I put up a card offering to listen (or just start, if you switch that on) and stop when the call ends. The transcript goes to the journal and the meetings folder. Notes by the agent send the transcript to your model provider."
+                } else {
+                    "This build cannot listen. Rebuild with: cargo build --release -p workmate --features voice"
+                }).font(theme::BODY).color(dim()).wrap())
+                .child(text(calendar_note).font(theme::BODY).color(dim()).wrap()),
         )
         .child(
             section("Computer use", tint)
@@ -1185,6 +1243,9 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                         .child(button("open-agents", "View agents", tint).on_press(|ui: &mut Ui| ui.tab = Tab::Agents)),
                 );
             }
+            if let Some(offer) = &s.meeting_offer {
+                link = link.child(meeting_offer_card(offer));
+            }
             if let Some(gate) = s.gates.front() {
                 link = link.child(gate_card(None, gate, s.gates.len()));
             }
@@ -1268,6 +1329,18 @@ pub fn demo_gate(ui: &mut Ui) {
     s.submit("clean up the old build folders in my project", now - 4_000);
     s.on_agent(workmate_core::pi::PiEvent::ToolStart { id: "t1".into(), tool: "ls".into(), args: serde_json::json!({"path": "~/code/shop"}) }, now - 3_000);
     s.on_agent(workmate_core::pi::PiEvent::Gate { request_id: "g1".into(), tool: "bash".into(), input: serde_json::json!({"command": "rm -rf ~/code/shop/dist ~/code/shop/.cache"}) }, now - 1_000);
+}
+
+/// A meeting on the calendar is starting, and the pet offers to listen.
+pub fn demo_meeting(ui: &mut Ui) {
+    demo(ui);
+    ui.hub.session().meeting_offer = Some(workmate_core::meeting::Offer {
+        title: "Design review".into(),
+        why: "\"Design review\" is about to start.".into(),
+        url: Some("https://meet.google.com/abc-defg-hij".into()),
+        app: None,
+        until_ms: i64::MAX,
+    });
 }
 
 fn sheet() -> El {
