@@ -131,10 +131,18 @@ pub struct RemoteStatus {
     pub status: String,
     /// What is waiting to be approved, if anything is.
     #[serde(default)]
-    pub gate: Option<String>,
+    pub gate: Option<RemoteGate>,
     /// The reply as far as it has been written.
     #[serde(default)]
     pub streaming: String,
+}
+
+/// A tool call waiting for approval on the device that would run it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteGate {
+    pub tool: String,
+    pub input: Value,
+    pub summary: String,
 }
 
 /// Something asked of the device a conversation is at home on.
@@ -899,6 +907,12 @@ impl Session {
         self.home.clone().filter(|home| !self.device.is_empty() && *home != self.device)
     }
 
+    /// Whether the open conversation, at home elsewhere, has yet to be started there: this
+    /// device has heard nothing of it, so the home device is asked to start it.
+    pub fn remote_fresh(&self) -> bool {
+        crate::sessions::load(&self.journal, &self.session_id).is_none()
+    }
+
     /// Whether the agent on the conversation's home device is at work on it, or about to be.
     pub fn remote_busy(&self) -> bool {
         self.remote_home().is_some() && (self.remote.as_ref().is_some_and(|r| r.busy) || !self.remote_sent.is_empty())
@@ -916,7 +930,7 @@ impl Session {
             conversation: self.session_id.clone(),
             busy: self.is_busy(),
             status: self.status(now_ms),
-            gate: self.gates.front().map(|g| g.summary.clone()),
+            gate: self.gates.front().map(|g| RemoteGate { tool: g.tool.clone(), input: g.input.clone(), summary: g.summary.clone() }),
             streaming: self.streaming.clone(),
         }
     }
@@ -929,8 +943,8 @@ impl Session {
         }
         self.streaming = status.streaming.clone();
         self.gates.clear();
-        if let Some(summary) = &status.gate {
-            self.gates.push_back(PendingGate { request_id: REMOTE_GATE.into(), tool: String::new(), input: Value::Null, summary: summary.clone() });
+        if let Some(gate) = &status.gate {
+            self.gates.push_back(PendingGate { request_id: REMOTE_GATE.into(), tool: gate.tool.clone(), input: gate.input.clone(), summary: gate.summary.clone() });
         }
         self.remote = Some(status);
         true
@@ -1109,7 +1123,7 @@ impl Session {
         if let (Command::Ask(text), Some(home)) = (&parsed, self.remote_home()) {
             let id = crate::sessions::new_line_id();
             self.remote_sent.push((id.clone(), text.clone(), false));
-            effects.push(Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Say { id, text: text.clone(), fresh: self.transcript.is_empty() } });
+            effects.push(Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Say { id, text: text.clone(), fresh: self.remote_fresh() } });
             return effects;
         }
         self.say(Role::User, input.trim(), now_ms);
@@ -1312,6 +1326,12 @@ impl Session {
                     effects.extend(outcome);
                 }
             }
+            Command::NewServerSession => match crate::mirror::note(&self.journal, "server").filter(|id| !id.is_empty()) {
+                Some(_) if self.is_busy() => self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then start a new session.", now_ms),
+                // What is typed next goes to the server's agent.
+                Some(home) => self.start_remote_session(&home, now_ms),
+                None => self.say(Role::Pet, "This device is not linked to a server yet. On the server run \"workmate serve\"; here, in a terminal, \"workmate link ssh://you@your-server\", then restart Workmate.", now_ms),
+            },
             Command::OpenSession(query) => {
                 // Restoring replaces the transcript, including the typed command; a failure keeps it.
                 effects.extend(self.open_session(&query, now_ms));

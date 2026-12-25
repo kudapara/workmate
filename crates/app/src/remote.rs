@@ -205,7 +205,7 @@ impl Hub {
                         // Anything typed while the line was down, or sent and never answered,
                         // goes again under the same id: the home device takes it once.
                         match session.remote_home() {
-                            Some(home) => session.remote_sent.iter().filter(|(_, _, taken)| !taken).map(|(id, text, _)| Effect::Remote { home: home.clone(), conversation: session.session_id.clone(), ask: RemoteAsk::Say { id: id.clone(), text: text.clone(), fresh: session.transcript.is_empty() } }).collect(),
+                            Some(home) => session.remote_sent.iter().filter(|(_, _, taken)| !taken).map(|(id, text, _)| Effect::Remote { home: home.clone(), conversation: session.session_id.clone(), ask: RemoteAsk::Say { id: id.clone(), text: text.clone(), fresh: session.remote_fresh() } }).collect(),
                             None => Vec::new(),
                         }
                     };
@@ -330,15 +330,9 @@ impl Hub {
     /// Starts a conversation that lives on the server.
     pub fn new_session_on_server(self: &Arc<Self>) {
         let now = now_ms();
-        let home = self.server().map(|(id, _)| id).or_else(|| mirror::note(&self.session().journal, "server").filter(|id| !id.is_empty()));
-        {
-            let mut session = self.session();
-            match home {
-                Some(home) if !session.is_busy() => session.start_remote_session(&home, now),
-                Some(_) => session.note("I'm in the middle of something. Type \"cancel\" first.", now),
-                None => session.note("No server is set up. On the server run \"workmate serve\", then here \"workmate link <address>\".", now),
-            }
-        }
+        // The same as typing it.
+        let effects = self.session().submit("new server session", now);
+        self.run(effects);
         self.nudge();
     }
 

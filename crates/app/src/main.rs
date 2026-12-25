@@ -251,6 +251,12 @@ fn main() -> std::process::ExitCode {
             }),
             ("worklog", ui::demo_worklog),
             ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Sessions; }),
+            ("server", ui::demo_server),
+            ("companion-server", |ui| {
+                ui::demo_server(ui);
+                ui.surface = Surface::Companion;
+                ui.open = true;
+            }),
             ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Agents; }),
             ("spaces", |ui| {
                 ui::demo_spaces(ui);

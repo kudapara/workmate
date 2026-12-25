@@ -379,6 +379,12 @@ impl Journal {
         &self.conn
     }
 
+    /// Runs one statement on the store: for the app's demo scenes, which stage rows that no
+    /// part of the app would write by hand.
+    pub fn conn_for_demo(&self, sql: &str) {
+        self.conn.execute(sql, []).ok();
+    }
+
     /// An in-memory journal, for tests and previews.
     pub fn in_memory() -> Result<Journal> {
         Self::init(Connection::open_in_memory()?)

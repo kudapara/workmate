@@ -102,6 +102,12 @@ The wallpaper and editor window in the picture above are drawn placeholders.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.
+- **A server, and your other devices.** Run `workmate serve` on a machine that is always on and
+  link your desktops to it. Your journal, spaces and conversations are then the same on every
+  device, each of which still works offline and catches up when it reconnects. A conversation
+  started on the server (Console → Sessions → New on *server*, or `new server session`) is run by
+  the server's agent: carry it on from any device, close the laptop, and it keeps working. See
+  [A server](#a-server).
 - **Delegated workers.** The agent can call the `delegate_task` MCP tool to start worker agents,
   each with a fresh conversation, the same tools and its own approval prompts (auto-approve, when on, covers workers too, and what
   they run unasked is logged in the journal). Only a worker's final
@@ -356,11 +362,62 @@ How far this has been checked:
 cargo test -p workmate-computer --test pi_computer -- --ignored   # needs Pi in pi/ and a desktop session
 ```
 
+## A server
+
+Workmate can run on a machine that is always on, with no window: `workmate serve`. Devices
+linked to it share one journal, and it can run conversations for them.
+
+**On the server**, install Workmate and Pi as on a desktop, set the provider and model in
+`settings.json`, and give it its API key in the environment (for example `OPENROUTER_API_KEY`).
+Then:
+
+```sh
+workmate serve                           # SSH only
+workmate serve --listen 127.0.0.1:8787   # and WebSocket, for devices without SSH access
+```
+
+**On a desktop that has SSH access to the server:**
+
+```sh
+workmate link ssh://you@your-server
+```
+
+Restart Workmate and it connects by running `workmate sync` on the server over SSH, so
+`workmate` must be on the `PATH` there and your key must log in without a prompt. Nothing is
+opened to the network: whoever can SSH in as that user can link, and nobody else. To let a key do
+this and nothing more, put `command="workmate sync",restrict` in front of it in
+`~/.ssh/authorized_keys`.
+
+**On a device that cannot be given SSH access**, link over WebSocket with an invitation. Put a
+TLS proxy (Caddy, nginx, Traefik) in front of the address the server listens on, then:
+
+```sh
+workmate invite                               # on the server: prints a code, good for a day, once
+workmate link wss://your-server/path CODE     # on the device
+```
+
+The device trades the code for a token and uses the token from then on. `workmate devices` lists
+the devices a server knows and `workmate revoke DEVICE` takes a token away.
+
+What is shared: journal entries, spaces (name, purpose, brief and persona), conversations, and
+the list of devices. Each device changes its own copy and the copies merge: ticking a todo on one
+device and moving it on another keeps both, and a deleted note stays deleted. What is not shared:
+API keys, a space's settings overrides (they hold paths and key names that belong to one
+machine), usage and budgets, background jobs, and anything in `machine.json`.
+
+**Conversations on the server.** A conversation belongs to the device whose agent runs it. One
+started on the server shows on every device; what you type into it there goes to the server's
+agent, which answers with everything it knew before. Its live reply and any approval it is
+waiting for show on your device, and you can answer the approval there. This needs a connection:
+offline you can read the conversation, and what you type is sent when the connection is back.
+The server runs one conversation at a time.
+
 ## Where things live
 
 | What | Where |
 |---|---|
 | Journal, settings | macOS `~/Library/Application Support/Workmate`, Linux `~/.local/share/workmate`, Windows `%APPDATA%\Workmate` |
+| The socket a server listens on for SSH sessions | `sync.sock` in that folder, readable by its owner only |
 | This machine's own settings | `machine.json` in that folder: where the pet stands, the hotkeys, the agent's folder, the commands allowed to run unasked, and what the microphone and screen may be used for. `settings.json` holds only what is the same on every machine you use |
 | Pi's config and sessions | `pi/` inside that folder, separate from any Pi you use in a terminal |
 | Agent's scratch workspace | `workspace/` inside that folder |
