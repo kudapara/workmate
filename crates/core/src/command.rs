@@ -43,9 +43,26 @@ pub enum Command {
     OpenSession(String),
     /// Listen to a call and write down what is said, stop, or say how it is going.
     Meeting(MeetingAction),
+    /// Manage spaces: list, create, enter, leave, brief, configure, archive or show one.
+    Space(SpaceAction),
     /// Free-form request for the agent.
     Ask(String),
     Empty,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpaceAction {
+    List,
+    New { name: String, purpose: String },
+    /// Make a space active (and current). Several spaces can be active at once.
+    Use(String),
+    /// Leave one space, or every space when `None`.
+    Off(Option<String>),
+    Brief { name: String, text: String },
+    /// Set one override on a space: `space set <name> <key> <value>`.
+    Set { name: String, key: String, value: String },
+    Archive(String),
+    Show(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +170,55 @@ pub fn parse(input: &str) -> Command {
         "skills" | "skill" if tail.is_empty() || tail.eq_ignore_ascii_case("list") => Command::Skill(SkillAction::List),
         "skill" | "skills" if matches!(head_tail(tail).0.as_str(), "add" | "install") && !head_tail(tail).1.is_empty() => Command::Skill(SkillAction::Add(head_tail(tail).1.to_owned())),
         "skill" | "skills" if matches!(head_tail(tail).0.as_str(), "remove" | "rm" | "uninstall" | "delete") && !head_tail(tail).1.is_empty() => Command::Skill(SkillAction::Remove(head_tail(tail).1.to_owned())),
+        "spaces" | "space" => {
+            let (sub, rest) = head_tail(tail);
+            match sub.as_str() {
+                "" | "list" | "ls" => Command::Space(SpaceAction::List),
+                "new" | "create" if !rest.is_empty() => {
+                    // Searched in `rest` itself: lowercasing can change byte lengths, so an offset
+                    // found in a lowercased copy may not be a boundary here.
+                    let split = rest.char_indices().map(|(at, _)| at).find(|&at| rest.as_bytes()[at..].len() >= 5 && rest.as_bytes()[at..at + 5].eq_ignore_ascii_case(b" for "));
+                    let (name, purpose) = match split {
+                        Some(at) => (rest[..at].trim().to_owned(), rest[at + 5..].trim().to_owned()),
+                        None => match rest.split_once(':') {
+                            Some((n, p)) => (n.trim().to_owned(), p.trim().to_owned()),
+                            None => (rest.trim().to_owned(), String::new()),
+                        },
+                    };
+                    Command::Space(SpaceAction::New { name, purpose })
+                }
+                "use" | "on" | "open" | "enter" | "switch" if !rest.is_empty() => Command::Space(SpaceAction::Use(rest.to_owned())),
+                "off" | "leave" | "exit" | "close" => Command::Space(SpaceAction::Off(if rest.is_empty() { None } else { Some(rest.to_owned()) })),
+                "brief" if !rest.is_empty() => {
+                    let (name, text) = if let Some((n, t)) = rest.split_once(':') {
+                        (n.trim().to_owned(), t.trim().to_owned())
+                    } else {
+                        let (n, t) = head_tail(rest);
+                        (n, t.to_owned())
+                    };
+                    if text.is_empty() {
+                        Command::Space(SpaceAction::Show(name))
+                    } else {
+                        Command::Space(SpaceAction::Brief { name, text })
+                    }
+                }
+                "set" if !rest.is_empty() => {
+                    let (name, after_name) = head_tail(rest);
+                    let (key, value) = head_tail(after_name);
+                    if name.is_empty() || key.is_empty() || value.is_empty() {
+                        Command::Ask(input.to_owned())
+                    } else {
+                        Command::Space(SpaceAction::Set { name, key, value: value.to_owned() })
+                    }
+                }
+                "archive" | "delete" if !rest.is_empty() => Command::Space(SpaceAction::Archive(rest.to_owned())),
+                "show" | "info" if !rest.is_empty() => Command::Space(SpaceAction::Show(rest.to_owned())),
+                // A bare name after "space" enters it; only one word, so "space is tight" reaches
+                // the agent. A subcommand word missing its argument is not a name.
+                _ if rest.is_empty() && !SPACE_SUBCOMMANDS.contains(&sub.as_str()) => Command::Space(SpaceAction::Use(tail.trim().to_owned())),
+                _ => Command::Ask(input.to_owned()),
+            }
+        }
         "open" | "resume" | "continue" if matches!(head_tail(tail).0.as_str(), "session" | "conversation" | "chat") && !head_tail(tail).1.is_empty() => Command::OpenSession(head_tail(tail).1.to_owned()),
         "session" if !tail.is_empty() && !tail.contains(char::is_whitespace) => Command::OpenSession(tail.to_owned()),
         // Only these forms, so a question that starts with "meeting" still reaches the agent.
@@ -162,6 +228,9 @@ pub fn parse(input: &str) -> Command {
         _ => Command::Ask(input.to_owned()),
     }
 }
+
+/// Every word that is a `space` subcommand, so none is mistaken for a space's name.
+const SPACE_SUBCOMMANDS: &[&str] = &["list", "ls", "new", "create", "use", "on", "open", "enter", "switch", "off", "leave", "exit", "close", "brief", "set", "archive", "delete", "show", "info"];
 
 /// One built-in command as the quest bar offers it while the user types.
 pub struct Suggestion {
@@ -189,6 +258,10 @@ pub const SUGGESTIONS: &[Suggestion] = &[
     Suggestion { fill: "meeting stop", shape: "meeting stop", what: "Stop listening" },
     Suggestion { fill: "meetings", shape: "meetings", what: "What the calendar holds next" },
     Suggestion { fill: "model ", shape: "model <name>", what: "Show or switch the chat model" },
+    Suggestion { fill: "spaces", shape: "spaces", what: "List spaces and which are active" },
+    Suggestion { fill: "space new ", shape: "space new <name> [for <purpose>]", what: "Create a space" },
+    Suggestion { fill: "space use ", shape: "space use <name>", what: "Enter a space (several can be active)" },
+    Suggestion { fill: "space off ", shape: "space off <name>", what: "Leave a space" },
     Suggestion { fill: "sessions", shape: "sessions", what: "List previous conversations" },
     Suggestion { fill: "new session", shape: "new session", what: "Start a fresh conversation" },
     Suggestion { fill: "open session ", shape: "open session <number>", what: "Continue a previous conversation" },
@@ -218,6 +291,7 @@ note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
 skills · skill add <folder|name|GitHub URL> · skill remove <name> (Agent Skills the agent loads when useful)\n\
+spaces · space new <name> [for <purpose>] · space use <name> · space off [name] · space brief <name>: <text> · space set <name> <key> <value> · space archive <name> (spaces keep their own journal, persona and settings; several can be active at once)\n\
 sessions · open session <number> · new session (previous conversations are saved)\n\
 meeting · meeting start <title> · meeting status · meeting stop · meetings (I listen to a call and write down what is said; meetings lists what the calendar holds next)\n\
 model · model <name> (show or switch the chat model)\n\
@@ -329,5 +403,35 @@ mod tests {
             assert_eq!(parse(text), Command::Ask(text.into()), "{text}");
         }
     }
+    #[test]
+    fn space_commands_parse_but_sentences_about_space_reach_the_agent() {
+        assert_eq!(parse("spaces"), Command::Space(SpaceAction::List));
+        assert_eq!(parse("space list"), Command::Space(SpaceAction::List));
+        assert_eq!(parse("space new Workmate Dev for the repo"), Command::Space(SpaceAction::New { name: "Workmate Dev".into(), purpose: "the repo".into() }));
+        assert_eq!(parse("space new Life"), Command::Space(SpaceAction::New { name: "Life".into(), purpose: String::new() }));
+        assert_eq!(parse("space use workmate-dev"), Command::Space(SpaceAction::Use("workmate-dev".into())));
+        assert_eq!(parse("space dev"), Command::Space(SpaceAction::Use("dev".into())));
+        assert_eq!(parse("space off dev"), Command::Space(SpaceAction::Off(Some("dev".into()))));
+        assert_eq!(parse("space off"), Command::Space(SpaceAction::Off(None)));
+        for leave in ["space exit", "space close", "space leave"] {
+            assert_eq!(parse(leave), Command::Space(SpaceAction::Off(None)), "{leave}");
+        }
+        for bare in ["space new", "space use", "space create", "space switch", "space set", "space archive"] {
+            assert_eq!(parse(bare), Command::Ask(bare.into()), "{bare}");
+        }
+        assert_eq!(parse("space is tight"), Command::Ask("space is tight".into()));
+        // Lowercasing "İ" changes its byte length; the split must still land on " for ".
+        assert_eq!(parse("space new İstanbul for trips"), Command::Space(SpaceAction::New { name: "İstanbul".into(), purpose: "trips".into() }));
+        assert_eq!(parse("space new Ünïcödé FOR ẞtuff"), Command::Space(SpaceAction::New { name: "Ünïcödé".into(), purpose: "ẞtuff".into() }));
+        assert_eq!(parse("space brief dev: keep tests green"), Command::Space(SpaceAction::Brief { name: "dev".into(), text: "keep tests green".into() }));
+        assert_eq!(parse("space set dev budget 5"), Command::Space(SpaceAction::Set { name: "dev".into(), key: "budget".into(), value: "5".into() }));
+        assert_eq!(parse("space set dev model claude-sonnet"), Command::Space(SpaceAction::Set { name: "dev".into(), key: "model".into(), value: "claude-sonnet".into() }));
+        assert_eq!(parse("space archive dev"), Command::Space(SpaceAction::Archive("dev".into())));
+        assert_eq!(parse("space info dev"), Command::Space(SpaceAction::Show("dev".into())));
+        assert!(matches!(parse("space is tight this week"), Command::Ask(_)));
+        assert!(matches!(parse("space new"), Command::Ask(_)));
+        assert!(matches!(parse("space set dev"), Command::Ask(_)));
+    }
+
 }
 
