@@ -198,13 +198,11 @@ pub fn parse(input: &str) -> Command {
             let (sub, rest) = head_tail(tail);
             match sub.as_str() {
                 "" | "list" | "ls" => Command::Space(SpaceAction::List),
-                // A bare name after "space" enters it; only one word, so "space is tight" reaches the agent.
-                _ if !tail.contains(char::is_whitespace) && !matches!(sub.as_str(), "new" | "use" | "on" | "off" | "leave" | "brief" | "set" | "archive" | "delete" | "show" | "info") => {
-                    Command::Space(SpaceAction::Use(tail.trim().to_owned()))
-                }
                 "new" | "create" if !rest.is_empty() => {
-                    let lower = rest.to_lowercase();
-                    let (name, purpose) = match lower.find(" for ") {
+                    // Searched in `rest` itself: lowercasing can change byte lengths, so an offset
+                    // found in a lowercased copy may not be a boundary here.
+                    let split = rest.char_indices().map(|(at, _)| at).find(|&at| rest.as_bytes()[at..].len() >= 5 && rest.as_bytes()[at..at + 5].eq_ignore_ascii_case(b" for "));
+                    let (name, purpose) = match split {
                         Some(at) => (rest[..at].trim().to_owned(), rest[at + 5..].trim().to_owned()),
                         None => match rest.split_once(':') {
                             Some((n, p)) => (n.trim().to_owned(), p.trim().to_owned()),
@@ -239,6 +237,9 @@ pub fn parse(input: &str) -> Command {
                 }
                 "archive" | "delete" if !rest.is_empty() => Command::Space(SpaceAction::Archive(rest.to_owned())),
                 "show" | "info" if !rest.is_empty() => Command::Space(SpaceAction::Show(rest.to_owned())),
+                // A bare name after "space" enters it; only one word, so "space is tight" reaches
+                // the agent. A subcommand word missing its argument is not a name.
+                _ if rest.is_empty() && !SPACE_SUBCOMMANDS.contains(&sub.as_str()) => Command::Space(SpaceAction::Use(tail.trim().to_owned())),
                 _ => Command::Ask(input.to_owned()),
             }
         }
@@ -260,7 +261,9 @@ pub fn parse(input: &str) -> Command {
                 _ => Command::Ask(input.to_owned()),
             }
         }
-        "budget" | "budgets" | "spend" => {
+        // Only these forms, so a request that starts with "budget" or "spend" reaches the agent.
+        "spend" if tail.is_empty() => Command::Budget(BudgetAction::List),
+        "budget" | "budgets" => {
             let (sub, rest) = head_tail(tail);
             match sub.as_str() {
                 "" | "list" | "status" if rest.is_empty() => Command::Budget(BudgetAction::List),
@@ -281,8 +284,9 @@ pub fn parse(input: &str) -> Command {
                     };
                     Command::Budget(BudgetAction::Set { monthly, amount: amount.flatten() })
                 }
-                "set" => Command::Ask(input.to_owned()),
-                _ => Command::Budget(BudgetAction::Show(tail.to_owned())),
+                // One word is a space's handle (or "hub"); anything longer is a sentence.
+                _ if rest.is_empty() && sub != "set" => Command::Budget(BudgetAction::Show(tail.to_owned())),
+                _ => Command::Ask(input.to_owned()),
             }
         }
         "open" | "resume" | "continue" if matches!(head_tail(tail).0.as_str(), "session" | "conversation" | "chat") && !head_tail(tail).1.is_empty() => Command::OpenSession(head_tail(tail).1.to_owned()),
@@ -294,6 +298,9 @@ pub fn parse(input: &str) -> Command {
         _ => Command::Ask(input.to_owned()),
     }
 }
+
+/// Every word that is a `space` subcommand, so none is mistaken for a space's name.
+const SPACE_SUBCOMMANDS: &[&str] = &["list", "ls", "new", "create", "use", "on", "open", "enter", "switch", "off", "leave", "exit", "close", "brief", "set", "archive", "delete", "show", "info"];
 
 /// One built-in command as the quest bar offers it while the user types.
 pub struct Suggestion {
@@ -482,6 +489,16 @@ mod tests {
         assert_eq!(parse("space dev"), Command::Space(SpaceAction::Use("dev".into())));
         assert_eq!(parse("space off dev"), Command::Space(SpaceAction::Off(Some("dev".into()))));
         assert_eq!(parse("space off"), Command::Space(SpaceAction::Off(None)));
+        for leave in ["space exit", "space close", "space leave"] {
+            assert_eq!(parse(leave), Command::Space(SpaceAction::Off(None)), "{leave}");
+        }
+        for bare in ["space new", "space use", "space create", "space switch", "space set", "space archive"] {
+            assert_eq!(parse(bare), Command::Ask(bare.into()), "{bare}");
+        }
+        assert_eq!(parse("space is tight"), Command::Ask("space is tight".into()));
+        // Lowercasing "İ" changes its byte length; the split must still land on " for ".
+        assert_eq!(parse("space new İstanbul for trips"), Command::Space(SpaceAction::New { name: "İstanbul".into(), purpose: "trips".into() }));
+        assert_eq!(parse("space new Ünïcödé FOR ẞtuff"), Command::Space(SpaceAction::New { name: "Ünïcödé".into(), purpose: "ẞtuff".into() }));
         assert_eq!(parse("space brief dev: keep tests green"), Command::Space(SpaceAction::Brief { name: "dev".into(), text: "keep tests green".into() }));
         assert_eq!(parse("space set dev budget 5"), Command::Space(SpaceAction::Set { name: "dev".into(), key: "budget".into(), value: "5".into() }));
         assert_eq!(parse("space set dev model claude-sonnet"), Command::Space(SpaceAction::Set { name: "dev".into(), key: "model".into(), value: "claude-sonnet".into() }));
@@ -502,7 +519,10 @@ mod tests {
         assert_eq!(parse("budget set daily off"), Command::Budget(BudgetAction::Set { monthly: false, amount: None }));
         assert!(matches!(parse("budget set weekly 5"), Command::Ask(_)));
         assert!(matches!(parse("budget set daily lots"), Command::Ask(_)));
-        assert!(matches!(parse("budget my time this week"), Command::Budget(BudgetAction::Show(_))));
+        assert_eq!(parse("spend"), Command::Budget(BudgetAction::List));
+        for sentence in ["budget my time this week", "spend 20 minutes reviewing the auth PR", "budget set", "spend less"] {
+            assert_eq!(parse(sentence), Command::Ask(sentence.into()), "{sentence}");
+        }
     }
 
     #[test]
