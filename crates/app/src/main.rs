@@ -2,12 +2,14 @@
 //!
 //! `workmate` starts the app. `workmate mcp` runs the journal's MCP server on stdio and
 //! `workmate computer` the computer-use one; the agent starts those itself, you never need to.
+//! `workmate serve` runs it as a server other devices connect to (see `run_link_command`).
 
 mod credentials;
 mod ear;
 mod hub;
 mod meeting;
 mod pet;
+mod remote;
 mod theme;
 mod sprite;
 mod totems;
@@ -61,6 +63,79 @@ fn run_computer() -> std::process::ExitCode {
 fn run_computer() -> std::process::ExitCode {
     eprintln!("workmate computer: this build has no computer use; rebuild with --features computer-use");
     std::process::ExitCode::FAILURE
+}
+
+/// The commands that set up and run the link between devices. `None` when `args` is not one.
+///
+/// - `workmate serve [--listen ADDRESS]`: run as the server, with no window.
+/// - `workmate sync`: what a desktop's SSH session runs on the server.
+/// - `workmate invite`: on the server, make a code that lets one device in over WebSocket.
+/// - `workmate link ADDRESS [CODE]` and `workmate unlink`: on a desktop, name the server.
+/// - `workmate devices` and `workmate revoke DEVICE`: who is known, and taking access away.
+fn run_link_command(args: &[String]) -> Option<Result<(), String>> {
+    let journal = || Journal::open(&paths::journal_path()).map_err(|e| e.to_string());
+    let settings = paths::settings_path();
+    Some(match args.first().map(String::as_str)? {
+        "serve" => (|| {
+            let listen = match args.get(1).map(String::as_str) {
+                None => None,
+                Some("--listen") => Some(args.get(2).ok_or("--listen needs an address, such as 127.0.0.1:8787")?.as_str()),
+                Some(other) => return Err(format!("unknown option {other}")),
+            };
+            let hub = hub::install_serving();
+            hub.start_agent();
+            hub.start_clock();
+            remote::serve(&hub, listen)?;
+            eprintln!("workmate: serving. Desktops with SSH access link with: workmate link ssh://{}@<this host>", std::env::var("USER").unwrap_or_else(|_| "you".into()));
+            if let Some(address) = listen {
+                eprintln!("workmate: listening for WebSocket connections on {address}. Put TLS in front of it, and invite a device with: workmate invite");
+            }
+            loop {
+                std::thread::park();
+            }
+        })(),
+        "sync" => remote::bridge(),
+        "invite" => journal().and_then(|journal| {
+            let code = workmate_core::link::invite(&journal, workmate_core::now_ms())?;
+            println!("{code}");
+            eprintln!("On the device to let in, within a day, run: workmate link wss://<this server's address> {code}");
+            Ok(())
+        }),
+        "link" => (|| {
+            let address = args.get(1).ok_or("say where the server is: workmate link ssh://you@your-server, or workmate link wss://your-server/path CODE")?;
+            remote::parse_address(address)?;
+            let journal = journal()?;
+            workmate_core::mirror::set_note(&journal, "invite", args.get(2).map_or("", String::as_str))?;
+            let mut all = workmate_core::settings::Settings::load(&settings);
+            all.sync_server = address.trim().to_owned();
+            all.save(&settings).map_err(|e| e.to_string())?;
+            println!("Linked to {address}. Workmate connects the next time it starts.");
+            Ok(())
+        })(),
+        "unlink" => (|| {
+            let mut all = workmate_core::settings::Settings::load(&settings);
+            all.sync_server.clear();
+            all.save(&settings).map_err(|e| e.to_string())?;
+            println!("No longer linked to a server. What was shared so far stays on this device.");
+            Ok(())
+        })(),
+        "devices" => journal().and_then(|journal| {
+            let me = workmate_core::mirror::device_id(&journal)?;
+            for (id, name, kind) in workmate_core::mirror::devices(&journal) {
+                println!("{id}  {name} ({kind}){}", if id == me { ", this device" } else { "" });
+            }
+            Ok(())
+        }),
+        "revoke" => journal().and_then(|journal| {
+            let device = args.get(1).ok_or("say which device: workmate revoke DEVICE (see workmate devices)")?;
+            match workmate_core::link::revoke(&journal, device)? {
+                true => println!("{device} can no longer connect over WebSocket. Restart the server to drop it if it is connected now."),
+                false => println!("{device} had no WebSocket access to take away."),
+            }
+            Ok(())
+        }),
+        _ => return None,
+    })
 }
 
 fn on_hotkey(ui: &mut Ui, _: &mut Tx) {
@@ -153,6 +228,15 @@ fn main() -> std::process::ExitCode {
     if args.first().map(String::as_str) == Some("computer") {
         return run_computer();
     }
+    if let Some(done) = run_link_command(&args) {
+        return match done {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("workmate {}: {e}", args[0]);
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let headless = args.iter().any(|a| HEADLESS_FLAGS.contains(&a.as_str()));
     let hub = hub::install(headless);
     let hotkey = hub.session().settings.hotkey.clone();
@@ -167,7 +251,17 @@ fn main() -> std::process::ExitCode {
             }),
             ("worklog", ui::demo_worklog),
             ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Sessions; }),
+            ("server", ui::demo_server),
+            ("companion-server", |ui| {
+                ui::demo_server(ui);
+                ui.surface = Surface::Companion;
+                ui.open = true;
+            }),
             ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Agents; }),
+            ("spaces", |ui| {
+                ui::demo_spaces(ui);
+                ui.tab = Tab::Spaces;
+            }),
             ("setup", |ui| ui.tab = Tab::Setup),
             ("skills", |ui| ui.tab = Tab::Skills),
             ("gate", ui::demo_gate),
@@ -277,6 +371,7 @@ fn main() -> std::process::ExitCode {
         tray = start_tray(hub.clone());
         hub.start_agent();
         hub.start_clock();
+        remote::stay_connected(&hub);
         hub.start_roaming();
         meeting::watch(&hub);
     }

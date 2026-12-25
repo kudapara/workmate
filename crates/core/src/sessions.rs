@@ -1,18 +1,22 @@
 //! Saved Workmate conversations and the Pi sessions behind them.
 //!
-//! Every conversation is saved as a small JSON file in `<data-dir>/sessions/<id>.json`, so it can
-//! be listed, reopened and continued. The agent's own context lives in Pi's session files
+//! Every conversation is saved in the journal's store, line by line, so it can be listed, reopened
+//! and continued: a save writes only the lines that are new or have changed, and the store keeps
+//! the whole conversation even though only its most recent lines are held in memory. The agent's
+//! own context lives in Pi's session files
 //! (`<agent-dir>/sessions/**/*.jsonl`); each saved conversation remembers which Pi session file
 //! belongs to it, and Pi sessions not yet saved by Workmate are listed too so older work can be
 //! picked up.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::session::{Line, Role};
+use crate::journal::Journal;
+use crate::session::{Line, MAX_LINES, Role};
 
 /// One saved Workmate conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,6 +38,10 @@ pub struct StoredSession {
     /// The space the conversation was started in; `None` is the main hub.
     #[serde(default)]
     pub space_id: Option<String>,
+    /// The device whose agent runs this conversation. `None` until the conversation has been
+    /// shared, which means it was made here.
+    #[serde(default)]
+    pub home: Option<String>,
     #[serde(default)]
     pub lines: Vec<Line>,
 }
@@ -51,6 +59,8 @@ pub struct SessionSummary {
     pub parent_id: Option<String>,
     /// The space the conversation belongs to; `None` is the main hub.
     pub space_id: Option<String>,
+    /// The device whose agent runs it, once it has been shared.
+    pub home: Option<String>,
     /// True when this row only exists in Pi's session folder and is imported when opened.
     pub imported: bool,
 }
@@ -75,6 +85,11 @@ pub fn new_id(now_ms: i64) -> String {
     format!("{:012x}{:08x}", now_ms.max(0), (std::process::id().wrapping_mul(0x9E37_79B9)) ^ (n as u32))
 }
 
+/// A new unique id for one line of a conversation.
+pub fn new_line_id() -> String {
+    new_id(crate::now_ms())
+}
+
 fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 160
@@ -83,53 +98,133 @@ fn safe_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// The on-disk file for a session.
-pub fn file_for(root: &Path, id: &str) -> PathBuf {
-    root.join(format!("{id}.json"))
-}
+/// The room left between two lines when they are stored, so a line can later be put between
+/// them without renumbering the rest.
+const GAP: i64 = 1 << 20;
 
-/// Saves a session atomically.
-pub fn save(root: &Path, stored: &StoredSession) -> Result<(), String> {
+/// Saves a conversation: its details, and each line that is new or has changed.
+///
+/// `stored.lines` is the part of the conversation held in memory, which is its most recent
+/// lines. Lines already in the store and no longer in memory are left as they are: the store
+/// keeps the whole conversation however long it grows.
+pub fn save(journal: &Journal, stored: &StoredSession) -> Result<(), String> {
     if !safe_id(&stored.id) {
         return Err(format!("Invalid session id \"{}\".", stored.id));
     }
-    std::fs::create_dir_all(root).map_err(|e| format!("could not create the sessions folder: {e}"))?;
-    let path = file_for(root, &stored.id);
-    let json = serde_json::to_string_pretty(stored).map_err(|e| e.to_string())?;
-    // The app saves from several threads (typing, the agent, a summary arriving). One save at a
-    // time, each through its own temporary file, so two can never write into each other.
-    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = root.join(format!("{}.json.{}.tmp", stored.id, COUNTER.fetch_add(1, Ordering::Relaxed)));
-    let written = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &path));
-    if written.is_err() {
-        std::fs::remove_file(&tmp).ok();
+    let conn = journal.conn();
+    let failed = |e: rusqlite::Error| format!("could not save session: {e}");
+    let tx = conn.unchecked_transaction().map_err(failed)?;
+    tx.execute(
+        "INSERT INTO conversations (id, title, created_at, updated_at, pi_session, parent_id, role, space_id, home) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET title = ?2, created_at = ?3, updated_at = ?4, pi_session = ?5, parent_id = ?6, role = ?7, space_id = ?8",
+        rusqlite::params![stored.id, stored.title, stored.created_at, stored.updated_at, stored.pi_session, stored.parent_id, stored.role, stored.space_id, stored.home],
+    )
+    .map_err(failed)?;
+
+    // Where each line in memory sits in the store, and what was stored for it.
+    let mut known: HashMap<String, (i64, String)> = HashMap::new();
+    let mut end: i64 = 0;
+    {
+        let mut read = tx.prepare("SELECT id, ord, body FROM conversation_lines WHERE conversation_id = ?1 ORDER BY ord DESC LIMIT ?2").map_err(failed)?;
+        let rows = read.query_map(rusqlite::params![stored.id, 2 * MAX_LINES as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))).map_err(failed)?;
+        for row in rows {
+            let (id, ord, body) = row.map_err(failed)?;
+            end = end.max(ord);
+            known.insert(id, (ord, body));
+        }
     }
-    written.map_err(|e| format!("could not save session: {e}"))
+    let places: Vec<Option<i64>> = stored.lines.iter().map(|line| known.get(&line.id).map(|(ord, _)| *ord)).collect();
+    // With nothing in memory that is in the store, the lines in memory come after all of it.
+    let mut last = if places.iter().any(Option::is_some) { i64::MIN } else { end };
+    let mut write = tx.prepare("INSERT INTO conversation_lines (conversation_id, id, ord, body) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(conversation_id, id) DO UPDATE SET ord = ?3, body = ?4").map_err(failed)?;
+    for (i, line) in stored.lines.iter().enumerate() {
+        let ord = match places[i] {
+            // A stored line keeps its place as long as it still comes after the line before it.
+            Some(ord) if ord > last => ord,
+            _ => {
+                let next = places[i + 1..].iter().flatten().next().copied().filter(|next| *next > last);
+                match next {
+                    // The first line in memory is new and sits before a stored one.
+                    Some(next) if last == i64::MIN => next - GAP,
+                    Some(next) if next - last >= 2 => last + (next - last) / 2,
+                    // No room, or nothing stored after it. Stored lines it overtakes are moved
+                    // along in their turn, by the check above.
+                    _ if last == i64::MIN => GAP,
+                    _ => last + GAP,
+                }
+            }
+        };
+        last = ord;
+        let body = serde_json::to_string(line).map_err(|e| e.to_string())?;
+        if known.get(&line.id).is_none_or(|(was, old)| *was != ord || *old != body) {
+            write.execute(rusqlite::params![stored.id, line.id, ord, body]).map_err(failed)?;
+        }
+    }
+    drop(write);
+    tx.commit().map_err(failed)
 }
 
-/// Loads one saved session by id.
-pub fn load(root: &Path, id: &str) -> Option<StoredSession> {
-    if !safe_id(id) {
-        return None;
-    }
-    let text = std::fs::read_to_string(file_for(root, id)).ok()?;
-    serde_json::from_str(&text).ok()
+fn head(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
+    Ok(StoredSession {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        created_at: row.get(2)?,
+        updated_at: row.get(3)?,
+        pi_session: row.get(4)?,
+        parent_id: row.get(5)?,
+        role: row.get(6)?,
+        space_id: row.get(7)?,
+        home: row.get(8)?,
+        lines: Vec::new(),
+    })
 }
 
-/// Every saved session, newest first.
-pub fn list(root: &Path) -> Vec<StoredSession> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut out: Vec<StoredSession> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .filter_map(|text| serde_json::from_str::<StoredSession>(&text).ok())
-        .filter(|s| safe_id(&s.id))
-        .collect();
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.created_at.cmp(&a.created_at)).then(b.id.cmp(&a.id)));
-    out
+const HEAD: &str = "id, title, created_at, updated_at, pi_session, parent_id, role, space_id, home";
+
+/// Loads one saved session by id, with its most recent lines.
+pub fn load(journal: &Journal, id: &str) -> Option<StoredSession> {
+    let conn = journal.conn();
+    let mut stored = conn.query_row(&format!("SELECT {HEAD} FROM conversations WHERE id = ?1"), [id], head).ok()?;
+    let mut read = conn.prepare("SELECT body FROM conversation_lines WHERE conversation_id = ?1 ORDER BY ord DESC LIMIT ?2").ok()?;
+    let bodies = read.query_map(rusqlite::params![id, MAX_LINES as i64], |r| r.get::<_, String>(0)).ok()?;
+    stored.lines = bodies.filter_map(Result::ok).filter_map(|body| serde_json::from_str(&body).ok()).collect();
+    stored.lines.reverse();
+    Some(stored)
+}
+
+/// How many lines a saved conversation has in all, however many are in memory.
+pub fn line_count(journal: &Journal, id: &str) -> usize {
+    journal.conn().query_row("SELECT COUNT(*) FROM conversation_lines WHERE conversation_id = ?1", [id], |r| r.get::<_, i64>(0)).map_or(0, |n| n as usize)
+}
+
+/// Every saved session, newest first, without its lines but with how many it has.
+pub fn list(journal: &Journal) -> Vec<(StoredSession, usize)> {
+    let sql = format!(
+        "SELECT {HEAD}, (SELECT COUNT(*) FROM conversation_lines l WHERE l.conversation_id = c.id) FROM conversations c ORDER BY updated_at DESC, created_at DESC, id DESC"
+    );
+    let Ok(mut read) = journal.conn().prepare(&sql) else { return Vec::new() };
+    let Ok(rows) = read.query_map([], |r| Ok((head(r)?, r.get::<_, i64>(9)? as usize))) else { return Vec::new() };
+    rows.filter_map(Result::ok).collect()
+}
+
+/// Brings conversations saved by earlier versions, one JSON file each in `root`, into the store.
+/// A file that was brought in is renamed to end in `.moved` rather than deleted. Returns how
+/// many were brought in.
+pub fn adopt_files(journal: &Journal, root: &Path) -> Result<usize, String> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Ok(0) };
+    let mut moved = 0;
+    for path in entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|ext| ext == "json")) {
+        let Some(stored) = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<StoredSession>(&text).ok()) else { continue };
+        // One already in the store is the newer copy: leave it be.
+        if load(journal, &stored.id).is_none() {
+            save(journal, &stored)?;
+        }
+        let mut done = path.clone().into_os_string();
+        done.push(".moved");
+        std::fs::rename(&path, done).map_err(|e| format!("could not rename {}: {e}", path.display()))?;
+        moved += 1;
+    }
+    Ok(moved)
 }
 
 /// A title for a conversation: the first thing the user asked, or "New session".
@@ -158,6 +253,7 @@ pub fn summary_of(stored: &StoredSession) -> SessionSummary {
         pi_session: stored.pi_session.clone(),
         parent_id: stored.parent_id.clone(),
         space_id: stored.space_id.clone(),
+        home: stored.home.clone(),
         imported: false,
     }
 }
@@ -321,6 +417,7 @@ pub fn read_pi_session(path: &Path) -> Result<(PiSessionInfo, StoredSession), St
         parent_id: None,
         role: String::new(),
         space_id: None,
+        home: None,
         lines,
     };
     Ok((pi, stored))
@@ -361,11 +458,11 @@ pub fn pi_sessions(agent_dir: &Path) -> Vec<PiSessionInfo> {
 }
 
 /// All sessions to show: saved conversations plus Pi sessions Workmate has not saved yet.
-pub fn summaries(store_root: &Path, agent_dir: &Path) -> Vec<SessionSummary> {
-    let stored = list(store_root);
-    let mut out: Vec<SessionSummary> = stored.iter().map(summary_of).collect();
-    let known_paths: Vec<String> = stored.iter().filter_map(|s| s.pi_session.clone()).collect();
-    let known_ids: Vec<String> = stored.iter().map(|s| s.id.clone()).collect();
+pub fn summaries(journal: &Journal, agent_dir: &Path) -> Vec<SessionSummary> {
+    let stored = list(journal);
+    let mut out: Vec<SessionSummary> = stored.iter().map(|(head, lines)| SessionSummary { message_count: *lines, ..summary_of(head) }).collect();
+    let known_paths: Vec<String> = stored.iter().filter_map(|(s, _)| s.pi_session.clone()).collect();
+    let known_ids: Vec<String> = stored.iter().map(|(s, _)| s.id.clone()).collect();
     // A file a saved conversation already points at is not read at all: these files hold every
     // screenshot of a computer-use session and run to tens of megabytes, and this list is drawn often.
     let unknown = session_files(&agent_dir.join("sessions")).into_iter().filter(|path| !known_paths.iter().any(|p| Path::new(p) == path));
@@ -383,6 +480,7 @@ pub fn summaries(store_root: &Path, agent_dir: &Path) -> Vec<SessionSummary> {
             pi_session: Some(path),
             parent_id: None,
             space_id: None,
+            home: None,
             imported: true,
         });
     }
@@ -392,15 +490,15 @@ pub fn summaries(store_root: &Path, agent_dir: &Path) -> Vec<SessionSummary> {
 
 /// Finds and loads a session by id, number in the list, id prefix or part of its title.
 /// A Pi session that Workmate has not saved yet is imported and saved on the spot.
-pub fn open(store_root: &Path, agent_dir: &Path, query: &str) -> Result<StoredSession, String> {
+pub fn open(journal: &Journal, agent_dir: &Path, query: &str) -> Result<StoredSession, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("Say which session to open, for example: open session 1".into());
     }
-    if let Some(stored) = load(store_root, query) {
+    if let Some(stored) = load(journal, query) {
         return Ok(stored);
     }
-    let all = summaries(store_root, agent_dir);
+    let all = summaries(journal, agent_dir);
     let wanted: Option<SessionSummary> = if let Ok(index) = query.parse::<usize>() {
         index.checked_sub(1).and_then(|i| all.get(i).cloned())
     } else if let Some(found) = all.iter().find(|s| s.id == query) {
@@ -414,20 +512,20 @@ pub fn open(store_root: &Path, agent_dir: &Path, query: &str) -> Result<StoredSe
     let Some(summary) = wanted else {
         return Err(format!("No session matches \"{query}\". Type \"sessions\" to see them."));
     };
-    if let Some(stored) = load(store_root, &summary.id) {
+    if let Some(stored) = load(journal, &summary.id) {
         return Ok(stored);
     }
     let path = summary.pi_session.ok_or_else(|| format!("The session \"{}\" has no file to open.", summary.title))?;
     let (_, stored) = read_pi_session(Path::new(&path))?;
-    save(store_root, &stored)?;
+    save(journal, &stored)?;
     Ok(stored)
 }
 
 /// The most recently active session, imported from Pi's folder if Workmate has not saved it yet.
-pub fn most_recent(store_root: &Path, agent_dir: &Path) -> Option<StoredSession> {
+pub fn most_recent(journal: &Journal, agent_dir: &Path) -> Option<StoredSession> {
     // A worker's conversation is never adopted as the user's main conversation on launch.
-    let first = summaries(store_root, agent_dir).into_iter().find(|s| s.parent_id.is_none())?;
-    open(store_root, agent_dir, &first.id).ok()
+    let first = summaries(journal, agent_dir).into_iter().find(|s| s.parent_id.is_none())?;
+    open(journal, agent_dir, &first.id).ok()
 }
 
 #[cfg(test)]
@@ -451,61 +549,126 @@ mod tests {
         assert_eq!(parse_iso_ms("not a date"), None);
     }
 
+    fn talk(id: &str, at: i64, lines: Vec<Line>) -> StoredSession {
+        StoredSession { id: id.into(), title: String::new(), created_at: at, updated_at: at, pi_session: None, parent_id: None, role: String::new(), space_id: None, home: None, lines }
+    }
+
+    fn texts(journal: &Journal, id: &str) -> Vec<String> {
+        let mut read = journal.conn().prepare("SELECT body FROM conversation_lines WHERE conversation_id = ?1 ORDER BY ord").unwrap();
+        let bodies: Vec<String> = read.query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        bodies.iter().map(|body| serde_json::from_str::<Line>(body).unwrap().text).collect()
+    }
+
     #[test]
     fn saves_lists_and_reopens_conversations() {
-        let root = temp_dir("store");
-        let store = root.join("sessions");
+        let journal = Journal::in_memory().unwrap();
         let mut a = StoredSession {
-            id: new_id(1_000),
-            title: String::new(),
-            created_at: 1_000,
-            updated_at: 2_000,
             pi_session: Some("/pi/a.jsonl".into()),
-            parent_id: None,
-            role: String::new(),
-            space_id: None,
-            lines: vec![
-                Line::new(Role::Pet, "Hello.", 1_000),
-                Line::new(Role::User, "Book flights for the trip", 1_200),
-            ],
+            updated_at: 2_000,
+            ..talk(&new_id(1_000), 1_000, vec![Line::new(Role::Pet, "Hello.", 1_000), Line::new(Role::User, "Book flights for the trip", 1_200)])
         };
-        let b = StoredSession {
-            id: new_id(3_000),
-            title: "Newer".into(),
-            created_at: 3_000,
-            updated_at: 4_000,
-            pi_session: None,
-            parent_id: None,
-            role: String::new(),
-            space_id: None,
-            lines: vec![],
-        };
-        save(&store, &a).unwrap();
-        save(&store, &b).unwrap();
-        let listed = list(&store);
+        let b = StoredSession { title: "Newer".into(), updated_at: 4_000, space_id: Some("shop".into()), ..talk(&new_id(3_000), 3_000, vec![]) };
+        save(&journal, &a).unwrap();
+        save(&journal, &b).unwrap();
+        let listed = list(&journal);
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, b.id, "newest first");
+        assert_eq!(listed[0].0, b, "newest first, with its details");
+        assert_eq!(listed[1].1, 2, "and how many lines each has");
         assert_eq!(title_from(&a.lines), "Book flights for the trip");
-        assert_eq!(load(&store, &a.id).unwrap().lines.len(), 2);
-        // A bad id cannot escape the sessions folder.
+        assert_eq!(load(&journal, &a.id).unwrap(), a);
         a.id = "../settings".into();
-        assert!(save(&store, &a).is_err());
+        assert!(save(&journal, &a).is_err());
         // The most recent top-level conversation is reopened, never a newer worker conversation.
-        let mut worker = StoredSession {
-            id: new_id(5_000),
-            title: "Worker".into(),
-            created_at: 5_000,
-            updated_at: 6_000,
-            pi_session: None,
-            parent_id: Some(b.id.clone()),
-            role: "coder".into(),
-            space_id: None,
-            lines: vec![],
-        };
-        save(&store, &worker).unwrap();
-        assert_eq!(most_recent(&store, &root.join("agent")).unwrap().id, b.id);
+        let worker = StoredSession { title: "Worker".into(), updated_at: 6_000, parent_id: Some(b.id.clone()), role: "coder".into(), ..talk(&new_id(5_000), 5_000, vec![]) };
+        save(&journal, &worker).unwrap();
+        assert_eq!(most_recent(&journal, Path::new("/no/agent/here")).unwrap().id, b.id);
         assert_eq!(summary_of(&worker).parent_id.as_deref(), Some(b.id.as_str()));
-        worker.parent_id = None;
+    }
+
+    #[test]
+    fn a_save_writes_only_what_changed_and_keeps_lines_in_order() {
+        let journal = Journal::in_memory().unwrap();
+        let mut c = talk("c1", 1_000, vec![Line::new(Role::User, "tidy the repo", 1_000), Line::new(Role::Pet, "Done.", 1_300)]);
+        save(&journal, &c).unwrap();
+        // The store notes every line written, for sending to other devices: count those.
+        let written = |j: &Journal, save: &dyn Fn()| {
+            j.conn().execute("DELETE FROM sync_outbox", []).unwrap();
+            save();
+            j.conn().query_row("SELECT COUNT(*) FROM sync_outbox WHERE kind = 'conversation_lines'", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+
+        // Saving again with nothing new writes no line.
+        assert_eq!(written(&journal, &|| save(&journal, &c).unwrap()), 0);
+
+        // A line put between two others (the sentence summing up the work goes before the
+        // reply), a line whose text changed, and a line added at the end: three lines written.
+        c.lines.insert(1, Line::new(Role::Tool, "Done in 4s · 2 commands", 1_400));
+        c.lines[2].text = "Done. Two files changed.".into();
+        c.lines.push(Line::new(Role::User, "thanks", 1_500));
+        assert_eq!(written(&journal, &|| save(&journal, &c).unwrap()), 3);
+        assert_eq!(texts(&journal, "c1"), ["tidy the repo", "Done in 4s · 2 commands", "Done. Two files changed.", "thanks"]);
+        assert_eq!(load(&journal, "c1").unwrap().lines, c.lines);
+
+        // Lines keep going in between the same two until there is no room left, and still
+        // come out in order.
+        for n in 0..30 {
+            c.lines.insert(1, Line::new(Role::Tool, format!("step {n}"), 2_000 + n));
+            save(&journal, &c).unwrap();
+        }
+        assert_eq!(load(&journal, "c1").unwrap().lines, c.lines);
+        assert_eq!(line_count(&journal, "c1"), 34);
+    }
+
+    #[test]
+    fn the_store_keeps_a_whole_conversation_when_memory_keeps_only_the_end() {
+        let journal = Journal::in_memory().unwrap();
+        let mut c = talk("long", 1_000, Vec::new());
+        // Said five lines at a time, with memory dropping all but the last MAX_LINES, as the
+        // session does.
+        for n in 0..500 {
+            c.lines.push(Line::new(if n % 2 == 0 { Role::User } else { Role::Pet }, format!("line {n}"), 1_000 + n));
+            if c.lines.len() > MAX_LINES {
+                c.lines.remove(0);
+            }
+            if n % 5 == 4 {
+                save(&journal, &c).unwrap();
+            }
+        }
+        assert_eq!(line_count(&journal, "long"), 500);
+        let all = texts(&journal, "long");
+        assert_eq!((all[0].as_str(), all[499].as_str()), ("line 0", "line 499"));
+        assert!(all.windows(2).all(|w| w[0][5..].parse::<u32>().unwrap() + 1 == w[1][5..].parse::<u32>().unwrap()), "every line, in order");
+        // Reopened, it comes back as its last MAX_LINES, and carries on from there.
+        let mut reopened = load(&journal, "long").unwrap();
+        assert_eq!(reopened.lines, c.lines);
+        assert_eq!(summaries(&journal, Path::new("/no/agent/here"))[0].message_count, 500);
+        reopened.lines.push(Line::new(Role::User, "line 500", 2_000));
+        save(&journal, &reopened).unwrap();
+        assert_eq!(texts(&journal, "long").last().unwrap(), "line 500");
+        assert_eq!(line_count(&journal, "long"), 501);
+    }
+
+    #[test]
+    fn conversations_saved_as_files_are_brought_into_the_store() {
+        let root = temp_dir("adopt");
+        let journal = Journal::in_memory().unwrap();
+        // As earlier versions wrote them: no ids on the lines.
+        let old = r#"{"id":"0001","title":"Trip","created_at":1000,"updated_at":2000,"pi_session":"/pi/a.jsonl","space_id":"shop",
+            "lines":[{"role":"user","text":"Book flights","at":1000},{"role":"pet","text":"Booked.","at":1500}]}"#;
+        std::fs::write(root.join("0001.json"), old).unwrap();
+        std::fs::write(root.join("broken.json"), "{ not json").unwrap();
+
+        assert_eq!(adopt_files(&journal, &root).unwrap(), 1);
+        let trip = load(&journal, "0001").unwrap();
+        assert_eq!((trip.title.as_str(), trip.space_id.as_deref(), trip.pi_session.as_deref()), ("Trip", Some("shop"), Some("/pi/a.jsonl")));
+        assert_eq!(trip.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Book flights", "Booked."]);
+        assert_ne!(trip.lines[0].id, trip.lines[1].id, "each line was given an id");
+        // The file is kept under another name, the unreadable one is left alone, and a second
+        // run finds nothing to do.
+        assert!(root.join("0001.json.moved").exists() && !root.join("0001.json").exists());
+        assert!(root.join("broken.json").exists());
+        assert_eq!(adopt_files(&journal, &root).unwrap(), 0);
+        assert_eq!(line_count(&journal, "0001"), 2);
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -535,32 +698,17 @@ mod tests {
         assert_eq!(stored.lines[1].text, "We booked the 30th.");
         assert_eq!(stored.lines[0].at, 1798021370000);
         // Listed as an import before saving, then imported by opening it, and not listed twice.
-        let store = root.join("store");
-        let listed = summaries(&store, &root.join("agent"));
+        let journal = Journal::in_memory().unwrap();
+        let listed = summaries(&journal, &root.join("agent"));
         assert!(listed.iter().any(|s| s.id == "sess-1" && s.imported && s.message_count == 2));
-        let opened = open(&store, &root.join("agent"), "1").unwrap();
+        let opened = open(&journal, &root.join("agent"), "1").unwrap();
         assert_eq!(opened.id, "sess-1");
-        let listed = summaries(&store, &root.join("agent"));
+        let listed = summaries(&journal, &root.join("agent"));
         assert_eq!(listed.iter().filter(|s| s.id == "sess-1").count(), 1);
         assert!(!listed[0].imported);
         // Once saved, the agent's file is no longer read to list it: unreadable, and still listed.
         std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        assert_eq!(summaries(&store, &root.join("agent")).len(), 1);
-        // Saving from many threads at once leaves one whole file and no temporary ones.
-        let threads: Vec<_> = (0..8)
-            .map(|n| {
-                let (store, mut copy) = (store.clone(), opened.clone());
-                std::thread::spawn(move || {
-                    for i in 0..20 {
-                        copy.title = format!("writer {n} round {i} {}", "x".repeat(4000));
-                        save(&store, &copy).unwrap();
-                    }
-                })
-            })
-            .collect();
-        threads.into_iter().for_each(|t| t.join().unwrap());
-        assert!(load(&store, "sess-1").is_some_and(|s| s.title.starts_with("writer ")));
-        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1, "no temporary files left");
+        assert_eq!(summaries(&journal, &root.join("agent")).len(), 1);
         std::fs::remove_dir_all(root).ok();
     }
 }
@@ -572,7 +720,7 @@ mod timing {
     #[ignore = "reads a real agent folder named by WORKMATE_AGENT_DIR"]
     fn listing_a_real_agent_folder_is_quick() {
         let Ok(dir) = std::env::var("WORKMATE_AGENT_DIR") else { return };
-        let empty = std::env::temp_dir().join("workmate-no-sessions-here");
+        let empty = crate::journal::Journal::in_memory().unwrap();
         for round in 0..2 {
             let started = std::time::Instant::now();
             let found = super::summaries(&empty, std::path::Path::new(&dir));

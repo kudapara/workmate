@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approval::{self, Decision, Policy};
-use crate::command::{self, Command, SkillAction, SpaceAction};
+use crate::budget;
+use crate::command::{self, BudgetAction, Command, JobAction, SkillAction, SpaceAction};
 use crate::journal::{self, Entry, Journal, Kind};
 use crate::pi::PiEvent;
 use crate::pomodoro::{self, Pomodoro};
@@ -34,6 +35,9 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Line {
+    /// Names this line for good, so it can be stored once and found again when its text changes.
+    #[serde(default = "crate::sessions::new_line_id")]
+    pub id: String,
     pub role: Role,
     pub text: String,
     pub at: i64,
@@ -45,7 +49,7 @@ pub struct Line {
 
 impl Line {
     pub fn new(role: Role, text: impl Into<String>, at: i64) -> Line {
-        Line { role, text: text.into(), at, steps: Vec::new() }
+        Line { id: crate::sessions::new_line_id(), role, text: text.into(), at, steps: Vec::new() }
     }
 }
 
@@ -111,7 +115,52 @@ pub enum Effect {
     FetchSkill(&'static str),
     /// Download this repository URL, then hand the result to [`Session::repo_fetched`].
     FetchRepo(String),
+    /// Stop a background job: the app aborts its agent and marks the job cancelled.
+    CancelJob(String),
+    /// Send this to the device the conversation is at home on.
+    Remote { home: String, conversation: String, ask: RemoteAsk },
 }
+
+/// What the device running a conversation says about it right now. Sent to the other devices
+/// as it changes; never stored.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteStatus {
+    pub conversation: String,
+    pub busy: bool,
+    /// The status line as the home device shows it.
+    pub status: String,
+    /// What is waiting to be approved, if anything is.
+    #[serde(default)]
+    pub gate: Option<RemoteGate>,
+    /// The reply as far as it has been written.
+    #[serde(default)]
+    pub streaming: String,
+}
+
+/// A tool call waiting for approval on the device that would run it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteGate {
+    pub tool: String,
+    pub input: Value,
+    pub summary: String,
+}
+
+/// Something asked of the device a conversation is at home on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "lowercase")]
+pub enum RemoteAsk {
+    /// Something typed into the conversation. `id` names the message, so one sent twice is
+    /// taken once. `fresh` asks the home device to start the conversation if it has none by
+    /// this name.
+    Say { id: String, text: String, #[serde(default)] fresh: bool },
+    /// Stop the turn under way.
+    Stop,
+    /// Answer the approval that is waiting.
+    Gate { allow: bool },
+}
+
+/// The request id of the stand-in for an approval that waits on another device.
+pub const REMOTE_GATE: &str = "remote";
 
 /// What a sentence from the summary model is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +176,7 @@ pub enum SummaryFor {
     Thread { id: String, covers: usize },
 }
 
-const MAX_LINES: usize = 200;
+pub(crate) const MAX_LINES: usize = 200;
 const SLEEP_AFTER_MS: i64 = 10 * 60_000;
 const HAPPY_FOR_MS: i64 = 6_000;
 /// A turn with no tool calls that ends sooner than this is a quick answer the user is still
@@ -155,6 +204,15 @@ pub struct Session {
     /// The space this conversation was started in; `None` is the hub. It stays with the
     /// conversation when the user moves between spaces later.
     pub space_id: Option<String>,
+    /// The device whose agent runs this conversation; `None` for one made here and not yet shared.
+    pub home: Option<String>,
+    /// This device's id.
+    pub device: String,
+    /// What the home device last said about this conversation, when it is at home elsewhere.
+    pub remote: Option<RemoteStatus>,
+    /// Messages sent to the home device and not yet seen in the conversation: id, text, and
+    /// whether the home device has said it took the message.
+    pub remote_sent: Vec<(String, String, bool)>,
     /// Folder where Workmate installs Agent Skills; Pi loads this folder at start-up.
     pub skills_dir: std::path::PathBuf,
     /// Registry skills (by id) and repositories (by URL) being downloaded right now.
@@ -194,6 +252,9 @@ pub struct Session {
     pub queue: VecDeque<String>,
     /// The model error of the turn under way, if it had one, for the notification at its end.
     turn_error: Option<String>,
+    /// Set when a message of the turn under way crossed the budget: what to say when the turn is
+    /// stopped. It is stopped only if it goes on to do more; a final reply is left to finish.
+    over_budget: Option<String>,
     pub agent: AgentStatus,
     /// Local UTC offset in seconds, for "today" and clock display.
     pub utc_offset_secs: i64,
@@ -208,6 +269,7 @@ fn squash(command: &str) -> String {
 impl Session {
     pub fn new(journal: Journal, settings: Settings, workspace: std::path::PathBuf, utc_offset_secs: i64, now_ms: i64) -> Session {
         let policy = Policy { always_allow: settings.always_allow.clone(), workspace, yolo: false };
+        let device = crate::mirror::device_id(&journal).unwrap_or_default();
         Session {
             journal,
             settings,
@@ -219,6 +281,10 @@ impl Session {
             parent_id: None,
             role: String::new(),
             space_id: None,
+            home: None,
+            device,
+            remote: None,
+            remote_sent: Vec::new(),
             skills_dir: crate::paths::skills_dir(),
             skill_downloads: Vec::new(),
             skill_note: String::new(),
@@ -240,6 +306,7 @@ impl Session {
             gates: VecDeque::new(),
             queue: VecDeque::new(),
             turn_error: None,
+            over_budget: None,
             agent: AgentStatus::Off("The agent has not started yet.".into()),
             utc_offset_secs,
             last_input_at: now_ms,
@@ -250,6 +317,14 @@ impl Session {
     /// Something the pet says on its own account, such as a warning about the setup.
     pub fn note(&mut self, text: impl Into<String>, now_ms: i64) {
         self.say(Role::Pet, text, now_ms);
+    }
+
+    /// Says something unless it is what was last said: for a notice that would otherwise repeat.
+    pub fn note_once(&mut self, role: Role, text: impl Into<String>, now_ms: i64) {
+        let text = text.into();
+        if self.transcript.last().is_none_or(|last| last.text != text) {
+            self.say(role, text, now_ms);
+        }
     }
 
     /// Begins a delegated worker's turn: the briefing is the user's ask, and tool progress is
@@ -269,6 +344,9 @@ impl Session {
         self.session_updated_at = now_ms;
         self.pi_session = None;
         self.space_id = self.current_space().map(|s| s.id);
+        self.home = None;
+        self.remote = None;
+        self.remote_sent.clear();
         self.transcript.clear();
         self.streaming.clear();
         self.activity = Activity::Idle;
@@ -278,6 +356,7 @@ impl Session {
         self.gates.clear();
         self.queue.clear();
         self.turn_error = None;
+        self.over_budget = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.last_input_at = now_ms;
@@ -300,9 +379,13 @@ impl Session {
         self.gates.clear();
         self.queue.clear();
         self.turn_error = None;
+        self.over_budget = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.space_id = stored.space_id.clone();
+        self.home = stored.home.clone();
+        self.remote = None;
+        self.remote_sent.clear();
         // Returning to a conversation makes its space the current one, if it still exists. The
         // caller saves the settings and restarts the agent (see `open_session`).
         if let Some(id) = &stored.space_id {
@@ -325,6 +408,7 @@ impl Session {
             parent_id: self.parent_id.clone(),
             role: self.role.clone(),
             space_id: self.space_id.clone(),
+            home: self.home.clone(),
             lines: self.transcript.clone(),
         }
     }
@@ -345,10 +429,15 @@ impl Session {
             self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then open another session.", now_ms);
             return Vec::new();
         }
-        match crate::sessions::open(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir(), query) {
+        match crate::sessions::open(&self.journal, &crate::paths::pi_agent_dir(), query) {
             Ok(stored) => {
                 let before = self.settings.active_spaces.clone();
                 self.restore_session(&stored, now_ms);
+                // A conversation at home on another device has its agent there: this device's
+                // agent is left as it is.
+                if self.remote_home().is_some() {
+                    return if self.settings.active_spaces != before { vec![Effect::SaveSettings] } else { Vec::new() };
+                }
                 // The conversation's space may have come to the front: keep that across restarts.
                 if self.settings.active_spaces != before { vec![Effect::SaveSettings, Effect::RestartAgent] } else { vec![Effect::RestartAgent] }
             }
@@ -423,6 +512,141 @@ impl Session {
     /// The settings in force right now: global settings with the current space's overrides applied.
     pub fn resolved(&self) -> spaces::Resolved {
         spaces::resolve(&self.settings, self.current_space().as_ref())
+    }
+
+    /// Queues, lists or stops background jobs, one per space.
+    fn job_command(&mut self, action: JobAction, now_ms: i64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let spaces = self.journal.spaces(true).unwrap_or_default();
+        let space_name = |id: &str| spaces.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_else(|| "Inbox".to_owned());
+        match action {
+            JobAction::List(query) => {
+                let filter = match query {
+                    None => None,
+                    Some(q) => match self.journal.find_space(&q) {
+                        Ok(Some(space)) => Some(space.id),
+                        Ok(None) => {
+                            self.say(Role::Pet, format!("No space called \"{q}\". Type \"spaces\" to see them."), now_ms);
+                            return effects;
+                        }
+                        Err(e) => {
+                            self.say(Role::System, e, now_ms);
+                            return effects;
+                        }
+                    },
+                };
+                let jobs = self.journal.jobs(filter.as_deref(), true).unwrap_or_default();
+                if jobs.is_empty() {
+                    self.say(Role::Pet, "No background jobs yet. Start one with: work in <space>: <task>", now_ms);
+                } else {
+                    let lines = jobs
+                        .iter()
+                        .take(12)
+                        .map(|j| {
+                            let mut line = format!("{} · {}: {} · {}", j.status, space_name(&j.space_id), j.title, j.short_id());
+                            let detail = if !j.result.trim().is_empty() {
+                                j.result.trim().lines().next().unwrap_or("").chars().take(80).collect::<String>()
+                            } else if !j.error.trim().is_empty() {
+                                j.error.trim().chars().take(80).collect()
+                            } else if !j.checkpoint.trim().is_empty() {
+                                j.checkpoint.trim().chars().take(80).collect()
+                            } else {
+                                String::new()
+                            };
+                            if !detail.is_empty() {
+                                line.push_str(&format!(" — {detail}"));
+                            }
+                            line
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.say(Role::Pet, format!("Background jobs (newest first):\n{lines}\nStop one with: jobs stop <id>"), now_ms);
+                }
+            }
+            JobAction::Start { space, goal } => match self.journal.find_space(&space) {
+                Ok(Some(space)) => {
+                    match budget::status(&self.journal, &self.settings, Some(&space), now_ms, self.utc_offset_secs) {
+                        Ok(status) if status.reason().is_some() => {
+                            let why = status.reason().unwrap_or_default();
+                            self.say(Role::Pet, format!("{}: {why}. Raise the cap with \"{}\" before starting more work.", space.name, status.raise_hint(Some(&space)).unwrap_or_default()), now_ms);
+                            return effects;
+                        }
+                        _ => {}
+                    }
+                    match self.journal.add_job(&space.id, &goal, now_ms) {
+                        Ok(_) => self.say(Role::Pet, format!("Queued in {}: {goal}\nIt runs in its own session, in the background, and keeps going while we talk here. Track it with: jobs", space.name), now_ms),
+                        Err(e) => self.say(Role::System, e.to_string(), now_ms),
+                    }
+                }
+                Ok(None) => self.say(Role::Pet, format!("No space called \"{space}\". Type \"spaces\" to see them."), now_ms),
+                Err(e) => self.say(Role::System, e, now_ms),
+            },
+            JobAction::Stop(query) => {
+                // The id as the list shows it, or the start of the full one. Jobs that can still
+                // be stopped are looked at first, and a prefix that fits several stops none.
+                let needle = query.trim().to_lowercase();
+                let matching: Vec<_> = self.journal.jobs(None, true).unwrap_or_default().into_iter().filter(|j| j.short_id().starts_with(&needle) || j.id.to_lowercase().starts_with(&needle)).collect();
+                let open: Vec<_> = matching.iter().filter(|j| j.is_open()).collect();
+                match (open.as_slice(), matching.first()) {
+                    ([job], _) => {
+                        self.say(Role::Pet, format!("Stopping job {}: {}", job.short_id(), job.title), now_ms);
+                        effects.push(Effect::CancelJob(job.id.clone()));
+                    }
+                    ([], Some(job)) => self.say(Role::Pet, format!("Job {} is already {}.", job.short_id(), job.status), now_ms),
+                    ([], None) => self.say(Role::Pet, format!("No job with id starting \"{query}\". Type \"jobs\" to see them."), now_ms),
+                    (several, _) => self.say(Role::Pet, format!("\"{query}\" fits {} running jobs ({}). Type more of the id.", several.len(), several.iter().map(|j| j.short_id()).collect::<Vec<_>>().join(", ")), now_ms),
+                }
+            }
+        }
+        effects
+    }
+
+    /// Shows spend and caps, or sets the global caps.
+    fn budget_command(&mut self, action: BudgetAction, now_ms: i64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let line = |space: Option<&Space>| -> String {
+            let status = budget::status(&self.journal, &self.settings, space, now_ms, self.utc_offset_secs).unwrap_or(budget::BudgetStatus { daily_cap: None, daily_spent: 0.0, monthly_cap: None, monthly_spent: 0.0 });
+            let exhausted = if status.exhausted() { " · exhausted" } else { "" };
+            format!("{}{exhausted}", status.summary())
+        };
+        match action {
+            BudgetAction::List => {
+                let spaces = self.journal.spaces(false).unwrap_or_default();
+                let active: Vec<String> = self.settings.active_spaces.clone();
+                let mut lines = vec![format!("Hub (all spaces): {}", line(None))];
+                for space in &spaces {
+                    let mark = if active.last() == Some(&space.id) { "●" } else if active.contains(&space.id) { "○" } else { "·" };
+                    lines.push(format!("{mark} {}: {}", space.name, line(Some(space))));
+                }
+                self.say(Role::Pet, format!("Budgets:\n{}", lines.join("\n")), now_ms);
+            }
+            BudgetAction::Show(query) => {
+                if matches!(query.to_lowercase().as_str(), "hub" | "all" | "everything") {
+                    self.say(Role::Pet, format!("Hub (all spaces): {}", line(None)), now_ms);
+                } else {
+                    match self.journal.find_space(&query) {
+                        Ok(Some(space)) => self.say(Role::Pet, format!("{}: {}", space.name, line(Some(&space))), now_ms),
+                        Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"budget\" to see them all."), now_ms),
+                        Err(e) => self.say(Role::System, e, now_ms),
+                    }
+                }
+            }
+            BudgetAction::Set { monthly, amount } => {
+                if monthly {
+                    self.settings.monthly_budget_usd = amount;
+                } else {
+                    self.settings.daily_budget_usd = amount;
+                }
+                let what = if monthly { "Monthly" } else { "Daily" };
+                let text = match amount {
+                    Some(v) => format!("{what} budget set to ${v:.2}."),
+                    None => format!("{what} budget cleared."),
+                };
+                self.say(Role::Pet, text, now_ms);
+                effects.push(Effect::SaveSettings);
+            }
+        }
+        effects
     }
 
     /// Runs a space command and returns what the app must do about it.
@@ -582,7 +806,12 @@ impl Session {
                     Ok(true) => {
                         let was_active = self.settings.active_spaces.iter().any(|s| s == &space.id);
                         self.settings.active_spaces.retain(|s| s != &space.id);
-                        self.say(Role::Pet, format!("Archived {}. Its journal entries are still in the hub.", space.name), now_ms);
+                        // Its background jobs go with it: they would otherwise run with the hub's
+                        // settings, in a space that no longer takes part in anything.
+                        let open: Vec<String> = self.journal.jobs(Some(&space.id), false).unwrap_or_default().into_iter().map(|j| j.id).collect();
+                        let stopped = if open.is_empty() { String::new() } else { format!(" Stopped {} background job(s) there.", open.len()) };
+                        effects.extend(open.into_iter().map(Effect::CancelJob));
+                        self.say(Role::Pet, format!("Archived {}. Its journal entries are still in the hub.{stopped}", space.name), now_ms);
                         if was_active {
                             self.spaces_changed();
                             effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
@@ -673,10 +902,104 @@ impl Session {
         self.activity != Activity::Idle
     }
 
+    /// The device this conversation is at home on, when that is not this one.
+    pub fn remote_home(&self) -> Option<String> {
+        self.home.clone().filter(|home| !self.device.is_empty() && *home != self.device)
+    }
+
+    /// Whether the open conversation, at home elsewhere, has yet to be started there: this
+    /// device has heard nothing of it, so the home device is asked to start it.
+    pub fn remote_fresh(&self) -> bool {
+        crate::sessions::load(&self.journal, &self.session_id).is_none()
+    }
+
+    /// Whether the agent on the conversation's home device is at work on it, or about to be.
+    pub fn remote_busy(&self) -> bool {
+        self.remote_home().is_some() && (self.remote.as_ref().is_some_and(|r| r.busy) || !self.remote_sent.is_empty())
+    }
+
+    /// The name another device goes by, or a short form of its id until its name has arrived.
+    pub fn device_name(&self, id: &str) -> String {
+        let name: Option<String> = self.journal.conn().query_row("SELECT name FROM devices WHERE id = ?1 AND name <> ''", [id], |r| r.get(0)).ok();
+        name.unwrap_or_else(|| format!("device {}", &id[..id.len().min(6)]))
+    }
+
+    /// What this device would tell the others about the conversation it has open.
+    pub fn remote_status_now(&self, now_ms: i64) -> RemoteStatus {
+        RemoteStatus {
+            conversation: self.session_id.clone(),
+            busy: self.is_busy(),
+            status: self.status(now_ms),
+            gate: self.gates.front().map(|g| RemoteGate { tool: g.tool.clone(), input: g.input.clone(), summary: g.summary.clone() }),
+            streaming: self.streaming.clone(),
+        }
+    }
+
+    /// The home device said how the open conversation is going. Its live reply and its waiting
+    /// approval are shown as this device's own would be.
+    pub fn remote_status(&mut self, status: RemoteStatus) -> bool {
+        if self.remote_home().is_none() || status.conversation != self.session_id || self.remote.as_ref() == Some(&status) {
+            return false;
+        }
+        self.streaming = status.streaming.clone();
+        self.gates.clear();
+        if let Some(gate) = &status.gate {
+            self.gates.push_back(PendingGate { request_id: REMOTE_GATE.into(), tool: gate.tool.clone(), input: gate.input.clone(), summary: gate.summary.clone() });
+        }
+        self.remote = Some(status);
+        true
+    }
+
+    /// The home device answered a message sent to it: taken, or not and why.
+    pub fn remote_said(&mut self, id: &str, refused: Option<&str>, now_ms: i64) {
+        let Some(at) = self.remote_sent.iter().position(|(sent, _, _)| sent == id) else { return };
+        match refused {
+            None => self.remote_sent[at].2 = true,
+            Some(why) => {
+                let (_, text, _) = self.remote_sent.remove(at);
+                self.say(Role::System, format!("Not sent: {why}\nYou wrote: {text}"), now_ms);
+            }
+        }
+    }
+
+    /// The open conversation changed in the store, because its home device wrote to it. Shows
+    /// it as it now stands, keeping lines said on this device only (built-in commands' answers).
+    pub fn refresh_remote(&mut self) -> bool {
+        if self.remote_home().is_none() {
+            return false;
+        }
+        let Some(stored) = crate::sessions::load(&self.journal, &self.session_id) else { return false };
+        let mut lines = stored.lines;
+        let known: std::collections::HashSet<&str> = lines.iter().map(|l| l.id.as_str()).collect();
+        let here: Vec<Line> = self.transcript.iter().filter(|l| !known.contains(l.id.as_str())).cloned().collect();
+        lines.extend(here);
+        lines.sort_by_key(|l| l.at);
+        // Messages the home device has taken are in the conversation now, or about to be.
+        self.remote_sent.retain(|(_, _, taken)| !taken);
+        self.session_updated_at = stored.updated_at;
+        self.space_id = stored.space_id;
+        let changed = lines != self.transcript;
+        self.transcript = lines;
+        changed
+    }
+
+    /// Makes the open conversation one that lives on another device: nothing in it yet, and
+    /// whatever is typed goes to that device's agent.
+    pub fn start_remote_session(&mut self, home: &str, now_ms: i64) {
+        self.start_new_session(now_ms);
+        self.home = Some(home.to_owned());
+    }
+
+    /// Starts a conversation another device asked this one to run, under the name it gave.
+    pub fn start_session_named(&mut self, id: &str, now_ms: i64) {
+        self.start_new_session(now_ms);
+        self.session_id = id.to_owned();
+    }
+
     pub fn mood(&self, now_ms: i64) -> Mood {
         if !self.gates.is_empty() {
             Mood::Alert
-        } else if self.is_busy() {
+        } else if self.is_busy() || self.remote_busy() {
             Mood::Thinking
         } else if now_ms < self.happy_until {
             Mood::Happy
@@ -691,6 +1014,14 @@ impl Session {
 
     /// A few words on what is happening, for the status line.
     pub fn status(&self, now_ms: i64) -> String {
+        if let Some(home) = self.remote_home() {
+            let name = self.device_name(&home).to_uppercase();
+            match &self.remote {
+                Some(remote) if remote.busy => return format!("{name}: {}", remote.status),
+                _ if !self.remote_sent.is_empty() => return format!("SENT TO {name}"),
+                _ => {}
+            }
+        }
         match (&self.activity, &self.pomodoro.phase) {
             (Activity::Asking, _) => "AWAITING APPROVAL".into(),
             (Activity::Working(what), _) => format!("RUNNING {}", what.to_uppercase()),
@@ -767,6 +1098,17 @@ impl Session {
         if parsed == Command::Empty {
             return effects;
         }
+        // "work on the login bug: it fails after an hour" has the shape of a job command, and so
+        // does "job description for a designer". Several words that name no space are a sentence
+        // for the agent; one unknown word is more likely a mistyped handle, and is answered as such.
+        let parsed = match parsed {
+            Command::Job(JobAction::Start { ref space, .. }) | Command::Job(JobAction::List(Some(ref space)))
+                if space.split_whitespace().count() > 1 && matches!(self.journal.find_space(space), Ok(None)) =>
+            {
+                Command::Ask(input.trim().to_owned())
+            }
+            other => other,
+        };
         self.spoken = false;
         // A request typed while the agent works waits its turn, if the user set things up that
         // way. It joins the conversation when it is sent, not before.
@@ -775,6 +1117,14 @@ impl Session {
                 self.queue.push_back(text.clone());
                 return effects;
             }
+        }
+        // A conversation at home on another device is continued there: its agent has the
+        // context, this device only shows it. Built-in commands still run here.
+        if let (Command::Ask(text), Some(home)) = (&parsed, self.remote_home()) {
+            let id = crate::sessions::new_line_id();
+            self.remote_sent.push((id.clone(), text.clone(), false));
+            effects.push(Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Say { id, text: text.clone(), fresh: self.remote_fresh() } });
+            return effects;
         }
         self.say(Role::User, input.trim(), now_ms);
         match parsed {
@@ -951,7 +1301,7 @@ impl Session {
                 }
             }
             Command::Sessions => {
-                let all = crate::sessions::summaries(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir());
+                let all = crate::sessions::summaries(&self.journal, &crate::paths::pi_agent_dir());
                 if all.is_empty() {
                     self.say(Role::Pet, "No previous sessions yet.", now_ms);
                 } else {
@@ -976,6 +1326,12 @@ impl Session {
                     effects.extend(outcome);
                 }
             }
+            Command::NewServerSession => match crate::mirror::note(&self.journal, "server").filter(|id| !id.is_empty()) {
+                Some(_) if self.is_busy() => self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then start a new session.", now_ms),
+                // What is typed next goes to the server's agent.
+                Some(home) => self.start_remote_session(&home, now_ms),
+                None => self.say(Role::Pet, "This device is not linked to a server yet. On the server run \"workmate serve\"; here, in a terminal, \"workmate link ssh://you@your-server\", then restart Workmate.", now_ms),
+            },
             Command::OpenSession(query) => {
                 // Restoring replaces the transcript, including the typed command; a failure keeps it.
                 effects.extend(self.open_session(&query, now_ms));
@@ -1030,6 +1386,8 @@ impl Session {
             },
             Command::Meeting(action) => effects.push(Effect::Meeting(action)),
             Command::Space(action) => effects.extend(self.space_command(action, now_ms)),
+            Command::Budget(action) => effects.extend(self.budget_command(action, now_ms)),
+            Command::Job(action) => effects.extend(self.job_command(action, now_ms)),
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
                     // Words typed while an approval waits are the answer to it: no, and here is why.
@@ -1064,6 +1422,10 @@ impl Session {
             self.say(Role::Pet, format!("{saved}. Set up the agent and I will write notes from the next one."), now_ms);
         } else if self.is_busy() {
             self.say(Role::Pet, format!("{saved}. I'm in the middle of something else; ask me for the notes when I'm done."), now_ms);
+        } else if let Some(refusal) = self.budget_refusal(now_ms) {
+            // The notes are a model call over the whole transcript, like any other request.
+            self.say(Role::Pet, format!("{saved}. I did not write notes: the budget is used up."), now_ms);
+            self.say(Role::System, refusal, now_ms);
         } else {
             self.say(Role::Pet, format!("{saved}. Writing the notes now."), now_ms);
             self.activity = Activity::Thinking;
@@ -1089,9 +1451,37 @@ impl Session {
         Vec::new()
     }
 
+    /// Why no new work may start right now, when the current space (or the hub) has used up a
+    /// cap, as a message that names the command that raises that cap.
+    fn budget_refusal(&self, now_ms: i64) -> Option<String> {
+        let space = self.current_space();
+        let status = budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs).ok()?;
+        let why = status.reason()?;
+        let who = space.as_ref().map(|s| s.name.as_str()).unwrap_or("Workmate");
+        let hint = status.raise_hint(space.as_ref()).unwrap_or_default();
+        Some(format!("{who}: {why}. Raise it with \"{hint}\"{}.", if space.is_some() { ", or switch space" } else { "" }))
+    }
+
+    /// Records what one model call cost under the current space (the Inbox in the hub), and
+    /// returns the budget status afterwards. Also used for a message that arrives after its
+    /// agent was replaced: the provider bills it either way.
+    pub fn meter(&mut self, usage: &budget::Usage, now_ms: i64) -> Option<(budget::BudgetStatus, Option<Space>)> {
+        if !(usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0) {
+            return None;
+        }
+        let space = self.current_space();
+        let _ = self.journal.record_usage(&space.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned()), Some(&self.session_id), usage, now_ms);
+        budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs).ok().map(|status| (status, space))
+    }
+
     /// Hands a request to the agent: a new turn when it is free, a steer of the one under way
     /// when it is not.
     fn ask(&mut self, text: String, now_ms: i64) -> Vec<Effect> {
+        // A space that has spent its cap does not start new work until the cap is raised.
+        if let Some(refusal) = self.budget_refusal(now_ms) {
+            self.say(Role::System, refusal, now_ms);
+            return Vec::new();
+        }
         self.log(Kind::Ask, &text, json!({}), now_ms);
         if self.activity == Activity::Idle {
             self.activity = Activity::Thinking;
@@ -1099,6 +1489,7 @@ impl Session {
             self.progress_anchor = self.transcript.len();
             self.progress_request = text.clone();
             self.turn_error = None;
+            self.over_budget = None;
         }
         vec![Effect::Prompt(text)]
     }
@@ -1107,6 +1498,9 @@ impl Session {
     /// queued stays queued for the user to send or drop.
     pub fn cancel(&mut self, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
+        if let Some(home) = self.remote_home() {
+            return if self.remote_busy() { vec![Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Stop }] } else { Vec::new() };
+        }
         if !self.is_busy() {
             return Vec::new();
         }
@@ -1120,6 +1514,13 @@ impl Session {
     /// starts a turn when nothing is running.
     pub fn send_queued(&mut self, index: usize, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
+        // Checked before the request leaves the queue, so one that cannot be sent is not lost.
+        if index < self.queue.len() {
+            if let Some(refusal) = self.budget_refusal(now_ms) {
+                self.say(Role::System, refusal, now_ms);
+                return Vec::new();
+            }
+        }
         let Some(text) = self.queue.remove(index) else { return Vec::new() };
         if self.agent != AgentStatus::Ready {
             self.queue.insert(index.min(self.queue.len()), text);
@@ -1219,6 +1620,14 @@ impl Session {
     /// command on the always-allow list.
     pub fn resolve_gate(&mut self, allow: bool, always: bool, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
+        // An approval waiting on another device is answered there. "Always" is that device's
+        // list to keep, so from here the answer is for this once.
+        if let Some(home) = self.remote_home() {
+            if self.gates.front().is_some_and(|g| g.request_id == REMOTE_GATE) {
+                self.gates.clear();
+                return vec![Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Gate { allow } }];
+            }
+        }
         let Some(gate) = self.gates.pop_front() else { return Vec::new() };
         let mut effects = Vec::new();
         if allow && always {
@@ -1255,6 +1664,19 @@ impl Session {
     /// Handles one event from the agent.
     pub fn on_agent(&mut self, event: PiEvent, now_ms: i64) -> Vec<Effect> {
         let mut effects = Vec::new();
+        // The budget ran out earlier in this turn and the agent wants to carry on: stop it here,
+        // before the next tool runs and the next message is paid for.
+        if matches!(event, PiEvent::ToolStart { .. } | PiEvent::Gate { .. }) {
+            if let Some(said) = self.over_budget.take() {
+                self.say(Role::System, said, now_ms);
+                effects.extend(self.deny_all_gates(now_ms));
+                if let PiEvent::Gate { request_id, .. } = event {
+                    effects.push(Effect::AnswerGate { request_id, allow: false });
+                }
+                effects.push(Effect::Abort);
+                return effects;
+            }
+        }
         match event {
             PiEvent::AgentStart => {
                 self.activity = Activity::Thinking;
@@ -1265,7 +1687,7 @@ impl Session {
                 self.streaming.clear();
             }
             PiEvent::TextDelta(delta) => self.streaming.push_str(&delta),
-            PiEvent::MessageEnd { text, error } => {
+            PiEvent::MessageEnd { text, error, usage } => {
                 self.streaming.clear();
                 let text = text.trim().to_owned();
                 if !text.is_empty() {
@@ -1278,6 +1700,14 @@ impl Session {
                 if let Some(error) = error {
                     self.say(Role::System, format!("The model request failed: {error}"), now_ms);
                     self.turn_error = Some(error);
+                }
+                if let Some((status, space)) = usage.as_ref().and_then(|usage| self.meter(usage, now_ms)) {
+                    // Not stopped here: this may be the final reply, with the work complete. The
+                    // turn is stopped when it next reaches for a tool (see the top of `on_agent`).
+                    self.over_budget = status.reason().map(|why| {
+                        let who = space.as_ref().map(|s| format!("Space {}", s.name)).unwrap_or_else(|| "Workmate".to_owned());
+                        format!("{who} has reached its budget: {why}. Stopping; raise it with \"{}\".", status.raise_hint(space.as_ref()).unwrap_or_default())
+                    });
                 }
             }
             PiEvent::ToolStart { tool, args, .. } => {
@@ -1339,7 +1769,13 @@ impl Session {
                 self.progress_request.clear();
                 self.activity = Activity::Idle;
                 self.streaming.clear();
-                let next = if aborted || error.is_some() || self.agent != AgentStatus::Ready { None } else { self.queue.pop_front() };
+                self.over_budget = None;
+                // With the budget used up the queue stays as it is: sending would only lose it.
+                let refusal = if aborted || error.is_some() || self.agent != AgentStatus::Ready || self.queue.is_empty() { None } else { self.budget_refusal(now_ms) };
+                let next = if aborted || error.is_some() || self.agent != AgentStatus::Ready || refusal.is_some() { None } else { self.queue.pop_front() };
+                if let Some(refusal) = refusal {
+                    self.say(Role::System, format!("{refusal} What is queued will wait."), now_ms);
+                }
                 if let Some(text) = next {
                     // The next request in the queue takes its turn.
                     self.say(Role::User, text.clone(), now_ms);
@@ -1393,6 +1829,7 @@ impl Session {
                 self.streaming.clear();
                 let code = code.map(|c| format!(" (exit code {c})")).unwrap_or_default();
                 self.turn_error = None;
+                self.over_budget = None;
                 self.agent = AgentStatus::Off(format!("The agent process stopped{code}. Press \"Restart agent\", or type \"restart agent\", to bring it back."));
                 effects.push(Effect::Attention { title: "The agent stopped".into(), body: "Open Workmate to restart it.".into() });
             }
@@ -1561,7 +1998,7 @@ impl Session {
 
     fn say_at(&mut self, index: usize, role: Role, text: String, steps: Vec<crate::progress::Step>, now_ms: i64) {
         let index = index.min(self.transcript.len());
-        self.transcript.insert(index, Line { role, text, at: now_ms, steps });
+        self.transcript.insert(index, Line { steps, ..Line::new(role, text, now_ms) });
         if self.transcript.len() > MAX_LINES {
             let extra = self.transcript.len() - MAX_LINES;
             self.transcript.drain(..extra);
@@ -1796,7 +2233,7 @@ mod tests {
         s.submit("explain everything", T0);
         s.on_agent(PiEvent::AgentStart, T0 + 1);
         let long = "This is a complete answer. ".repeat(60);
-        s.on_agent(PiEvent::MessageEnd { text: long.clone(), error: None }, T0 + 2);
+        s.on_agent(PiEvent::MessageEnd { text: long.clone(), error: None, usage: None }, T0 + 2);
         assert_eq!(s.transcript.last().unwrap().text, long.trim(), "a long reply is never cut short");
         assert!(s.transcript.last().unwrap().text.len() > 1000);
     }
@@ -1821,7 +2258,7 @@ mod tests {
         s.on_agent(PiEvent::TextDelta("Two ".into()), T0);
         s.on_agent(PiEvent::TextDelta("things.".into()), T0);
         assert_eq!(s.streaming, "Two things.");
-        let effects = s.on_agent(PiEvent::MessageEnd { text: "Two things.\n".into(), error: None }, T0 + 5);
+        let effects = s.on_agent(PiEvent::MessageEnd { text: "Two things.\n".into(), error: None, usage: None }, T0 + 5);
         assert_eq!(effects, vec![Effect::Speak("Two things.".into())]);
         assert_eq!(s.streaming, "");
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 6);
@@ -1867,10 +2304,10 @@ mod tests {
         s.agent = AgentStatus::Ready;
         let effects = s.submit_spoken("who should I call about the invoice?", T0);
         assert!(!effects.iter().any(|e| matches!(e, Effect::Speak(_))));
-        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "You called Tariro.".into(), error: None }, T0 + 5), vec![Effect::Speak("You called Tariro.".into())]);
+        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "You called Tariro.".into(), error: None, usage: None }, T0 + 5), vec![Effect::Speak("You called Tariro.".into())]);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 6);
         s.submit("and yesterday?", T0 + 7);
-        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "Nothing logged.".into(), error: None }, T0 + 9), vec![]);
+        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "Nothing logged.".into(), error: None, usage: None }, T0 + 9), vec![]);
     }
 
     #[test]
@@ -2019,7 +2456,7 @@ mod tests {
         s.submit("tidy the downloads folder", T0);
         s.on_agent(PiEvent::ToolStart { id: "t1".into(), tool: "bash".into(), args: json!({"command": "ls ~/Downloads"}) }, T0 + 100);
         s.on_agent(PiEvent::ToolEnd { id: "t1".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 200);
-        s.on_agent(PiEvent::MessageEnd { text: "Tidied: 14 files moved.\nNothing was deleted.".into(), error: None }, T0 + 300);
+        s.on_agent(PiEvent::MessageEnd { text: "Tidied: 14 files moved.\nNothing was deleted.".into(), error: None, usage: None }, T0 + 300);
         let effects = s.on_agent(PiEvent::Settled { aborted: false }, T0 + 400);
         assert!(effects.contains(&Effect::Attention { title: "Workmate is done".into(), body: "Tidied: 14 files moved.".into() }), "{effects:?}");
         let work = s.transcript.iter().find(|l| l.role == Role::Tool).unwrap();
@@ -2028,11 +2465,11 @@ mod tests {
         assert_eq!(&kept, work, "and the steps are saved with the conversation");
 
         s.submit("what is 2 + 2", T0 + 1_000);
-        s.on_agent(PiEvent::MessageEnd { text: "4.".into(), error: None }, T0 + 2_000);
+        s.on_agent(PiEvent::MessageEnd { text: "4.".into(), error: None, usage: None }, T0 + 2_000);
         assert_eq!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 2_100), vec![], "a quick answer is not a notification");
 
         s.submit("fetch the report", T0 + 3_000);
-        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()) }, T0 + 3_500);
+        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()), usage: None }, T0 + 3_500);
         assert_eq!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 3_600), vec![Effect::Attention { title: "Workmate hit a problem".into(), body: "429 rate limited".into() }]);
     }
 
@@ -2157,7 +2594,7 @@ mod tests {
         s.on_agent(PiEvent::ToolEnd { id: "t2".into(), tool: "read".into(), is_error: true, output: "missing file".into() }, T0 + 3_700);
         assert_eq!(s.transcript.len(), before, "tool ends do not add transcript lines either");
         assert_eq!(s.progress.live_line(), Some("Working · 1 command, 1 file lookup, 1 failed · 3s"));
-        s.on_agent(PiEvent::MessageEnd { text: "I fixed it.".into(), error: None }, T0 + 4_000);
+        s.on_agent(PiEvent::MessageEnd { text: "I fixed it.".into(), error: None, usage: None }, T0 + 4_000);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 4_100);
         assert_eq!(s.progress.live_line(), None);
         assert_eq!(s.activity, Activity::Idle);
@@ -2169,7 +2606,7 @@ mod tests {
         // A normal answer with no tools stays clean: no summary line.
         s.submit("hello", T0 + 10_000);
         s.on_agent(PiEvent::AgentStart, T0 + 10_100);
-        s.on_agent(PiEvent::MessageEnd { text: "Hi.".into(), error: None }, T0 + 10_200);
+        s.on_agent(PiEvent::MessageEnd { text: "Hi.".into(), error: None, usage: None }, T0 + 10_200);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 10_300);
         assert_eq!(s.transcript.iter().filter(|l| l.role == Role::Tool).count(), 1, "still only the earlier summary");
         assert_eq!(s.transcript.last().map(|l| l.text.as_str()), Some("Hi."));
@@ -2184,7 +2621,7 @@ mod tests {
                 s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: "bash".into(), args: json!({"command": format!("cargo test --step {i}")}) }, T0 + 200);
                 s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 300);
             }
-            s.on_agent(PiEvent::MessageEnd { text: "Fixed.".into(), error: None }, T0 + 400);
+            s.on_agent(PiEvent::MessageEnd { text: "Fixed.".into(), error: None, usage: None }, T0 + 400);
             s.on_agent(PiEvent::Settled { aborted: false }, T0 + 500)
         };
         let mut s = session();
@@ -2228,7 +2665,7 @@ mod tests {
         s.settings.model = "deepseek/chat".into();
         // An answer with no tool calls is conversation, not work.
         s.submit("what is two plus two?", T0);
-        s.on_agent(PiEvent::MessageEnd { text: "Four.".into(), error: None }, T0 + 10);
+        s.on_agent(PiEvent::MessageEnd { text: "Four.".into(), error: None, usage: None }, T0 + 10);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 20);
         assert!(worklog::recent(&s.journal, 10).is_empty());
 
@@ -2239,7 +2676,7 @@ mod tests {
                 s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: (*tool).into(), args: args.clone() }, at + 1_000);
                 s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: (*tool).into(), is_error: false, output: String::new() }, at + 2_000);
             }
-            s.on_agent(PiEvent::MessageEnd { text: "All done.".into(), error: None }, at + 3_000);
+            s.on_agent(PiEvent::MessageEnd { text: "All done.".into(), error: None, usage: None }, at + 3_000);
             s.on_agent(PiEvent::Settled { aborted }, at + 4_000)
         };
         let effects = turn(&mut s, "tidy the shop project", &[("ls", json!({"path": "shop"})), ("bash", json!({"command": "rm -rf shop/dist"}))], T0 + 1_000, false);
@@ -2260,7 +2697,7 @@ mod tests {
         s.submit("deploy it", T0 + 30_000);
         s.on_agent(PiEvent::ToolStart { id: "t".into(), tool: "bash".into(), args: json!({"command": "make deploy"}) }, T0 + 31_000);
         s.on_agent(PiEvent::ToolEnd { id: "t".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 32_000);
-        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()) }, T0 + 33_000);
+        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()), usage: None }, T0 + 33_000);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 34_000);
         let items = worklog::recent(&s.journal, 10);
         assert_eq!(items.iter().map(|i| i.work.nature()).collect::<Vec<_>>(), [Nature::Problems, Nature::Problems, Nature::Lookups, Nature::Changes]);
@@ -2319,7 +2756,7 @@ mod tests {
         // The sentence shows while the turn runs, and goes when it ends.
         assert!(s.summary_answered(target, Some("Preparing the export."), T0 + 900));
         assert_eq!(s.progress.live_note(), Some("Preparing the export."));
-        s.on_agent(PiEvent::MessageEnd { text: "Exported.".into(), error: None }, T0 + 30_000);
+        s.on_agent(PiEvent::MessageEnd { text: "Exported.".into(), error: None, usage: None }, T0 + 30_000);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 30_100);
         assert_eq!(s.progress.live_note(), None);
         assert!(!s.summary_answered(target, Some("Late."), T0 + 900), "a late answer does not touch the next turn");
@@ -2348,7 +2785,7 @@ mod tests {
         for i in 0..5 {
             s.note(format!("note during the turn {i}"), T0 + 400);
         }
-        s.on_agent(PiEvent::MessageEnd { text: "Tidied.".into(), error: None }, T0 + 500);
+        s.on_agent(PiEvent::MessageEnd { text: "Tidied.".into(), error: None, usage: None }, T0 + 500);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 600);
         assert_eq!(s.transcript.len(), MAX_LINES);
         let ask = s.transcript.iter().position(|l| l.role == Role::User && l.text == "tidy the repo").expect("the request is still there");
@@ -2610,6 +3047,130 @@ mod tests {
         // Show reports what is in force.
         let _ = s.submit("space info client-acme", T0 + 32);
         assert!(last(&s).contains("Tembo") && last(&s).contains("openrouter/savant") && last(&s).contains("Monthly budget: $80.00"), "{}", last(&s));
+    }
+
+    #[test]
+    fn budget_caps_meter_usage_and_block_work_until_raised() {
+        use crate::budget::Usage;
+        let mut s = session();
+        s.submit("space new Client Acme", T0);
+        s.submit("space use client-acme", T0 + 1);
+        s.submit("space set client-acme budget 1", T0 + 2);
+        let usage = |cost: f64| Usage { provider: "openrouter".into(), model: "savant".into(), input: 100, output: 50, cache_read: 0, cache_write: 0, cost_usd: cost };
+        // An assistant message reports what it cost; it lands in the current space.
+        s.activity = Activity::Thinking;
+        let _ = s.on_agent(PiEvent::MessageEnd { text: "Done.".into(), error: None, usage: Some(usage(0.60)) }, T0 + 3);
+        let dev_id = s.current_space().unwrap().id.clone();
+        assert_eq!(s.journal.usage_count(&dev_id).unwrap(), 1);
+        assert!((s.journal.spend_any(&[dev_id.clone()], 0, T0 + 100).unwrap() - 0.60).abs() < 1e-9);
+        // Still under the cap: work goes ahead.
+        s.activity = Activity::Idle;
+        assert_eq!(s.submit("keep going", T0 + 4), [Effect::Prompt("keep going".into())]);
+        // The next message crosses the cap. A final reply is left to finish; a turn that reaches
+        // for another tool is stopped there and told why, naming the cap that tripped.
+        s.activity = Activity::Thinking;
+        let effects = s.on_agent(PiEvent::MessageEnd { text: "More.".into(), error: None, usage: Some(usage(0.50)) }, T0 + 5);
+        assert!(!effects.contains(&Effect::Abort), "{effects:?}");
+        let effects = s.on_agent(PiEvent::Gate { request_id: "g1".into(), tool: "bash".into(), input: json!({"command": "make"}) }, T0 + 5);
+        assert_eq!(effects, [Effect::AnswerGate { request_id: "g1".into(), allow: false }, Effect::Abort]);
+        assert!(last(&s).contains("has reached its budget") && last(&s).contains("daily budget is reached ($1.10 of $1.00)") && last(&s).contains("space set client-acme budget <amount>"), "{}", last(&s));
+        // A request queued during that turn is not lost when the turn settles over budget.
+        s.settings.queue_while_busy = true;
+        s.queue.push_back("queued while busy".into());
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 5);
+        assert_eq!(s.queue.len(), 1, "the queue is kept");
+        assert!(last(&s).contains("What is queued will wait"), "{}", last(&s));
+        assert!(s.send_queued(0, T0 + 5).is_empty());
+        assert_eq!(s.queue.len(), 1, "sending by hand does not lose it either");
+        s.queue.clear();
+        // New requests are refused before any prompt is sent.
+        s.activity = Activity::Idle;
+        assert!(s.submit("one more thing", T0 + 6).is_empty());
+        assert!(last(&s).contains("Client Acme: the daily budget is reached") && last(&s).contains("space set client-acme budget <amount>"), "{}", last(&s));
+        // Meeting notes are a request like any other.
+        s.settings.meeting_notes = true;
+        assert!(s.meeting_ended("Standup", 15, "we talked", "/tmp/standup.md", T0 + 6).is_empty());
+        assert!(last(&s).contains("the daily budget is reached"), "{}", last(&s));
+        // The monthly cap names its own command, and the global one when the space has none.
+        s.submit("space set client-acme budget inherit", T0 + 6);
+        s.submit("budget set monthly 1", T0 + 6);
+        assert!(s.submit("and another", T0 + 6).is_empty());
+        assert!(last(&s).contains("the monthly budget is reached") && last(&s).contains("\"budget set monthly <amount>\""), "{}", last(&s));
+        s.submit("budget set monthly off", T0 + 6);
+        s.submit("space set client-acme budget 1", T0 + 6);
+        // Raising the cap lets work resume.
+        let _ = s.submit("space set client-acme budget inherit", T0 + 7);
+        assert_eq!(s.submit("budget set daily 2", T0 + 8), [Effect::SaveSettings]);
+        assert_eq!(s.submit("go on", T0 + 9), [Effect::Prompt("go on".into())]);
+        // The budget command reports every scope and one on request.
+        s.submit("budget", T0 + 10);
+        assert!(last(&s).contains("Client Acme: today $1.10 of $2.00"), "{}", last(&s));
+        s.submit("budget client-acme", T0 + 11);
+        assert!(last(&s).contains("Client Acme: today $1.10 of $2.00"), "{}", last(&s));
+        assert_eq!(s.submit("budget set daily off", T0 + 12), [Effect::SaveSettings]);
+        assert_eq!(s.settings.daily_budget_usd, None);
+    }
+
+    #[test]
+    fn background_jobs_queue_list_stop_and_respect_budgets() {
+        let mut s = session();
+        s.submit("space new Workmate Dev", T0);
+        s.submit("space new Life", T0 + 1);
+        // Queueing while a conversation is busy is allowed: it runs independently.
+        s.activity = Activity::Thinking;
+        assert_eq!(s.submit("work in workmate-dev: fix the failing gate test", T0 + 2), []);
+        assert!(last(&s).contains("Queued in Workmate Dev: fix the failing gate test"), "{}", last(&s));
+        let jobs = s.journal.jobs(None, true).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "queued");
+        assert_eq!(jobs[0].space_id, s.journal.find_space("workmate-dev").unwrap().unwrap().id);
+        assert_eq!(s.journal.active_jobs().unwrap(), 1);
+        let _ = s.submit("work Life: book the flights", T0 + 3);
+        // Listing shows every job with its space and status; a space name filters.
+        let _ = s.submit("jobs", T0 + 4);
+        assert!(last(&s).contains("queued · Workmate Dev: fix the failing gate test") && last(&s).contains("queued · Life: book the flights"), "{}", last(&s));
+        let _ = s.submit("jobs life", T0 + 5);
+        assert!(last(&s).contains("book the flights") && !last(&s).contains("failing gate"), "{}", last(&s));
+        // Stopping by the id the list shows asks the app to cancel that job's agent. Jobs queued
+        // close together share the start of their full ids (the time), so that start stops none.
+        let newest = s.journal.jobs(None, false).unwrap()[0].clone();
+        let _ = s.submit("jobs", T0 + 6);
+        assert!(last(&s).contains(newest.short_id()), "{}", last(&s));
+        assert!(s.submit(&format!("jobs stop {}", &newest.id[..6]), T0 + 6).is_empty());
+        assert!(last(&s).contains("fits 2 running jobs"), "{}", last(&s));
+        let effects = s.submit(&format!("jobs stop {}", newest.short_id()), T0 + 6);
+        assert_eq!(effects, [Effect::CancelJob(newest.id.clone())], "{effects:?}");
+        // A finished job is not stopped again, and does not hide a running one.
+        s.journal.cancel_job(&newest.id, "Stopped by the user.", T0 + 6).unwrap();
+        assert!(s.submit(&format!("jobs stop {}", newest.short_id()), T0 + 6).is_empty());
+        assert!(last(&s).contains("is already cancelled"), "{}", last(&s));
+        let effects = s.submit(&format!("jobs stop {}", &newest.id[..6]), T0 + 6);
+        assert_eq!(effects, [Effect::CancelJob(jobs[0].id.clone())], "the one job still open");
+        // The whole task is kept, however long; only the title is cut for lists.
+        let long = format!("fix the failing gate test in crates/core, then open a PR and post the link in the journal {}", "x".repeat(40));
+        s.submit(&format!("work in life: {long}"), T0 + 6);
+        let queued = s.journal.jobs(None, false).unwrap()[0].clone();
+        assert_eq!((queued.prompt.as_str(), queued.title.chars().count()), (long.as_str(), 64));
+        // Sentences that only look like job commands go to the agent.
+        s.activity = Activity::Idle;
+        for sentence in ["work on the login bug: the token refresh fails after 1h", "job description for a senior designer"] {
+            assert_eq!(s.submit(sentence, T0 + 6), [Effect::Prompt(sentence.into())], "{sentence}");
+            s.activity = Activity::Idle;
+        }
+        // Archiving a space stops the jobs still open in it.
+        let effects = s.submit("space archive life", T0 + 6);
+        assert_eq!(effects, [Effect::CancelJob(queued.id.clone())]);
+        assert!(last(&s).contains("Stopped 1 background job(s)"), "{}", last(&s));
+        s.activity = Activity::Thinking;
+        // A task for a missing space is refused, not queued.
+        let _ = s.submit("work in nowhere: do a thing", T0 + 7);
+        assert!(last(&s).contains("No space called \"nowhere\""), "{}", last(&s));
+        // A space that has spent its cap does not take new background work.
+        s.submit("space set workmate-dev budget 0", T0 + 8);
+        s.journal.record_usage(&jobs[0].space_id, None, &crate::budget::Usage { cost_usd: 0.01, ..Default::default() }, T0 + 9).unwrap();
+        let _ = s.submit("work in workmate-dev: another task", T0 + 10);
+        assert!(last(&s).contains("the daily budget is reached") && last(&s).contains("space set workmate-dev budget"), "{}", last(&s));
+        assert_eq!(s.journal.jobs(None, true).unwrap().len(), 3, "nothing new was queued");
     }
 
 }
