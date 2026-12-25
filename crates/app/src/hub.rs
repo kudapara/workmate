@@ -31,6 +31,22 @@ struct Surfaces {
     companion: Option<OverlayHandle<Ui>>,
 }
 
+/// Whether an agent is a background job or was delegated, however indirectly, by one.
+fn under_job(children: &[Arc<Agent>], agent: &Arc<Agent>) -> bool {
+    let mut at = agent.clone();
+    // Delegation depth is small and bounded; the limit only guards against a malformed chain.
+    for _ in 0..64 {
+        if at.job_id.is_some() {
+            return true;
+        }
+        match children.iter().find(|c| c.id == at.parent_id) {
+            Some(parent) => at = parent.clone(),
+            None => return false,
+        }
+    }
+    false
+}
+
 /// One delegated worker agent: its own conversation, Pi process, approvals and progress.
 pub struct Agent {
     pub id: String,
@@ -687,7 +703,11 @@ impl Hub {
                     // Cancelling the main agent cancels the workers it is waiting on: otherwise
                     // they would carry on, and keep asking for approvals, with nobody to report to.
                     // Background space jobs are independent of this conversation and keep going.
-                    let running: Vec<String> = lock(&self.children).iter().filter(|c| !c.is_finished() && c.job_id.is_none()).map(|c| c.id.clone()).collect();
+                    // So do the workers a job delegated to: they report to the job, not to this turn.
+                    let running: Vec<String> = {
+                        let children = lock(&self.children);
+                        children.iter().filter(|c| !c.is_finished() && !under_job(&children, c)).map(|c| c.id.clone()).collect()
+                    };
                     for id in running {
                         self.stop_agent(&id);
                     }
@@ -988,6 +1008,22 @@ impl Hub {
         self.nudge();
     }
 
+    /// Shuts down the process of an agent that was stopped while it was still starting. Stopping
+    /// marks it finished before its Pi is stored, so nothing else would ever shut that Pi down:
+    /// it would keep working and spending, with its events ignored.
+    fn reap_if_finished(&self, child: &Arc<Agent>) {
+        if child.is_finished() {
+            if let Some(pi) = lock(&child.pi).take() {
+                std::thread::spawn(move || pi.shutdown());
+            }
+        }
+    }
+
+    /// How many background jobs are running now.
+    fn running_jobs(&self) -> usize {
+        lock(&self.children).iter().filter(|c| !c.is_finished() && c.job_id.is_some()).count()
+    }
+
     /// Why the space with this id (the hub, when it is empty) may not start or continue work:
     /// the cap that is used up, judged against the shared ledger. `None` when there is room.
     fn budget_reason(&self, space_id: &str, now: i64) -> Option<String> {
@@ -1012,8 +1048,13 @@ impl Hub {
             }
         }
         let (settings, resolved) = self.effective_settings(Some(&space_id));
-        let space = self.session().journal.space(&space_id).ok().flatten();
-        let space_name = space.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Inbox".to_owned());
+        // A space archived after the job was queued: its settings no longer resolve, so running
+        // the job would quietly use the hub's key, model and folder under the space's name.
+        let Some(space) = self.session().journal.space(&space_id).ok().flatten().filter(|s| s.deleted_at.is_none()) else {
+            let _ = self.session().journal.finish_job(&job.id, "failed", "", "The job's space was archived before it started.", "", None, now);
+            return;
+        };
+        let space_name = space.name.clone();
         if let Some(why) = self.budget_reason(&space_id, now) {
             let err = format!("Budget reached: {why}. Raise the cap before starting more work.");
             let _ = self.session().journal.finish_job(&job.id, "failed", "", &err, "", None, now);
@@ -1036,7 +1077,8 @@ impl Hub {
         let role = format!("Space · {space_name}");
         child_session.role = role.clone();
         let context = format!("Space: {space_name}\nSpace brief: {}\n\nYou are the background agent for this space. Work on the task and report back; the user is not watching this conversation.", resolved.brief.trim());
-        let prompt = delegation::worker_prompt(&role, &job.title, &context);
+        // The whole task: the title is only its first 64 characters, for lists and labels.
+        let prompt = delegation::worker_prompt(&role, &job.prompt, &context);
         child_session.begin_delegation(prompt.clone(), now);
         let child_id = child_session.session_id.clone();
         let config = match self.child_config(&child_settings, &resolved, Some(&space_id), cwd, &child_id, 0) {
@@ -1076,10 +1118,12 @@ impl Hub {
                     Ok(()) => {
                         *lock(&child.pi) = Some(pi);
                         lock(&child.session).agent = AgentStatus::Ready;
+                        self.reap_if_finished(&child);
                     }
                     Err(e) => {
                         *lock(&child.pi) = Some(pi);
                         self.complete_agent(&child, "failed", "", &format!("Could not send the job to its agent: {e}"), "");
+                        self.reap_if_finished(&child);
                     }
                 }
             }
@@ -1114,7 +1158,8 @@ impl Hub {
             return;
         }
         let max_children = settings.max_children.max(1) as usize;
-        let active = lock(&self.children).iter().filter(|c| !c.is_finished()).count();
+        // Background jobs have their own limit (see the clock loop) and do not use up this one.
+        let active = lock(&self.children).iter().filter(|c| !c.is_finished() && c.job_id.is_none()).count();
         if active >= max_children {
             self.fail_delegation(&d, &format!("Too many worker agents are running right now (limit {max_children}). Wait for one to finish."));
             return;
@@ -1198,10 +1243,12 @@ impl Hub {
                     Ok(()) => {
                         *lock(&child.pi) = Some(pi);
                         lock(&child.session).agent = AgentStatus::Ready;
+                        self.reap_if_finished(&child);
                     }
                     Err(e) => {
                         *lock(&child.pi) = Some(pi);
                         self.complete_agent(&child, "failed", "", &format!("Could not send the task to the worker: {e}"), "");
+                        self.reap_if_finished(&child);
                         return;
                     }
                 }
@@ -1493,7 +1540,9 @@ impl Hub {
         };
         {
             let mut primary = self.session();
-            if child.parent_id == primary_id {
+            // A job belongs to no one conversation: its outcome is told in whichever is open
+            // now, which need not be the one it was queued from.
+            if child.parent_id == primary_id || child.job_id.is_some() {
                 primary.transcript.push(Line::new(Role::Tool, note.clone(), now));
             }
         }
@@ -1524,7 +1573,7 @@ impl Hub {
             let title = if status == "done" { "Background job finished" } else { "Background job stopped" };
             notify(title, &format!("{}: {}", child.role, child.goal));
         }
-        if child.parent_id == primary_id {
+        if child.parent_id == primary_id || child.job_id.is_some() {
             self.save_session();
         }
         self.nudge();
@@ -1604,7 +1653,12 @@ impl Hub {
                         let session = hub.session();
                         session.journal.requested_jobs().unwrap_or_default()
                     };
+                    // No more at once than workers may run; the rest stay queued for a later tick.
+                    let most = hub.session().settings.max_children.max(1) as usize;
                     for job in jobs {
+                        if hub.running_jobs() >= most {
+                            break;
+                        }
                         hub.dispatch_job(job);
                         redraw = true;
                     }

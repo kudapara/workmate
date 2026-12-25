@@ -117,6 +117,20 @@ pub struct Job {
     pub updated_at: i64,
 }
 
+impl Job {
+    /// The short id shown in lists and typed to stop a job. It comes from the random part of
+    /// the id: the leading digits are the creation time, which jobs queued together share.
+    pub fn short_id(&self) -> &str {
+        let start = 12.min(self.id.len());
+        &self.id[start..(start + 8).min(self.id.len())]
+    }
+
+    /// Whether the job is still queued, running or interrupted, and so can be stopped.
+    pub fn is_open(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running" | "interrupted")
+    }
+}
+
 #[derive(Debug)]
 pub struct JournalError(pub String);
 

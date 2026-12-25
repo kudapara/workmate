@@ -248,7 +248,7 @@ pub fn parse(input: &str) -> Command {
             match sub.as_str() {
                 "" | "list" | "ls" => Command::Job(JobAction::List(None)),
                 "stop" | "cancel" | "kill" if !rest.is_empty() => Command::Job(JobAction::Stop(rest.to_owned())),
-                _ if sub == "stop" || sub == "cancel" => Command::Ask(input.to_owned()),
+                _ if sub == "stop" || sub == "cancel" || sub == "kill" => Command::Ask(input.to_owned()),
                 _ => Command::Job(JobAction::List(Some(tail.to_owned()))),
             }
         }
@@ -535,6 +535,7 @@ mod tests {
         assert!(matches!(parse("work on the spaces PR"), Command::Ask(_)));
         assert!(matches!(parse("work in dev:"), Command::Ask(_)));
         assert!(matches!(parse("jobs stop"), Command::Ask(_)));
+        assert!(matches!(parse("jobs kill"), Command::Ask(_)));
     }
 
 }
