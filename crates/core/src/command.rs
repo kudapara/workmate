@@ -45,6 +45,8 @@ pub enum Command {
     Meeting(MeetingAction),
     /// Manage spaces: list, create, enter, leave, brief, configure, archive or show one.
     Space(SpaceAction),
+    /// Show or set spend caps: `budget`, `budget <space>`, `budget set daily|monthly <amount|off>`.
+    Budget(BudgetAction),
     /// Free-form request for the agent.
     Ask(String),
     Empty,
@@ -63,6 +65,16 @@ pub enum SpaceAction {
     Set { name: String, key: String, value: String },
     Archive(String),
     Show(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BudgetAction {
+    /// Every space and the hub, with spend and caps.
+    List,
+    /// One space by name or handle, or the hub.
+    Show(String),
+    /// Set (or clear, with `None`) the global daily or monthly cap in USD.
+    Set { monthly: bool, amount: Option<f64> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +231,34 @@ pub fn parse(input: &str) -> Command {
                 _ => Command::Ask(input.to_owned()),
             }
         }
+        // Only these forms, so a request that starts with "budget" or "spend" reaches the agent.
+        "spend" if tail.is_empty() => Command::Budget(BudgetAction::List),
+        "budget" | "budgets" => {
+            let (sub, rest) = head_tail(tail);
+            match sub.as_str() {
+                "" | "list" | "status" if rest.is_empty() => Command::Budget(BudgetAction::List),
+                "set" if !rest.is_empty() => {
+                    let (period, amount) = head_tail(rest);
+                    let monthly = match period.as_str() {
+                        "daily" | "day" | "today" => false,
+                        "monthly" | "month" => true,
+                        _ => return Command::Ask(input.to_owned()),
+                    };
+                    let amount = if matches!(amount.to_lowercase().as_str(), "off" | "none" | "clear" | "inherit" | "unlimited") {
+                        Some(None)
+                    } else {
+                        match amount.trim().trim_start_matches('$').parse::<f64>() {
+                            Ok(v) if v >= 0.0 => Some(Some(v)),
+                            _ => return Command::Ask(input.to_owned()),
+                        }
+                    };
+                    Command::Budget(BudgetAction::Set { monthly, amount: amount.flatten() })
+                }
+                // One word is a space's handle (or "hub"); anything longer is a sentence.
+                _ if rest.is_empty() && sub != "set" => Command::Budget(BudgetAction::Show(tail.to_owned())),
+                _ => Command::Ask(input.to_owned()),
+            }
+        }
         "open" | "resume" | "continue" if matches!(head_tail(tail).0.as_str(), "session" | "conversation" | "chat") && !head_tail(tail).1.is_empty() => Command::OpenSession(head_tail(tail).1.to_owned()),
         "session" if !tail.is_empty() && !tail.contains(char::is_whitespace) => Command::OpenSession(tail.to_owned()),
         // Only these forms, so a question that starts with "meeting" still reaches the agent.
@@ -262,6 +302,8 @@ pub const SUGGESTIONS: &[Suggestion] = &[
     Suggestion { fill: "space new ", shape: "space new <name> [for <purpose>]", what: "Create a space" },
     Suggestion { fill: "space use ", shape: "space use <name>", what: "Enter a space (several can be active)" },
     Suggestion { fill: "space off ", shape: "space off <name>", what: "Leave a space" },
+    Suggestion { fill: "budget", shape: "budget", what: "Spend and caps for every space" },
+    Suggestion { fill: "budget set daily 5", shape: "budget set daily <amount|off>", what: "Set the global daily spend cap" },
     Suggestion { fill: "sessions", shape: "sessions", what: "List previous conversations" },
     Suggestion { fill: "new session", shape: "new session", what: "Start a fresh conversation" },
     Suggestion { fill: "open session ", shape: "open session <number>", what: "Continue a previous conversation" },
@@ -291,6 +333,7 @@ note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
 skills · skill add <folder|name|GitHub URL> · skill remove <name> (Agent Skills the agent loads when useful)\n\
+budget · budget <space> · budget set daily <amount|off> · budget set monthly <amount|off> (spend and caps per space and in the hub)\n\
 spaces · space new <name> [for <purpose>] · space use <name> · space off [name] · space brief <name>: <text> · space set <name> <key> <value> · space archive <name> (spaces keep their own journal, persona and settings; several can be active at once)\n\
 sessions · open session <number> · new session (previous conversations are saved)\n\
 meeting · meeting start <title> · meeting status · meeting stop · meetings (I listen to a call and write down what is said; meetings lists what the calendar holds next)\n\
@@ -431,6 +474,22 @@ mod tests {
         assert!(matches!(parse("space is tight this week"), Command::Ask(_)));
         assert!(matches!(parse("space new"), Command::Ask(_)));
         assert!(matches!(parse("space set dev"), Command::Ask(_)));
+    }
+
+    #[test]
+    fn budget_commands_parse() {
+        assert_eq!(parse("budget"), Command::Budget(BudgetAction::List));
+        assert_eq!(parse("budgets"), Command::Budget(BudgetAction::List));
+        assert_eq!(parse("budget workmate-dev"), Command::Budget(BudgetAction::Show("workmate-dev".into())));
+        assert_eq!(parse("budget set daily 5"), Command::Budget(BudgetAction::Set { monthly: false, amount: Some(5.0) }));
+        assert_eq!(parse("budget set monthly $80.50"), Command::Budget(BudgetAction::Set { monthly: true, amount: Some(80.5) }));
+        assert_eq!(parse("budget set daily off"), Command::Budget(BudgetAction::Set { monthly: false, amount: None }));
+        assert!(matches!(parse("budget set weekly 5"), Command::Ask(_)));
+        assert!(matches!(parse("budget set daily lots"), Command::Ask(_)));
+        assert_eq!(parse("spend"), Command::Budget(BudgetAction::List));
+        for sentence in ["budget my time this week", "spend 20 minutes reviewing the auth PR", "budget set", "spend less"] {
+            assert_eq!(parse(sentence), Command::Ask(sentence.into()), "{sentence}");
+        }
     }
 
 }

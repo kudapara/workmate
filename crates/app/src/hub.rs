@@ -39,6 +39,8 @@ pub struct Agent {
     pub role: String,
     pub goal: String,
     pub delegation_id: String,
+    /// The space the delegation was requested in; usage and budget count against it.
+    pub space_id: String,
     pub worktree: Option<PathBuf>,
     session: Mutex<Session>,
     pi: Mutex<Option<Arc<Pi>>>,
@@ -46,6 +48,9 @@ pub struct Agent {
     outcome: Mutex<Option<Result<(), String>>>,
     /// The last model error reported by the worker's Pi, if any.
     model_error: Mutex<Option<String>>,
+    /// Set when a message of this worker crossed its space's budget: it is stopped if it goes on
+    /// to use another tool, and left to finish if that message was its report.
+    over_budget: Mutex<Option<String>>,
     finished: AtomicBool,
 }
 
@@ -946,6 +951,11 @@ impl Hub {
 
     fn on_agent(self: &Arc<Self>, generation: u64, event: PiEvent) {
         if generation != self.generation.load(Ordering::SeqCst) {
+            // The agent was replaced while this message was in flight. It is billed all the
+            // same, so it still goes in the ledger; nothing else of it is used.
+            if let PiEvent::MessageEnd { usage: Some(usage), .. } = &event {
+                self.session().meter(usage, now_ms());
+            }
             return;
         }
         if let PiEvent::Diagnostic(line) = &event {
@@ -958,6 +968,14 @@ impl Hub {
             self.save_session();
         }
         self.nudge();
+    }
+
+    /// Why the space with this id (the hub, when it is empty) may not start or continue work:
+    /// the cap that is used up, judged against the shared ledger. `None` when there is room.
+    fn budget_reason(&self, space_id: &str, now: i64) -> Option<String> {
+        let s = self.session();
+        let space = Some(space_id).filter(|id| !id.is_empty()).and_then(|id| s.journal.space(id).ok().flatten()).filter(|x| x.deleted_at.is_none());
+        workmate_core::budget::status(&s.journal, &s.settings, space.as_ref(), now, utc_offset_secs()).ok()?.reason()
     }
 
     /// Starts a worker agent for a delegation request left in the journal by an MCP tool.
@@ -977,6 +995,10 @@ impl Hub {
         // An empty id is a delegation from the hub; the Inbox is a space like any other.
         let space_id = Some(d.space_id.clone()).filter(|id| !id.is_empty());
         let (settings, resolved) = self.effective_settings(space_id.as_deref());
+        if let Some(why) = self.budget_reason(&d.space_id, now) {
+            self.fail_delegation(&d, &format!("Budget reached: {why}. Raise the cap before starting more work."));
+            return;
+        }
         let max_depth = settings.max_depth.max(1);
         if depth > max_depth {
             self.fail_delegation(&d, &format!("Delegation depth limit reached (depth {depth}, limit {max_depth})."));
@@ -997,6 +1019,10 @@ impl Hub {
             }
         }
         let mut child_settings = settings.clone();
+        // A worker's own session has no space and an empty ledger, so it cannot judge a budget.
+        // The hub does, against the shared ledger and the delegation's space (`on_child_agent`).
+        child_settings.daily_budget_usd = None;
+        child_settings.monthly_budget_usd = None;
         // Workers never speak aloud and never ask the summary model; they report once at the end.
         child_settings.speak = false;
         child_settings.summary_model = "off".to_owned();
@@ -1033,12 +1059,14 @@ impl Hub {
             role: d.role.clone(),
             goal: d.goal.clone(),
             delegation_id: d.id.clone(),
+            space_id: d.space_id.clone(),
             worktree: d.worktree.as_deref().filter(|w| *w != "requested").map(PathBuf::from),
             session: Mutex::new(child_session),
             pi: Mutex::new(None),
             generation: AtomicU64::new(0),
             outcome: Mutex::new(None),
             model_error: Mutex::new(None),
+            over_budget: Mutex::new(None),
             finished: AtomicBool::new(false),
         });
         let generation = child.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1196,13 +1224,43 @@ impl Hub {
     }
 
     fn on_child_agent(self: &Arc<Self>, child: Arc<Agent>, generation: u64, event: PiEvent) {
+        let now = now_ms();
+        // A worker's own journal is in memory, so its spend is written to the shared journal here,
+        // under the space the delegation was requested in. This comes before anything else: a
+        // message that was in flight when the worker was stopped is billed all the same.
+        let metered = match &event {
+            PiEvent::MessageEnd { usage: Some(usage), .. } if usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0 => {
+                let _ = self.session().journal.record_usage(&child.space_id, Some(&child.id), usage, now);
+                true
+            }
+            _ => false,
+        };
         if generation != child.generation.load(Ordering::SeqCst) || child.is_finished() {
             return;
         }
         if let PiEvent::Diagnostic(line) = &event {
             eprintln!("pi (subagent {}): {line}", child.goal);
         }
-        let now = now_ms();
+        if metered {
+            *lock(&child.over_budget) = self.budget_reason(&child.space_id, now);
+        }
+        // Over budget and reaching for another tool: stop here. A worker whose last message was
+        // its report settles as done instead.
+        if matches!(event, PiEvent::ToolStart { .. } | PiEvent::Gate { .. }) {
+            if let Some(why) = lock(&child.over_budget).take() {
+                let (reply, receipt) = {
+                    let session = lock(&child.session);
+                    let reply = session.transcript.iter().rev().find(|l| l.role == Role::Pet).map(|l| l.text.clone()).unwrap_or_default();
+                    let summary_line = session.transcript.iter().rev().find(|l| l.role == Role::Tool).map(|l| l.text.clone());
+                    (reply, delegation::receipt(session.progress.steps(), summary_line.as_deref()))
+                };
+                if let Some(pi) = lock(&child.pi).clone() {
+                    pi.abort().ok();
+                }
+                self.complete_agent(&child, "failed", &reply, &format!("Budget reached: {why}. Raise the cap before starting more work."), &receipt);
+                return;
+            }
+        }
         let fail_reason = match &event {
             PiEvent::CommandFailed { command, error } if command == "prompt" => Some(format!("The worker rejected the task: {error}")),
             PiEvent::Exited(code) => Some(format!(

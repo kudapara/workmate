@@ -1876,7 +1876,7 @@ pub fn demo(ui: &mut Ui) {
     s.submit("todo: review the auth pull request", now - 1_500_000);
     s.submit("pomodoro 25 on the auth bug", now - 9 * 60_000);
     s.submit("what is still open from this morning?", now - 20_000);
-    s.on_agent(workmate_core::pi::PiEvent::MessageEnd { text: "Two things are open: replying to Tariro about the invoice, and reviewing the auth pull request. Your staging key also rotates on Friday.".into(), error: None }, now - 15_000);
+    s.on_agent(workmate_core::pi::PiEvent::MessageEnd { text: "Two things are open: replying to Tariro about the invoice, and reviewing the auth pull request. Your staging key also rotates on Friday.".into(), error: None, usage: None }, now - 15_000);
     s.on_agent(workmate_core::pi::PiEvent::Settled { aborted: false }, now - 15_000);
 }
 
@@ -1900,7 +1900,7 @@ pub fn demo_long_reply(ui: &mut Ui) {
     let reply = (1..=40).map(|i| format!("{i}. This is point number {i} of a long answer, written out at enough length that it wraps onto a second line in the narrow panel beside the pet.")).collect::<Vec<_>>().join("\n");
     for i in 0..66 {
         s.submit(&format!("explain everything, part {i}"), now - 9_000 + i);
-        s.on_agent(workmate_core::pi::PiEvent::MessageEnd { text: reply.clone(), error: None }, now - 8_999 + i);
+        s.on_agent(workmate_core::pi::PiEvent::MessageEnd { text: reply.clone(), error: None, usage: None }, now - 8_999 + i);
         s.on_agent(workmate_core::pi::PiEvent::Settled { aborted: false }, now - 8_999 + i);
     }
 }
@@ -1927,7 +1927,7 @@ pub fn demo_work(ui: &mut Ui) {
         s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: tool.into(), args }, now - 50_000);
         s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: tool.into(), is_error: error.is_some(), output: error.unwrap_or_default().into() }, now - 49_000);
     }
-    s.on_agent(PiEvent::MessageEnd { text: "The `dist` folder is gone and 412 MB is free.\n\n- `dist`: removed\n- `.cache`: one lock file would not delete\n\nTo finish it by hand:\n```\nsudo rm -rf ~/code/shop/.cache\n```".into(), error: None }, now - 40_000);
+    s.on_agent(PiEvent::MessageEnd { text: "The `dist` folder is gone and 412 MB is free.\n\n- `dist`: removed\n- `.cache`: one lock file would not delete\n\nTo finish it by hand:\n```\nsudo rm -rf ~/code/shop/.cache\n```".into(), error: None, usage: None }, now - 40_000);
     s.on_agent(PiEvent::Settled { aborted: false }, now - 40_000);
     let work = s.transcript.iter().find(|l| !l.steps.is_empty()).map(|l| l.at);
     s.submit("which other projects have a dist folder?", now - 5_000);
@@ -1996,8 +1996,7 @@ pub fn demo_meeting_notes(ui: &mut Ui) {
     s.on_agent(
         workmate_core::pi::PiEvent::MessageEnd {
             text: "Summary: the importer ships on Friday behind a flag, and the launch moves to the second week of January so the migration can be rehearsed first.\n\nDecisions\n• Ship the importer on Friday, switched off by default.\n• Move the launch to 12 January.\n\nYour action items\n• Send Tariro the launch checklist by Wednesday.\n\nOther people's\n• Tariro: write the migration plan by Wednesday.\n• Farai: confirm the staging freeze with the platform team.\n\nOpen questions\n• Who signs off the pricing page?".into(),
-            error: None,
-        },
+            error: None, usage: None},
         now - 5_000,
     );
     s.on_agent(workmate_core::pi::PiEvent::Settled { aborted: false }, now - 5_000);

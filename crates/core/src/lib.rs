@@ -10,9 +10,11 @@
 //! - [`mcp`]: a small MCP server exposing the journal to the agent.
 //! - [`meeting`]: listening to a call: noticing it, cutting it into utterances, the transcript.
 //! - [`spaces`]: project-scoped slices of Workmate that inherit from the global settings.
+//! - [`budget`]: token/cost metering and per-space budget caps.
 //! - [`settings`] and [`paths`]: where things live on each platform.
 
 pub mod approval;
+pub mod budget;
 pub mod command;
 pub mod decisions;
 pub mod delegation;
