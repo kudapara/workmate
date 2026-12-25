@@ -30,8 +30,12 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   provider, key, budget, monthly-budget, cwd, computer-use, tools, skills, always-allow, totem,
   pet-name, color, greeting, purpose), `space info <name>`, `space archive <name>`. Several spaces
   can be active at once: reads cover every active space and journal writes go to the most recently
-  entered one. The agent process is told which space it runs in (`WORKMATE_SPACE`), and its journal
-  tools act inside that space; workers inherit their parent's space. Entries and spaces carry
+  entered one. The agent process is told which space it runs in (`WORKMATE_SPACE`): its journal
+  tools read every active space and write to that one, and the space's brief is added to its
+  instructions. A `tools` allowlist is enforced for Workmate's own tools and the computer-use tools
+  (the rest are neither offered nor callable); a `skills` allowlist is an instruction to the agent,
+  not a hard limit. A space's `always-allow` list and folder replace the global ones for approvals
+  while it is current. Workers inherit their parent's space. Entries and spaces carry
   sync-friendly ids, versions and tombstones, and existing journals migrate into the Inbox space on
   first open.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions

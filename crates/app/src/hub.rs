@@ -635,7 +635,7 @@ impl Hub {
             let mut session = self.session();
             let before = session.settings.clone();
             change(&mut session.settings);
-            session.policy.always_allow = session.settings.always_allow.clone();
+            session.policy.always_allow = session.resolved().always_allow;
             let s = &session.settings;
             (
                 s.provider.as_str(), s.model.as_str(), s.pet.as_str(), s.pi_path.as_str(), s.agent_cwd.as_str(), s.computer_use,
@@ -795,7 +795,19 @@ impl Hub {
         (eff, resolved)
     }
 
+    /// Points the approval policy at the current space: its always-allow list and its folder.
+    /// Approvals are decided by the session's policy, not by the settings the agent starts from.
+    fn apply_space_policy(&self) {
+        let space_id = self.session().current_space().map(|s| s.id);
+        let (settings, resolved) = self.effective_settings(space_id.as_deref());
+        let mut session = self.session();
+        session.policy.always_allow = resolved.always_allow;
+        session.policy.workspace = agent_cwd(&settings);
+    }
+
     pub fn start_agent(self: &Arc<Self>) {
+        // Every change of space restarts the agent, so this keeps the policy in step with it.
+        self.apply_space_policy();
         if self.headless {
             return;
         }
@@ -859,6 +871,9 @@ impl Hub {
             env.push(("WORKMATE_SPACE".to_owned(), id.clone()));
         }
         env.push(("WORKMATE_ACTIVE_SPACES".to_owned(), active_spaces.join(",")));
+        if let Some(tools) = &resolved.tools {
+            env.push(("WORKMATE_TOOLS".to_owned(), tools.join(",")));
+        }
         let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         // In a macOS app bundle the agent ships in Contents/Resources, next to Contents/MacOS.
         let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
@@ -889,7 +904,7 @@ impl Hub {
         let prepared = std::fs::create_dir_all(&agent_dir)
             .and_then(|_| std::fs::write(&gate, GATE_EXTENSION))
             .and_then(|_| std::fs::write(&screens, SCREENS_EXTENSION))
-            .and_then(|_| std::fs::write(&persona_file, persona(&resolved.pet_name, totem.animal, screen)))
+            .and_then(|_| std::fs::write(&persona_file, persona(resolved.pet_name_or(totem.name), totem.animal, screen) + &resolved.prompt_notes()))
             .and_then(|_| pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model));
         if let Err(e) = prepared {
             return self.set_agent_off(format!("Could not prepare the agent's files: {e}"));
@@ -959,7 +974,8 @@ impl Hub {
             return;
         };
         let depth = parent_depth + 1;
-        let space_id = Some(d.space_id.clone()).filter(|id| id != workmate_core::spaces::INBOX_ID);
+        // An empty id is a delegation from the hub; the Inbox is a space like any other.
+        let space_id = Some(d.space_id.clone()).filter(|id| !id.is_empty());
         let (settings, resolved) = self.effective_settings(space_id.as_deref());
         let max_depth = settings.max_depth.max(1);
         if depth > max_depth {
@@ -1096,6 +1112,9 @@ impl Hub {
             env.push(("WORKMATE_SPACE".to_owned(), id.to_owned()));
         }
         env.push(("WORKMATE_ACTIVE_SPACES".to_owned(), space_id.unwrap_or("").to_owned()));
+        if let Some(tools) = &resolved.tools {
+            env.push(("WORKMATE_TOOLS".to_owned(), tools.join(",")));
+        }
 
         let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
@@ -1110,7 +1129,7 @@ impl Hub {
             std::fs::create_dir_all(&agent_dir)?;
             std::fs::write(&gate, GATE_EXTENSION)?;
             std::fs::write(&screens, SCREENS_EXTENSION)?;
-            std::fs::write(&persona_file, persona(&resolved.pet_name, totem.animal, screen))?;
+            std::fs::write(&persona_file, persona(resolved.pet_name_or(totem.name), totem.animal, screen) + &resolved.prompt_notes())?;
             pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model)
         };
         prepare().map_err(|e| format!("Could not prepare the agent's files: {e}"))?;
