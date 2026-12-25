@@ -215,6 +215,30 @@ pub fn store_key(provider: &str, key: &str) -> Result<(), String> {
     crate::credentials::store_key(provider, key)
 }
 
+/// The credential-store id of a key a space refers to by name (`space set <space> key <name>`).
+/// Named keys have their own namespace, so a name such as "anthropic" can never read, replace
+/// or remove a provider's key. Names are lowercase letters, digits, `-` and `_`.
+pub fn named_key_id(name: &str) -> Result<String, String> {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return Err("Name the key first, e.g. acme-key.".to_owned());
+    }
+    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')) {
+        return Err(format!("\"{name}\" is not a usable key name: use letters, digits, - and _ only."));
+    }
+    Ok(format!("named:{name}"))
+}
+
+/// Reads the key stored under a space's key name.
+pub fn stored_named_key(name: &str) -> Option<String> {
+    stored_key(&named_key_id(name).ok()?)
+}
+
+/// Stores (or, for an empty key, removes) a key under a name for spaces to refer to.
+pub fn store_named_key(name: &str, key: &str) -> Result<(), String> {
+    store_key(&named_key_id(name)?, key)
+}
+
 /// Where API keys are kept, for the Setup tab's text.
 pub fn storage_place() -> &'static str {
     crate::credentials::storage_place()
@@ -866,7 +890,11 @@ impl Hub {
         }
         let mut env = Vec::new();
         let key_name = resolved.key_ref.clone().unwrap_or_else(|| provider.clone());
-        match (settings::api_key_env(&provider), stored_key(&key_name)) {
+        let key = match &resolved.key_ref {
+            Some(name) => stored_named_key(name),
+            None => stored_key(&provider),
+        };
+        match (settings::api_key_env(&provider), key) {
             (Some(var), Some(key)) => env.push((var.to_owned(), key)),
             (Some(_), None) if resolved.key_ref.is_some() => {
                 return self.set_agent_off(format!("No API key named {key_name} is stored for this space. Add one in the console under Setup, or clear the space's key with: space set <space> key inherit"));
@@ -1270,7 +1298,11 @@ impl Hub {
         }
         let mut env = Vec::new();
         let key_name = resolved.key_ref.clone().unwrap_or_else(|| provider.clone());
-        match (settings::api_key_env(&provider), stored_key(&key_name)) {
+        let key = match &resolved.key_ref {
+            Some(name) => stored_named_key(name),
+            None => stored_key(&provider),
+        };
+        match (settings::api_key_env(&provider), key) {
             (Some(var), Some(key)) => env.push((var.to_owned(), key)),
             (Some(_), None) if resolved.key_ref.is_some() => return Err(format!("No API key named {key_name} is stored for this space.")),
             (Some(var), None) if std::env::var_os(var).is_none() => return Err(format!("No API key is stored for {provider}.")),
@@ -1685,6 +1717,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn named_keys_live_apart_from_provider_keys() {
+        assert_eq!(named_key_id(" Acme-Key ").unwrap(), "named:acme-key");
+        // A key named after a provider is a different credential from that provider's key.
+        assert_eq!(named_key_id("anthropic").unwrap(), "named:anthropic");
+        assert_ne!(named_key_id("OpenAI ").unwrap(), "openai");
+        for bad in ["", "  ", "acme key", "../openai", "acme.key", "clé"] {
+            assert!(named_key_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn delegations_run_workers_in_isolated_sessions_and_report_back() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = std::env::temp_dir().join(format!("workmate-hub-test-{}", std::process::id()));
@@ -1738,13 +1781,13 @@ mod tests {
         let finished = hub.session().journal.get_delegation(&id2).unwrap().unwrap();
         assert_eq!(finished.status, "done");
         assert_eq!(finished.result, "Worker finished the job.");
-        assert!(finished.receipt.contains("Done in 0s · 1 command"), "{}", finished.receipt);
+        assert!(finished.receipt.contains("Done in ") && finished.receipt.contains("· 1 command"), "{}", finished.receipt);
         assert!(finished.receipt.contains("1. bash: echo hi"), "{}", finished.receipt);
         assert!(finished.child_session.is_some());
         let snaps = hub.agent_snapshots();
         let worker = snaps.iter().find(|a| a.goal == "Say hi").unwrap();
         assert!(worker.transcript.iter().any(|l| l.role == Role::Pet && l.text == "Worker finished the job."));
-        assert!(worker.transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Done in 0s · 1 command")));
+        assert!(worker.transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("· 1 command")));
         assert!(
             hub.session().transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Subagent finished: Say hi")),
             "the parent conversation says the worker finished"

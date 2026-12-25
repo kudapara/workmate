@@ -15,7 +15,7 @@ use workmate_core::{command, format_clock, now_ms, pomodoro, settings};
 use crate::hub::{self, Hub};
 use crate::pet::sprite;
 use crate::sprite::Pose;
-use crate::theme::{self, accent, button, dim, ink, label, panel, rule};
+use crate::theme::{self, button, dim, ink, label, panel, rule};
 use crate::totems;
 
 /// How long the pet's last words stay in the speech bubble while the quest bar is closed, at
@@ -58,6 +58,7 @@ pub enum Tab {
     /// The conversation.
     Link,
     Journal,
+    Spaces,
     Agents,
     Sessions,
     Skills,
@@ -106,6 +107,23 @@ pub struct Ui {
     pub decider_input: TextEdit,
     pub summary_input: TextEdit,
     pub skill_input: TextEdit,
+    /// Spaces tab: new-space name, the selected space and its editor fields.
+    pub space_input: TextEdit,
+    pub space_selected: Option<String>,
+    pub space_brief: TextEdit,
+    pub space_pet_name: TextEdit,
+    pub space_color: TextEdit,
+    pub space_greeting: TextEdit,
+    pub space_budget_daily: TextEdit,
+    pub space_budget_monthly: TextEdit,
+    pub space_model: TextEdit,
+    pub space_key: TextEdit,
+    /// Global budget caps in the Spaces tab.
+    pub budget_daily_input: TextEdit,
+    pub budget_monthly_input: TextEdit,
+    /// Setup: a key stored under a name for spaces to use.
+    pub named_key_name: TextEdit,
+    pub named_key_secret: TextEdit,
     /// What is being looked for in the Journal and Sessions tabs.
     pub journal_input: TextEdit,
     pub session_input: TextEdit,
@@ -125,6 +143,8 @@ pub struct Ui {
     bubble_grace: i64,
     /// Feedback from the last Setup or skill action.
     pub setup_note: String,
+    /// What was wrong with the last global cap typed on the Spaces tab, if anything.
+    pub budget_note: String,
     /// The same for the summary and decisions models, which sit in their own section.
     pub models_note: String,
     pub skills_note: String,
@@ -151,6 +171,10 @@ impl Ui {
         let model = hub.session().settings.model.clone();
         let decider = hub.session().settings.decision_model.clone();
         let summary = hub.session().settings.summary_model.clone();
+        let (daily_budget, monthly_budget) = {
+            let s = hub.session();
+            (s.settings.daily_budget_usd, s.settings.monthly_budget_usd)
+        };
         let [panel_w, transcript_h] = hub.session().settings.panel_size.unwrap_or([PANEL_W, TRANSCRIPT_H]);
         let (panel_w, transcript_h) = (panel_w.clamp(PANEL_MIN_W, PANEL_MAX_W), transcript_h.clamp(TRANSCRIPT_MIN_H, TRANSCRIPT_MAX_H));
         Ui {
@@ -164,6 +188,20 @@ impl Ui {
             decider_input: TextEdit::new(decider),
             summary_input: TextEdit::new(summary),
             skill_input: TextEdit::new(""),
+            space_input: TextEdit::new(""),
+            space_selected: None,
+            space_brief: TextEdit::new(""),
+            space_pet_name: TextEdit::new(""),
+            space_color: TextEdit::new(""),
+            space_greeting: TextEdit::new(""),
+            space_budget_daily: TextEdit::new(""),
+            space_budget_monthly: TextEdit::new(""),
+            space_model: TextEdit::new(""),
+            space_key: TextEdit::new(""),
+            budget_daily_input: TextEdit::new(daily_budget.map(|v| format!("{v}")).unwrap_or_default()),
+            budget_monthly_input: TextEdit::new(monthly_budget.map(|v| format!("{v}")).unwrap_or_default()),
+            named_key_name: TextEdit::new(""),
+            named_key_secret: TextEdit::new(""),
             journal_input: TextEdit::new(""),
             session_input: TextEdit::new(""),
             shelf: Shelf::All,
@@ -175,6 +213,7 @@ impl Ui {
             bubble_held: false,
             bubble_grace: 0,
             setup_note: String::new(),
+            budget_note: String::new(),
             models_note: String::new(),
             skills_note: String::new(),
             rev: 0,
@@ -819,16 +858,26 @@ fn header(name: &str, status: &str, tint: Color, extra: El) -> El {
         .child(extra)
 }
 
+/// The persona in force right now (the current space's overrides on the global pet): totem id,
+/// pet name and optional custom accent colour.
+fn persona_of(s: &Session) -> (String, String, Option<Color>) {
+    let resolved = s.resolved();
+    // In the hub the pet answers to its totem's own name.
+    let name = resolved.pet_name_or(totems::totem(&resolved.totem).name).to_owned();
+    let color = resolved.color.as_deref().and_then(theme::parse_hex);
+    (resolved.totem, name, color)
+}
+
 /// The quest bar: header, a scrollable conversation, any approval, and the input line.
 /// `available` is the height of the space on this side of the pet.
 fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
     let mood = s.mood(now);
-    let tint = accent(mood);
-    let totem = totems::totem(&s.settings.pet);
+    let (_, pet_name, custom) = persona_of(s);
+    let tint = theme::accent_for(mood, custom);
     let console = button("open-console", "Console", tint).on_press(|ui: &mut Ui| ui.hub.open_console());
     // Leave room for the header, the input and whatever stands above it just now (an approval, the
     // queue, suggestions, the agent's absence); the conversation scrolls inside what is left.
-    let cards = gate_cards(ui, s, totem.name, 2);
+    let cards = gate_cards(ui, s, &pet_name, 2);
     let above_input = cards.len() as f32 * 150.0
         + if s.meeting_offer.is_some() { 130.0 } else { 0.0 }
         + if s.agent == AgentStatus::Ready { 0.0 } else { 140.0 }
@@ -862,7 +911,7 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
                 .w_full()
                 .padding(14.0)
                 .gap(11.0)
-                .child(header(totem.name, &s.status(now), tint, console))
+                .child(header(&pet_name, &s.status(now), tint, console))
                 .child(rule(tint))
                 // Every transcript line in full, scrolling inside the resizable viewport.
                 .child(conversation),
@@ -953,7 +1002,8 @@ fn bubble(ui: &Ui, l: &Line, tint: Color) -> El {
 /// What the pet is up to, as a small tag: the timer while one runs, otherwise what it is doing.
 /// Nothing when it is simply idle.
 fn status_tag(s: &Session, now: i64) -> Option<El> {
-    let tint = accent(s.mood(now));
+    let (_, _, custom) = persona_of(s);
+    let tint = theme::accent_for(s.mood(now), custom);
     let words = if let Some(hearing) = crate::ear::status(&s.ear) {
         text(hearing).font(theme::LABEL).color(theme::c(theme::GREEN))
     } else if let Some(meeting) = crate::meeting::status(s, now).filter(|_| !s.is_busy() && s.gates.is_empty()) {
@@ -975,7 +1025,8 @@ fn yolo_tag() -> El {
 
 /// The pet for the console's side panel: standing still, with its tags underneath.
 fn pet_card(s: &Session, now: i64) -> El {
-    let mut card = col().items_center().gap(6.0).child(sprite(&s.settings.pet, Pose::Stand, 0, false, SPRITE_SCALE));
+    let (totem_id, _, _) = persona_of(s);
+    let mut card = col().items_center().gap(6.0).child(sprite(&totem_id, Pose::Stand, 0, false, SPRITE_SCALE));
     if let Some(tag) = status_tag(s, now) {
         card = card.child(tag);
     }
@@ -995,7 +1046,8 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     ui.bounds.set([w, h]);
     let mut roam = ui.roam.clone();
     roam.settle([w, h], PET_BOX, s.settings.pet_at, now);
-    let tint = accent(s.mood(now));
+    let (totem_id, pet_name, custom) = persona_of(&s);
+    let tint = theme::accent_for(s.mood(now), custom);
     let show_bar = ui.open || !s.gates.is_empty() || s.meeting_offer.is_some();
 
     let pose = match roam.gait {
@@ -1009,9 +1061,9 @@ pub fn companion(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .key("pet")
         .hit()
         .role("button")
-        .label("Workmate. Press to open the quest bar, or drag to move.")
+        .label(format!("{pet_name}. Press to open the quest bar, or drag to move."))
         .absolute(roam.x, roam.y + lift)
-        .child(sprite(&s.settings.pet, pose, roam.frame(now), roam.facing_left, SPRITE_SCALE))
+        .child(sprite(&totem_id, pose, roam.frame(now), roam.facing_left, SPRITE_SCALE))
         .on_drag(drag_pet);
 
     // The panel can be dragged wider or narrower by its corner handle; keep it on screen.
@@ -1052,10 +1104,10 @@ pub fn companion_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
     event.key == Key::Escape && escape(ui)
 }
 
-/// Keys in the console that no control took: Cmd+1 to Cmd+6 change tab, Esc stops the agent.
+/// Keys in the console that no control took: Cmd+1 to Cmd+7 change tab, Esc stops the agent.
 pub fn console_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
-    let tabs = [Tab::Link, Tab::Journal, Tab::Agents, Tab::Sessions, Tab::Skills, Tab::Setup];
-    if let Some(tab) = ('1'..='6').zip(tabs).find(|(digit, _)| event.is_command(*digit)).map(|(_, tab)| tab) {
+    let tabs = [Tab::Link, Tab::Journal, Tab::Spaces, Tab::Agents, Tab::Sessions, Tab::Skills, Tab::Setup];
+    if let Some(tab) = ('1'..='7').zip(tabs).find(|(digit, _)| event.is_command(*digit)).map(|(_, tab)| tab) {
         ui.tab = tab;
         return true;
     }
@@ -1443,6 +1495,66 @@ fn field(key: &'static str, name: &str, edit: &TextEdit, hint: &str, bind: fn(&m
     row().grow(1.0).shrink().h(32.0).px(10.0).items_center().radius(2.0).fill(theme::c(0x000000).alpha(0.35)).border(1.0, theme::c(theme::CYAN).alpha(0.3)).child(input)
 }
 
+/// Like [`field`], but for a secret that should be masked while typed.
+fn secret_field(key: &'static str, name: &str, edit: &TextEdit, hint: &str, bind: fn(&mut Ui) -> &mut TextEdit) -> El {
+    row()
+        .grow(1.0)
+        .shrink()
+        .h(32.0)
+        .px(10.0)
+        .items_center()
+        .radius(2.0)
+        .fill(theme::c(0x000000).alpha(0.35))
+        .border(1.0, theme::c(theme::CYAN).alpha(0.3))
+        .child(text_input(edit, theme::CODE).key(key).label(name.to_owned()).single_line().color(ink()).placeholder(hint.to_owned(), dim()).grow(1.0).shrink().secure().on_edit(bind))
+}
+
+/// Stores (or, when blank, removes) a key under a user-chosen name for spaces to reference.
+fn save_named_key(ui: &mut Ui) {
+    let name = ui.named_key_name.text.trim().to_lowercase();
+    // Checked before the secret is taken, so a bad name does not throw away what was pasted.
+    if let Err(why) = hub::named_key_id(&name) {
+        ui.setup_note = why;
+        return;
+    }
+    let secret = std::mem::take(&mut ui.named_key_secret.text);
+    ui.named_key_secret.clear();
+    let stored = hub::store_named_key(&name, &secret);
+    let mut note = match &stored {
+        Ok(()) if secret.trim().is_empty() => format!("Removed the named key \"{name}\"."),
+        Ok(()) => format!("Saved key named \"{name}\" to {}. Use it on a space with: space set <space> key {name}", hub::storage_place()),
+        Err(e) => format!("Could not save the key: {e}"),
+    };
+    // The agent reads its key when it starts, so the current space picks this one up by a
+    // restart, as saving a provider key does.
+    let (in_use, busy) = {
+        let s = ui.hub.session();
+        (s.resolved().key_ref.is_some_and(|k| k.trim().eq_ignore_ascii_case(&name)), s.is_busy())
+    };
+    if stored.is_ok() && in_use {
+        if busy {
+            note.push_str(" The agent is working; it will use this key from its next restart.");
+        } else {
+            ui.hub.start_agent();
+        }
+    }
+    ui.setup_note = note;
+}
+
+/// Saves a global spend cap from its box on the Spaces tab. What is typed is checked here: a
+/// `budget set` command that does not parse is, like any other text, a request for the agent.
+fn save_global_cap(ui: &mut Ui, monthly: bool) {
+    let typed = if monthly { ui.budget_monthly_input.text.trim().to_owned() } else { ui.budget_daily_input.text.trim().to_owned() };
+    let period = if monthly { "monthly" } else { "daily" };
+    let command = if typed.is_empty() { format!("budget set {period} off") } else { format!("budget set {period} {typed}") };
+    if matches!(command::parse(&command), command::Command::Budget(command::BudgetAction::Set { .. })) {
+        ui.budget_note.clear();
+        ui.hub.submit(&command);
+    } else {
+        ui.budget_note = format!("\"{typed}\" is not an amount. Type a number of dollars such as 5 or 12.50, or leave the box blank for no {period} cap.");
+    }
+}
+
 fn save_key(ui: &mut Ui) {
     let provider = ui.hub.session().settings.provider.clone();
     if provider.is_empty() {
@@ -1681,10 +1793,21 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     if !ui.models_note.is_empty() {
         more_models = more_models.child(text(ui.models_note.clone()).font(theme::BODY).color(tint).wrap());
     }
+    let named_keys = section("Named keys · for spaces", tint)
+        .child(text("A space can run on its own API key. Store it here under a name (letters, digits, - and _), then pick that name in the Spaces tab or run: space set <space> key <name>. Leave the key blank to remove the named key.").font(theme::BODY).color(dim()).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(field("named-key-name", "Key name", &ui.named_key_name, "Key name, e.g. acme-key", |ui| &mut ui.named_key_name, false))
+                .child(secret_field("named-key-secret", "Named API key", &ui.named_key_secret, "Paste the key (stored encrypted, never in settings)", |ui| &mut ui.named_key_secret))
+                .child(button("named-key-save", "Save named key", tint).on_press(save_named_key)),
+        );
     let content = col()
         .w_full()
         .gap(18.0)
         .child(agent)
+        .child(named_keys)
         .child(
             section("Your mutupo", tint)
                 .child(pets)
@@ -1745,6 +1868,211 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     col().key("setup").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
 }
 
+/// Loads a space's current values into the Spaces tab editor fields.
+fn load_space(ui: &mut Ui, sp: &workmate_core::spaces::Space) {
+    ui.space_selected = Some(sp.id.clone());
+    ui.space_brief = TextEdit::new(if sp.brief.is_empty() { String::new() } else { sp.brief.clone() });
+    ui.space_pet_name = TextEdit::new(sp.persona.name.clone().unwrap_or_default());
+    ui.space_color = TextEdit::new(sp.persona.color.clone().unwrap_or_default());
+    ui.space_greeting = TextEdit::new(sp.persona.greeting.clone().unwrap_or_default());
+    ui.space_budget_daily = TextEdit::new(sp.overrides.daily_budget_usd.map(|v| format!("{v}")).unwrap_or_default());
+    ui.space_budget_monthly = TextEdit::new(sp.overrides.monthly_budget_usd.map(|v| format!("{v}")).unwrap_or_default());
+    ui.space_model = TextEdit::new(sp.overrides.model.clone().unwrap_or_default());
+    ui.space_key = TextEdit::new(sp.overrides.key_ref.clone().unwrap_or_default());
+}
+
+/// A `space set` value where an empty box means "inherit from global".
+fn inherit_or(text: &str) -> &str {
+    let t = text.trim();
+    if t.is_empty() { "inherit" } else { t }
+}
+
+/// The Spaces tab: every space, which are active, the editor for the selected one, global
+/// budget caps, spend and background jobs.
+fn spaces_tab(ui: &Ui, s: &Session, tint: Color) -> El {
+    let now = now_ms();
+    let spaces = s.journal.spaces(false).unwrap_or_default();
+    let all_spaces = s.journal.spaces(true).unwrap_or_default();
+    let active: Vec<String> = s.settings.active_spaces.clone();
+    let current = active.last().cloned();
+    let offset = s.utc_offset_secs;
+    let space_name = |id: &str| all_spaces.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_else(|| "Inbox".to_owned());
+
+    let create = row()
+        .w_full()
+        .gap(8.0)
+        .child(field("space-new", "New space", &ui.space_input, "Name, optionally: Name for purpose", |ui| &mut ui.space_input, false))
+        .child(button("space-new-save", "Create space", tint).on_press(|ui: &mut Ui| {
+            let text = ui.space_input.text.trim().to_owned();
+            if !text.is_empty() {
+                ui.hub.submit(&format!("space new {text}"));
+                ui.space_input = TextEdit::new("");
+            }
+        }));
+
+    let mut list = col().w_full().gap(6.0);
+    for sp in &spaces {
+        let is_active = active.iter().any(|a| a == &sp.id);
+        let is_current = current.as_deref() == Some(sp.id.as_str());
+        let handle = sp.handle.clone();
+        let handle_enter = sp.handle.clone();
+        let sp_for_edit = sp.clone();
+        let selected = ui.space_selected.as_deref() == Some(sp.id.as_str());
+        let enter_caption = if is_active { "Leave" } else { "Enter" };
+        let mut row_el = row()
+            .key(format!("space-row-{}", sp.handle))
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .padding(8.0)
+            .radius(2.0)
+            .fill(if selected { tint.alpha(0.10) } else { theme::c(0x000000).alpha(0.22) })
+            .border(1.0, if is_current { tint.alpha(0.7) } else { tint.alpha(0.18) })
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(text(format!("{}  @{}", sp.name, sp.handle)).font(theme::BODY).color(ink()))
+                    .child(text(if sp.purpose.is_empty() { "No purpose set".to_owned() } else { sp.purpose.clone() }).font(theme::CODE).color(dim()).truncate())
+                    .child(text(if is_current { "● current space" } else if is_active { "○ active" } else { "· not active" }).font(theme::LABEL).color(if is_active { tint } else { dim() })),
+            )
+            .child(button(format!("space-enter-{handle}"), enter_caption, if is_active { dim() } else { tint }).on_press(move |ui: &mut Ui| {
+                let cmd = if is_active { format!("space off {handle_enter}") } else { format!("space use {handle_enter}") };
+                ui.hub.submit(&cmd);
+            }))
+            .child(button(format!("space-edit-{handle}"), "Edit", tint).on_press(move |ui: &mut Ui| load_space(ui, &sp_for_edit)));
+        if sp.id != workmate_core::spaces::INBOX_ID {
+            let archive_handle = sp.handle.clone();
+            let archive_id = sp.id.clone();
+            row_el = row_el.child(button(format!("space-archive-{handle}"), "Archive", theme::c(theme::RED)).on_press(move |ui: &mut Ui| {
+                ui.hub.submit(&format!("space archive {archive_handle}"));
+                if ui.space_selected.as_deref() == Some(archive_id.as_str()) {
+                    ui.space_selected = None;
+                }
+            }));
+        }
+        list = list.child(row_el);
+    }
+    if spaces.is_empty() {
+        list = list.child(text("No spaces yet. Create one above.").font(theme::BODY).color(dim()));
+    }
+
+    // Editor for the selected space.
+    let mut editor = col().w_full().gap(8.0);
+    let selected_space = ui.space_selected.as_deref().and_then(|id| spaces.iter().find(|x| x.id == id)).cloned();
+    if let Some(sp) = selected_space {
+        let handle = sp.handle.clone();
+        let handle2 = handle.clone();
+        let handle3 = handle.clone();
+        let handle4 = handle.clone();
+        let handle5 = handle.clone();
+        let handle6 = handle.clone();
+        let handle7 = handle.clone();
+        let handle8 = handle.clone();
+        let handle9 = handle.clone();
+        let resolved = workmate_core::spaces::resolve(&s.settings, Some(&sp));
+        let status = workmate_core::budget::status(&s.journal, &s.settings, Some(&sp), now, offset).ok();
+        editor = editor
+            .child(label(format!("Editing {} (@{})", sp.name, sp.handle), tint))
+            .child(text(format!("In force: {} the {} · model {} · {}{}", resolved.pet_name, crate::totems::totem(&resolved.totem).animal, if resolved.model.is_empty() { "provider default".to_owned() } else { resolved.model.clone() }, status.as_ref().map(|b| b.summary()).unwrap_or_default(), if status.as_ref().is_some_and(|b| b.exhausted()) { " · exhausted" } else { "" })).font(theme::BODY).color(dim()).wrap())
+            .child(label("Brief", dim()))
+            .child(row().w_full().gap(8.0).child(field("space-brief", "Space brief", &ui.space_brief, "Context and conventions for this space", |ui| &mut ui.space_brief, false)).child(button("space-brief-save", "Save brief", tint).on_press(move |ui: &mut Ui| {
+                let text = ui.space_brief.text.trim().to_owned();
+                if !text.is_empty() { ui.hub.submit(&format!("space brief {handle}: {text}")); }
+            })))
+            .child(label("Persona", dim()))
+            .child({
+                let handle_global = handle2.clone();
+                let chosen_totem = sp.persona.totem.clone();
+                let mut picker = row().w_full().gap(6.0).flex_wrap().children(totems::TOTEMS.iter().map(|t| {
+                    let active_totem = chosen_totem.as_deref() == Some(t.id);
+                    let h = handle2.clone();
+                    let id = t.id;
+                    chip(format!("space-totem-{}", t.id), &format!("{} the {}", t.name, t.animal), active_totem, tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {h} totem {id}")))
+                }));
+                picker = picker.child(chip("space-totem-global".to_owned(), "Global pet", chosen_totem.is_none(), tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle_global} totem inherit"))));
+                picker
+            })
+            .child(row().w_full().gap(8.0).flex_wrap()
+                .child(field("space-pet-name", "Pet name", &ui.space_pet_name, "What the pet is called here (blank: inherit)", |ui| &mut ui.space_pet_name, false))
+                .child(button("space-pet-name-save", "Save name", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle3} pet-name {}", inherit_or(&ui.space_pet_name.text)))))
+                .child(field("space-color", "Colour", &ui.space_color, "Accent colour, e.g. #ff8800 (blank: inherit)", |ui| &mut ui.space_color, false))
+                .child(button("space-color-save", "Save colour", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle4} color {}", inherit_or(&ui.space_color.text))))))
+            .child(row().w_full().gap(8.0)
+                .child(field("space-greeting", "Greeting", &ui.space_greeting, "Said when you enter this space (blank: inherit)", |ui| &mut ui.space_greeting, false))
+                .child(button("space-greeting-save", "Save greeting", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle5} greeting {}", inherit_or(&ui.space_greeting.text))))))
+            .child(label("Model, key and budget (blank inherits global)", dim()))
+            .child(row().w_full().gap(8.0).flex_wrap()
+                .child(field("space-model", "Space model", &ui.space_model, "Model id (blank: inherit global)", |ui| &mut ui.space_model, false))
+                .child(button("space-model-save", "Save model", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle6} model {}", inherit_or(&ui.space_model.text)))))
+                .child(field("space-key", "Space key", &ui.space_key, "Named key, e.g. acme-key (blank: global key)", |ui| &mut ui.space_key, false))
+                .child(button("space-key-save", "Save key", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle7} key {}", inherit_or(&ui.space_key.text))))))
+            .child(row().w_full().gap(8.0).flex_wrap()
+                .child(field("space-budget-daily", "Daily cap", &ui.space_budget_daily, "Daily USD cap (blank: inherit global)", |ui| &mut ui.space_budget_daily, false))
+                .child(button("space-budget-daily-save", "Save daily cap", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle8} budget {}", inherit_or(&ui.space_budget_daily.text)))))
+                .child(field("space-budget-monthly", "Monthly cap", &ui.space_budget_monthly, "Monthly USD cap (blank: inherit global)", |ui| &mut ui.space_budget_monthly, false))
+                .child(button("space-budget-monthly-save", "Save monthly cap", tint).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("space set {handle9} monthly-budget {}", inherit_or(&ui.space_budget_monthly.text))))));
+    } else {
+        editor = editor.child(text("Select Edit on a space to change its brief, persona, model, key or budget.").font(theme::BODY).color(dim()).wrap());
+    }
+
+    // Global budget caps + per-space spend.
+    let hub_status = workmate_core::budget::status(&s.journal, &s.settings, None, now, offset).ok();
+    let mut spend_rows = col().w_full().gap(3.0);
+    if let Some(st) = &hub_status {
+        spend_rows = spend_rows.child(text(format!("Hub (all spaces): {} rolling into every space's cap", st.summary())).font(theme::CODE).color(dim()).wrap());
+    }
+    for sp in &spaces {
+        if let Ok(st) = workmate_core::budget::status(&s.journal, &s.settings, Some(sp), now, offset) {
+            let ex = if st.exhausted() { " · exhausted" } else { "" };
+            spend_rows = spend_rows.child(row().w_full().gap(8.0).items_center().child(label(&sp.name, tint).w(160.0)).child(text(format!("{}{ex}", st.summary())).font(theme::CODE).color(dim()).wrap().grow(1.0)));
+        }
+    }
+    let budgets = section("Budgets", tint)
+        .child(row().w_full().gap(8.0).flex_wrap()
+            .child(field("budget-daily-global", "Global daily cap", &ui.budget_daily_input, "Global daily cap in USD, blank or off for none", |ui| &mut ui.budget_daily_input, false))
+            .child(button("budget-daily-save", "Save global daily", tint).on_press(|ui: &mut Ui| save_global_cap(ui, false)))
+            .child(field("budget-monthly-global", "Global monthly cap", &ui.budget_monthly_input, "Global monthly cap in USD, blank or off for none", |ui| &mut ui.budget_monthly_input, false))
+            .child(button("budget-monthly-save", "Save global monthly", tint).on_press(|ui: &mut Ui| save_global_cap(ui, true))))
+        .child(if ui.budget_note.is_empty() { el() } else { text(ui.budget_note.clone()).font(theme::BODY).color(theme::c(theme::AMBER)).wrap() })
+        .child(spend_rows);
+
+    // Background jobs.
+    let jobs = s.journal.jobs(None, true).unwrap_or_default();
+    let mut job_rows = col().w_full().gap(4.0);
+    if jobs.is_empty() {
+        job_rows = job_rows.child(text("No background jobs yet. Queue one from the quest bar with: work in <space>: <task>").font(theme::BODY).color(dim()).wrap());
+    } else {
+        for j in jobs.iter().take(12) {
+            let jid = j.id.clone();
+            let live = matches!(j.status.as_str(), "queued" | "running" | "interrupted");
+            let detail = if !j.result.trim().is_empty() { j.result.trim().chars().take(160).collect::<String>() } else if !j.error.trim().is_empty() { j.error.trim().chars().take(160).collect::<String>() } else if !j.checkpoint.trim().is_empty() { j.checkpoint.trim().chars().take(120).collect::<String>() } else { String::new() };
+            let status_color = match j.status.as_str() { "done" => theme::c(theme::GREEN), "failed" | "cancelled" | "interrupted" => theme::c(theme::AMBER), _ => tint };
+            let mut r = row().w_full().gap(8.0).items_center()
+                .child(label(&j.status, status_color).w(86.0))
+                .child(text(format!("{}: {}", space_name(&j.space_id), j.title)).font(theme::BODY).color(ink()).grow(1.0).shrink().wrap());
+            if !detail.is_empty() {
+                r = r.child(text(detail).font(theme::CODE).color(dim()).wrap().max_lines(2).w(300.0));
+            }
+            if live {
+                r = r.child(button(format!("job-stop-{}", j.id), "Stop", theme::c(theme::AMBER)).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("jobs stop {jid}"))));
+            }
+            job_rows = job_rows.child(r);
+        }
+    }
+    let jobs_section = section("Background jobs", tint).child(job_rows);
+
+    let content = col()
+        .w_full()
+        .gap(18.0)
+        .child(section("Spaces", tint).child(create).child(list))
+        .child(section("Space editor", tint).child(editor))
+        .child(budgets)
+        .child(jobs_section);
+    col().key("spaces").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
+}
+
 /// The console window: the pet on the left, the conversation, journal and setup on the right.
 pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     if ui.surface == Surface::Sheet {
@@ -1760,8 +2088,9 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let s = ui.hub.session();
     let now = now_ms();
     let mood = s.mood(now);
-    let tint = accent(mood);
-    let totem = totems::totem(&s.settings.pet);
+    let (totem_id, pet_name, custom) = persona_of(&s);
+    let tint = theme::accent_for(mood, custom);
+    let totem = totems::totem(&totem_id);
 
     let today = {
         let start = workmate_core::day_start_ms(now, s.utc_offset_secs);
@@ -1804,7 +2133,7 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .padding(18.0)
         .gap(14.0)
         .items_center()
-        .child(text(totem.name.to_uppercase()).font(theme::TITLE).color(tint))
+        .child(text(pet_name.to_uppercase()).font(theme::TITLE).color(tint))
         .child(label(format!("{} · mutupo", totem.animal), dim()))
         .child(el().grow(1.0))
         .child(pet_card(&s, now))
@@ -1821,6 +2150,7 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .flex_wrap()
         .child(tab_button(ui, Tab::Link, "Chat", tint))
         .child(tab_button(ui, Tab::Journal, "Journal", tint))
+        .child(tab_button(ui, Tab::Spaces, "Spaces", tint))
         .child(tab_button(ui, Tab::Agents, "Agents", if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint }))
         .child(tab_button(ui, Tab::Sessions, "Sessions", tint))
         .child(tab_button(ui, Tab::Skills, "Skills", tint))
@@ -1842,16 +2172,17 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             if let Some(offer) = &s.meeting_offer {
                 link = link.child(meeting_offer_card(offer));
             }
-            link.children(gate_cards(ui, &s, totem.name, usize::MAX)).child(composer(ui, &s, tint))
+            link.children(gate_cards(ui, &s, &pet_name, usize::MAX)).child(composer(ui, &s, tint))
         }
         Tab::Journal => journal_tab(ui, &s, tint),
+        Tab::Spaces => spaces_tab(ui, &s, tint),
         Tab::Agents => agents_tab(ui, &s, tint),
         Tab::Sessions => sessions_tab(ui, &s, tint),
         Tab::Skills => skills_tab(ui, &s, tint),
         Tab::Setup => setup_tab(ui, &s, tint),
     };
     let main = panel(tint).grow(1.0).min_w(0.0).h_full().child(
-        // The six tabs have a row to themselves: beside the name they pushed the status, and the last of them, off the edge.
+        // The tabs have a row to themselves: beside the name they pushed the status, and the last of them, off the edge.
         col().w_full().h_full().min_h(0.0).padding(18.0).gap(12.0).child(header("Workmate", &s.status(now), tint, el())).child(tabs).child(rule(tint)).child(body),
     );
     row()
@@ -1878,6 +2209,30 @@ pub fn demo(ui: &mut Ui) {
     s.submit("what is still open from this morning?", now - 20_000);
     s.on_agent(workmate_core::pi::PiEvent::MessageEnd { text: "Two things are open: replying to Tariro about the invoice, and reviewing the auth pull request. Your staging key also rotates on Friday.".into(), error: None, usage: None }, now - 15_000);
     s.on_agent(workmate_core::pi::PiEvent::Settled { aborted: false }, now - 15_000);
+}
+
+/// A few spaces, an edited space, budgets and a background job, for the Spaces tab snapshot.
+pub fn demo_spaces(ui: &mut Ui) {
+    demo(ui);
+    let now = now_ms();
+    let selected = {
+        let mut s = ui.hub.session();
+        let _ = s.submit("space new Workmate Dev for the repo and PRs", now - 100);
+        let _ = s.submit("space new Client Acme for the redesign", now - 90);
+        let _ = s.submit("space use workmate-dev", now - 80);
+        let _ = s.submit("space set workmate-dev totem nzou", now - 70);
+        let _ = s.submit("space set workmate-dev pet-name Tembo", now - 60);
+        let _ = s.submit("space set workmate-dev color #ff8800", now - 50);
+        let _ = s.submit("space set workmate-dev budget 5", now - 40);
+        let _ = s.submit("space set workmate-dev greeting Ready when you are.", now - 30);
+        let _ = s.submit("budget set daily 20", now - 20);
+        let _ = s.submit("work in workmate-dev: fix the failing gate test", now - 10);
+        s.journal.find_space("workmate-dev").ok().flatten()
+    };
+    if let Some(sp) = selected {
+        load_space(ui, &sp);
+    }
+    ui.budget_daily_input = TextEdit::new("20");
 }
 
 /// A conversation longer than the window, to check that it follows the newest line.

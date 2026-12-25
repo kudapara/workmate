@@ -44,6 +44,13 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   global caps a space inherits. A space that reaches its cap refuses new requests until the cap is
   raised; an agent or worker whose message crossed it may finish that reply, and is stopped if it
   reaches for another tool. A worker counts against the cap of the space it was delegated in.
+  Console → Spaces lists every
+  space with which are active, creates and archives them, and edits the selected space's brief,
+  persona (totem, pet name, colour, greeting), model, named key and daily/monthly caps; it also
+  shows global caps, per-space spend and background jobs with a Stop button. The pet and console
+  use the current space's persona (its totem, name and accent colour, with alert and sleeping
+  moods keeping their own colours). Setup holds named keys: store an API key under a name such as
+  `acme-key` and pick it for a space, and it is kept encrypted beside the provider keys.
   Independent work runs in the
   background: `work in <space>: <task>` queues a durable job that runs in its own agent session
   for that space, in parallel with the main conversation and other jobs (its own persona file,

@@ -167,6 +167,10 @@ fn main() -> std::process::ExitCode {
             }),
             ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Sessions; }),
             ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Agents; }),
+            ("spaces", |ui| {
+                ui::demo_spaces(ui);
+                ui.tab = Tab::Spaces;
+            }),
             ("setup", |ui| ui.tab = Tab::Setup),
             ("skills", |ui| ui.tab = Tab::Skills),
             ("gate", ui::demo_gate),
