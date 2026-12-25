@@ -18,6 +18,8 @@ use cua_driver_sdk::CuaDriver;
 use serde_json::{Value, json};
 use workmate_core::approval::{COMPUTER_ACT, COMPUTER_OBSERVE};
 use workmate_core::decisions::{self, Judged, Shot};
+use workmate_core::journal::Journal;
+use workmate_core::lease;
 
 mod decide;
 pub use decide::Decider;
@@ -749,6 +751,40 @@ fn cancelled_request(line: &str) -> Option<String> {
     (message["method"] == "notifications/cancelled").then(|| message["params"]["requestId"].to_string())
 }
 
+/// Holds the shared screen lease for one computer-use call and releases it when the call ends.
+struct ScreenLease {
+    store: Option<Journal>,
+    holder: String,
+}
+
+impl Drop for ScreenLease {
+    fn drop(&mut self) {
+        if let Some(journal) = &self.store {
+            let _ = lease::release(journal, lease::SCREEN, &self.holder);
+        }
+    }
+}
+
+/// Takes the screen lease before a call that reads or acts on the screen, waiting a little for
+/// whoever holds it. Calls that touch nothing on the screen (listing windows, permissions) do
+/// not take it. When there is no journal to coordinate through (a bare server run), the call is
+/// allowed: the lease is a coordination aid, not an approval gate.
+fn take_screen_lease(tool: &str) -> Result<Option<ScreenLease>, String> {
+    if WORKS_WITHOUT_ACCESSIBILITY.contains(&tool) {
+        return Ok(None);
+    }
+    let Some(journal) = lease::open_store(&workmate_core::paths::journal_path()) else {
+        return Ok(None);
+    };
+    let holder = lease::holder_from_env();
+    let space = lease::space_from_env();
+    // Long operating loops hold it for the whole loop; one-shot reads and clicks only for the call.
+    let ttl_ms = if matches!(tool, "operate" | "adjust" | "wait_until") { 600_000 } else { 60_000 };
+    let wait_secs = std::env::var("WORKMATE_SCREEN_WAIT_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(20).min(300);
+    lease::acquire(&journal, lease::SCREEN, &holder, space.as_deref(), tool, ttl_ms, std::time::Duration::from_secs(wait_secs))?;
+    Ok(Some(ScreenLease { store: Some(journal), holder }))
+}
+
 /// Handles one JSON-RPC message. Notifications produce no reply.
 fn handle(computer: &mut Option<Result<Computer, String>>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned()?;
@@ -772,9 +808,12 @@ fn handle(computer: &mut Option<Result<Computer, String>>, message: &Value) -> O
             if !offered(name) {
                 failure(format!("unknown tool: {name}"))
             } else {
-                match computer.get_or_insert_with(Computer::start) {
-                    Ok(computer) => computer.call(name, &args),
-                    Err(e) => failure(format!("computer use is unavailable: {e}")),
+                match take_screen_lease(name) {
+                    Err(busy) => failure(busy),
+                    Ok(_lease) => match computer.get_or_insert_with(Computer::start) {
+                        Ok(computer) => computer.call(name, &args),
+                        Err(e) => failure(format!("computer use is unavailable: {e}")),
+                    },
                 }
             }
         }

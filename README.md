@@ -43,7 +43,11 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   working folder, journal scope and model); `jobs` lists them with status, checkpoint and report,
   and `jobs stop <id>` cancels one. Queued jobs survive a restart; running ones are marked
   interrupted with a clean error. Jobs appear in Console → Agents like workers, with their own
-  approvals.
+  approvals. Shared resources are leased rather than raced: every computer-use call takes the
+  expiring `screen` lease in the journal (long operating loops hold it for the whole loop), waits
+  up to 20 seconds for the current holder, and otherwise tells the agent which space has the
+  screen so it can do other work first; the lease is released when the call ends and expires by
+  itself if a process dies.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.

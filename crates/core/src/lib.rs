@@ -11,6 +11,7 @@
 //! - [`meeting`]: listening to a call: noticing it, cutting it into utterances, the transcript.
 //! - [`spaces`]: project-scoped slices of Workmate that inherit from the global settings.
 //! - [`budget`]: token/cost metering and per-space budget caps.
+//! - [`lease`]: exclusive, expiring leases on shared resources such as the screen.
 //! - [`settings`] and [`paths`]: where things live on each platform.
 
 pub mod approval;
@@ -19,6 +20,7 @@ pub mod command;
 pub mod decisions;
 pub mod delegation;
 pub mod journal;
+pub mod lease;
 pub mod mcp;
 pub mod meeting;
 pub mod paths;

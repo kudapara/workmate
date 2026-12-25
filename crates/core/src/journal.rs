@@ -225,6 +225,14 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_space ON jobs(space_id, status, created_at);
+CREATE TABLE IF NOT EXISTS leases (
+    name        TEXT PRIMARY KEY,
+    holder      TEXT NOT NULL,
+    space_id    TEXT,
+    note        TEXT NOT NULL DEFAULT '',
+    acquired_at INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
+);
 ";
 
 /// A time-sortable unique id: 12 hex digits of milliseconds, then 16 of per-process randomness.
@@ -509,6 +517,61 @@ impl Journal {
     pub fn usage_count(&self, space_id: &str) -> Result<usize> {
         let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM usage WHERE space_id = ?1", [space_id], |row| row.get(0))?;
         Ok(n as usize)
+    }
+
+    // ----- Leases: one holder at a time for a shared resource (the screen, a browser profile) -----
+
+    /// Tries to take the lease `name` for `holder`. Succeeds when it is free, already held by
+    /// the same holder, or expired; fails while another live holder owns it. Space is recorded
+    /// so a waiting agent can be told who has it.
+    pub fn acquire_lease(&self, name: &str, holder: &str, space_id: Option<&str>, note: &str, ttl_ms: i64, now_ms: i64) -> Result<bool> {
+        self.conn.execute("DELETE FROM leases WHERE name = ?1 AND expires_at <= ?2", params![name, now_ms])?;
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO leases (name, holder, space_id, note, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, holder, space_id, note, now_ms, now_ms + ttl_ms.max(1)],
+        )?;
+        if changed > 0 {
+            return Ok(true);
+        }
+        // Already held by this holder: renew rather than fail.
+        Ok(self.conn.execute(
+            "UPDATE leases SET expires_at = ?3, space_id = COALESCE(?4, space_id), note = ?5 WHERE name = ?1 AND holder = ?2 AND expires_at > ?6",
+            params![name, holder, now_ms + ttl_ms.max(1), space_id, note, now_ms],
+        )? > 0)
+    }
+
+    /// Extends a lease this holder still owns. False if it expired or was lost.
+    pub fn renew_lease(&self, name: &str, holder: &str, ttl_ms: i64, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE leases SET expires_at = ?3 WHERE name = ?1 AND holder = ?2 AND expires_at > ?4",
+            params![name, holder, now_ms + ttl_ms.max(1), now_ms],
+        )? > 0)
+    }
+
+    /// Releases a lease if this holder owns it. False if it was free or held by someone else.
+    pub fn release_lease(&self, name: &str, holder: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM leases WHERE name = ?1 AND holder = ?2", params![name, holder])? > 0)
+    }
+
+    /// The live lease on `name` at `now_ms`, if any.
+    pub fn lease(&self, name: &str, now_ms: i64) -> Result<Option<crate::lease::Lease>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name, holder, space_id, note, acquired_at, expires_at FROM leases WHERE name = ?1 AND expires_at > ?2",
+                params![name, now_ms],
+                |row| {
+                    Ok(crate::lease::Lease {
+                        name: row.get(0)?,
+                        holder: row.get(1)?,
+                        space_id: row.get(2)?,
+                        note: row.get(3)?,
+                        acquired_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     // ----- Background jobs -----
@@ -1157,6 +1220,31 @@ mod tests {
         assert_eq!(j.active_jobs().unwrap(), 0);
         // A job for a missing or archived space lands in Inbox.
         assert_eq!(j.add_job("missing", "x", 170).map(|id| j.get_job(&id).unwrap().unwrap().space_id).unwrap(), "inbox");
+    }
+
+    #[test]
+    fn leases_are_exclusive_renewable_expiring_and_releasable() {
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        assert!(j.acquire_lease("screen", "a", Some(&dev.id), "click", 1_000, 100).unwrap());
+        assert!(!j.acquire_lease("screen", "b", None, "", 1_000, 150).unwrap(), "b cannot take a live lease");
+        let held = j.lease("screen", 150).unwrap().unwrap();
+        assert_eq!((held.holder.as_str(), held.space_id.as_deref()), ("a", Some(dev.id.as_str())));
+        assert!(j.renew_lease("screen", "a", 1_000, 900).unwrap());
+        assert_eq!(j.lease("screen", 900).unwrap().unwrap().expires_at, 1_900);
+        assert!(!j.renew_lease("screen", "b", 1_000, 900).unwrap(), "only the holder renews");
+        assert!(!j.release_lease("screen", "b").unwrap(), "only the holder releases");
+        // Expiry frees it for the next holder, even without a release.
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 1_900).unwrap());
+        assert_eq!(j.lease("screen", 1_900).unwrap().unwrap().holder, "b");
+        // Same holder re-acquiring renews instead of being refused.
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 2_000).unwrap());
+        assert_eq!(j.lease("screen", 2_000).unwrap().unwrap().expires_at, 2_500);
+        assert!(j.release_lease("screen", "b").unwrap());
+        assert!(j.lease("screen", 2_000).unwrap().is_none());
+        // Different resources have independent leases.
+        assert!(j.acquire_lease("browser", "c", None, "", 500, 2_000).unwrap());
+        assert!(j.acquire_lease("screen", "d", None, "", 500, 2_000).unwrap());
     }
 
 }
