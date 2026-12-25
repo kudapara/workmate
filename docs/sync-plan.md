@@ -354,6 +354,24 @@ Every message carries a schema version; clients ignore fields and kinds they do 
 
 ### 10.2 Phases
 
+**Where this stands (25 December 2026).** M0 is built. From M1 and M2, the part needed to
+continue a server's conversation from another device is built, on branch `m1-link`: `workmate
+serve`, the client engine, both transports with invitations, journal sync for one person, and
+§6.1 (messages to the home device, taken once; live reply and approvals shown on the others).
+
+Built more simply than this plan says, and still to do:
+
+- One stream for everything, not one per space and per person (§4.1). Enough for one person;
+  teams (M4) need the split.
+- Not shared yet: a space's settings overrides, usage and budgets, jobs and delegations, read
+  markers, files, synced settings.
+- No compaction or recovery for a device away past the window (§3.3).
+- No claims: a job cannot be offered to the server yet, and the server runs one conversation at
+  a time.
+- The SSH key is not pinned to a device id by the server; the README shows how to restrict a
+  key to `workmate sync` by hand.
+- Revoking a WebSocket token does not drop a device that is connected at that moment.
+
 Each phase ends with a test that can be run, and is not done until it passes.
 
 - **M0: Ground work, local only.**
