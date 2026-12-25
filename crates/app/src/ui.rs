@@ -1565,7 +1565,7 @@ fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
 
 /// Previous conversations, newest first: open one to continue it, or start a new one.
 fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
-    let history = ui.hub.history();
+    let history = ui.hub.history(s);
     let current_id = s.session_id.clone();
     let query = ui.session_input.text.trim().to_lowercase();
     let mut list = col().w_full().gap(8.0);
