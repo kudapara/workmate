@@ -360,3 +360,7 @@ every Rune line together, then rebuild and re-render the scenes.
 The driver is pinned to one revision of `trycua/cua` in `crates/computer/Cargo.toml`. After changing
 it, check that the tool names in `crates/core/src/approval.rs` (`COMPUTER_OBSERVE`, `COMPUTER_ACT`)
 still match the driver's: a tool missing from both lists is not offered to the agent.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
