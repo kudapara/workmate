@@ -90,7 +90,7 @@ pub struct Delegation {
     /// Runtime-built receipt of the child's tool calls.
     pub receipt: String,
     pub child_session: Option<String>,
-    /// The space the requesting agent ran in; workers inherit it.
+    /// The space the requesting agent ran in; workers inherit it. Empty for the hub.
     pub space_id: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -115,6 +115,20 @@ pub struct Job {
     pub checkpoint: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Job {
+    /// The short id shown in lists and typed to stop a job. It comes from the random part of
+    /// the id: the leading digits are the creation time, which jobs queued together share.
+    pub fn short_id(&self) -> &str {
+        let start = 12.min(self.id.len());
+        &self.id[start..(start + 8).min(self.id.len())]
+    }
+
+    /// Whether the job is still queued, running or interrupted, and so can be stopped.
+    pub fn is_open(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running" | "interrupted")
+    }
 }
 
 #[derive(Debug)]
@@ -177,7 +191,7 @@ CREATE TABLE IF NOT EXISTS delegations (
     error         TEXT NOT NULL DEFAULT '',
     receipt       TEXT NOT NULL DEFAULT '',
     child_session TEXT,
-    space_id      TEXT NOT NULL DEFAULT 'inbox',
+    space_id      TEXT NOT NULL DEFAULT '',
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL
 );
@@ -321,7 +335,9 @@ impl Journal {
                 .filter_map(std::result::Result::ok)
                 .any(|c| c == "space_id");
             if !has {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN space_id TEXT NOT NULL DEFAULT 'inbox'"), [])?;
+                // Old entries are filed in the Inbox; old delegations came from the hub.
+                let default = if table == "entries" { crate::spaces::INBOX_ID } else { "" };
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN space_id TEXT NOT NULL DEFAULT '{default}'"), [])?;
             }
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_space ON entries(space_id, created_at); CREATE INDEX IF NOT EXISTS delegations_space ON delegations(space_id, status, created_at);")?;
@@ -525,7 +541,10 @@ impl Journal {
     /// the same holder, or expired; fails while another live holder owns it. Space is recorded
     /// so a waiting agent can be told who has it.
     pub fn acquire_lease(&self, name: &str, holder: &str, space_id: Option<&str>, note: &str, ttl_ms: i64, now_ms: i64) -> Result<bool> {
-        self.conn.execute("DELETE FROM leases WHERE name = ?1 AND expires_at <= ?2", params![name, now_ms])?;
+        // Expired, or dated further ahead than any holder using this TTL could have written:
+        // the clock was set back since, and the lease would otherwise outlive its holder by as
+        // much. A live holder's heartbeat takes it again.
+        self.conn.execute("DELETE FROM leases WHERE name = ?1 AND (expires_at <= ?2 OR expires_at > ?2 + ?3)", params![name, now_ms, ttl_ms.max(1).saturating_mul(4)])?;
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO leases (name, holder, space_id, note, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![name, holder, space_id, note, now_ms, now_ms + ttl_ms.max(1)],
@@ -771,7 +790,7 @@ impl Journal {
         let Some(old) = existing.iter().find(|s| s.id == space.id) else {
             return Err(JournalError(format!("no space with id {}", space.id)));
         };
-        let name = space.name.trim().to_owned();
+        let name = if space.id == crate::spaces::INBOX_ID { old.name.clone() } else { space.name.trim().to_owned() };
         if name.is_empty() {
             return Err(JournalError("a space needs a name".into()));
         }
@@ -782,13 +801,14 @@ impl Journal {
         if let Some(clash) = existing.iter().find(|s| s.id != space.id && s.deleted_at.is_none() && (s.handle == handle || s.name.eq_ignore_ascii_case(&name))) {
             return Err(JournalError(format!("there is already a space called {} (handle `{}`)", clash.name, clash.handle)));
         }
-        if space.id == crate::spaces::INBOX_ID && (name != old.name || !space.purpose.is_empty() && space.purpose != old.purpose) {
-            // The Inbox may change its brief and overrides, but keeps its name and purpose fixed.
-            space.name = old.name.clone();
-        }
         space.name = name;
         space.handle = handle;
         space.purpose = space.purpose.trim().to_owned();
+        if space.id == crate::spaces::INBOX_ID {
+            // The Inbox may change its brief, persona and overrides, but keeps its name and purpose.
+            space.name = old.name.clone();
+            space.purpose = old.purpose.clone();
+        }
         space.updated_at = now_ms.max(old.updated_at);
         space.version = old.version + 1;
         space.created_at = old.created_at;
@@ -840,13 +860,14 @@ impl Journal {
     /// Records a delegated task for the running app to pick up. `worktree` asks for an isolated
     /// git worktree for the worker. Returns its id.
     pub fn add_delegation(&self, parent_id: &str, goal: &str, context: &str, role: &str, worktree: bool, now_ms: i64) -> Result<String> {
-        self.add_delegation_in(crate::spaces::INBOX_ID, parent_id, goal, context, role, worktree, now_ms)
+        self.add_delegation_in("", parent_id, goal, context, role, worktree, now_ms)
     }
 
-    /// Records a delegated task in a space, so a worker inherits its parent's scope. Unknown
-    /// spaces fall back to Inbox.
+    /// Records a delegated task in a space, so a worker inherits its parent's scope. An empty id
+    /// is the hub (no space), which is not the same as the Inbox space; a space that is unknown
+    /// or archived also falls back to the hub.
     pub fn add_delegation_in(&self, space_id: &str, parent_id: &str, goal: &str, context: &str, role: &str, worktree: bool, now_ms: i64) -> Result<String> {
-        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+        let space_id = self.live_space_id(space_id).unwrap_or_default();
         let id = new_id(now_ms);
         self.conn.execute(
             "INSERT INTO delegations (id, parent_id, goal, context, role, worktree, status, space_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'requested', ?7, ?8, ?8)",
@@ -1135,6 +1156,15 @@ mod tests {
         assert_eq!(j.spaces(true).unwrap().len(), 3);
         assert_eq!(j.recent(10).unwrap().len(), 4, "archived entries still visible from the hub");
         assert_eq!(j.add_in(&life.id, Kind::Note, "after archive", json!({}), 140).unwrap().space_id, "inbox");
+
+        // The Inbox keeps its name and purpose whatever is saved over it, but takes a brief.
+        let mut inbox = j.space(crate::spaces::INBOX_ID).unwrap().unwrap();
+        let purpose = inbox.purpose.clone();
+        inbox.name = "Renamed".into();
+        inbox.purpose = "something else".into();
+        inbox.brief = "unfiled things".into();
+        let saved = j.save_space(inbox, 150).unwrap();
+        assert_eq!((saved.name.as_str(), saved.handle.as_str(), saved.purpose.as_str(), saved.brief.as_str()), ("Inbox", "inbox", purpose.as_str(), "unfiled things"));
     }
 
     #[test]
@@ -1160,7 +1190,9 @@ mod tests {
         assert_eq!(new.space_id, dev.id);
         let d = j.add_delegation_in(&dev.id, "p", "goal", "", "", false, 4).unwrap();
         assert_eq!(j.get_delegation(&d).unwrap().unwrap().space_id, dev.id);
-        assert_eq!(j.add_delegation("p", "goal", "", "", false, 5).map(|id| j.get_delegation(&id).unwrap().unwrap().space_id).unwrap(), "inbox");
+        assert_eq!(j.add_delegation("p", "goal", "", "", false, 5).map(|id| j.get_delegation(&id).unwrap().unwrap().space_id).unwrap(), "", "a hub delegation has no space");
+        let inbox_d = j.add_delegation_in(crate::spaces::INBOX_ID, "p", "goal", "", "", false, 6).unwrap();
+        assert_eq!(j.get_delegation(&inbox_d).unwrap().unwrap().space_id, "inbox", "the Inbox space is kept apart from the hub");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1242,6 +1274,11 @@ mod tests {
         assert_eq!(j.lease("screen", 2_000).unwrap().unwrap().expires_at, 2_500);
         assert!(j.release_lease("screen", "b").unwrap());
         assert!(j.lease("screen", 2_000).unwrap().is_none());
+        // A lease dated far past its TTL (the clock was set back) does not lock the screen.
+        assert!(j.acquire_lease("screen", "a", None, "", 500, 1_000_000).unwrap());
+        assert!(!j.acquire_lease("screen", "b", None, "", 500, 1_000_100).unwrap());
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 900_000).unwrap(), "30 minutes earlier by the clock");
+        assert!(j.release_lease("screen", "b").unwrap());
         // Different resources have independent leases.
         assert!(j.acquire_lease("browser", "c", None, "", 500, 2_000).unwrap());
         assert!(j.acquire_lease("screen", "d", None, "", 500, 2_000).unwrap());

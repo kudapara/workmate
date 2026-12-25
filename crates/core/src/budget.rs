@@ -49,6 +49,23 @@ impl BudgetStatus {
         None
     }
 
+    /// The command that raises the cap that is used up, with `<amount>` left to fill in: the
+    /// space's own override when that is what set the cap, the global cap otherwise.
+    pub fn raise_hint(&self, space: Option<&Space>) -> Option<String> {
+        let monthly = if self.daily_cap.is_some_and(|c| self.daily_spent >= c) {
+            false
+        } else if self.monthly_cap.is_some_and(|c| self.monthly_spent >= c) {
+            true
+        } else {
+            return None;
+        };
+        let own = space.filter(|s| if monthly { s.overrides.monthly_budget_usd.is_some() } else { s.overrides.daily_budget_usd.is_some() });
+        Some(match own {
+            Some(space) => format!("space set {} {} <amount>", space.handle, if monthly { "monthly-budget" } else { "budget" }),
+            None => format!("budget set {} <amount>", if monthly { "monthly" } else { "daily" }),
+        })
+    }
+
     /// One line per cap, e.g. "today $0.42 of $5.00 · this month $3.10 (no cap)".
     pub fn summary(&self) -> String {
         let cap = |c: Option<f64>| c.map(|v| format!("${v:.2}")).unwrap_or_else(|| "no cap".to_owned());
