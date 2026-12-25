@@ -417,7 +417,7 @@ The server runs one conversation at a time.
 | What | Where |
 |---|---|
 | Journal, settings | macOS `~/Library/Application Support/Workmate`, Linux `~/.local/share/workmate`, Windows `%APPDATA%\Workmate` |
-| The socket a server listens on for SSH sessions | `sync.sock` in that folder, readable by its owner only |
+| The socket a server listens on for SSH sessions | `link/sync.sock` in that folder, open to its owner only |
 | This machine's own settings | `machine.json` in that folder: where the pet stands, the hotkeys, the agent's folder, the commands allowed to run unasked, and what the microphone and screen may be used for. `settings.json` holds only what is the same on every machine you use |
 | Pi's config and sessions | `pi/` inside that folder, separate from any Pi you use in a terminal |
 | Agent's scratch workspace | `workspace/` inside that folder |

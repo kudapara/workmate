@@ -96,6 +96,11 @@ impl Hub {
         let (changes, frames) = {
             // The session first, then the link: the same order everywhere.
             let mut session = self.session();
+            // A device with no server keeps no second copy of its journal. What it writes is
+            // still noted, and is copied the day it is linked.
+            if !self.serving && session.settings.sync_server.trim().is_empty() {
+                return;
+            }
             let mut guard = lock(&self.link);
             let Some(link) = guard.as_mut() else { return };
             let changes = match link.mirror.step(&session.journal, &incoming, now) {
@@ -428,7 +433,7 @@ const WS_TURN: Duration = Duration::from_millis(40);
 
 /// The socket a server listens on for SSH sessions, in its data folder.
 pub fn socket_path() -> std::path::PathBuf {
-    paths::data_dir().join("sync.sock")
+    paths::data_dir().join("link").join("sync.sock")
 }
 
 /// Listens for devices: on the local socket always, and on `listen` (an address such as
@@ -438,10 +443,14 @@ pub fn serve(hub: &Arc<Hub>, listen: Option<&str>) -> Result<(), String> {
     {
         use std::os::unix::fs::PermissionsExt;
         let path = socket_path();
+        // Only this user may open the socket: SSH decides who can become this user. It sits in
+        // a folder closed to everyone else before it exists, so there is no moment when another
+        // user of the machine could reach it.
+        let folder = path.parent().expect("the socket is in a folder");
+        std::fs::create_dir_all(folder).and_then(|()| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))).map_err(|e| format!("could not prepare {}: {e}", folder.display()))?;
         // A socket left by an earlier run cannot be bound again.
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|e| format!("could not listen on {}: {e}", path.display()))?;
-        // Only this user may open it. SSH decides who can become this user.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         let hub = hub.clone();
         std::thread::Builder::new()
