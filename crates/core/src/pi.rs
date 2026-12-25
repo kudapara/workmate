@@ -29,8 +29,9 @@ pub enum PiEvent {
     AgentStart,
     /// More reply text arrived.
     TextDelta(String),
-    /// One assistant message finished; `text` is its authoritative text, `error` a provider failure.
-    MessageEnd { text: String, error: Option<String> },
+    /// One assistant message finished; `text` is its authoritative text, `error` a provider failure,
+    /// `usage` what the call cost when the provider reported it.
+    MessageEnd { text: String, error: Option<String>, usage: Option<crate::budget::Usage> },
     ToolStart { id: String, tool: String, args: Value },
     ToolEnd { id: String, tool: String, is_error: bool, output: String },
     /// Pi has nothing left to do for this prompt.
@@ -47,6 +48,22 @@ pub enum PiEvent {
     SessionState { session_file: Option<String>, session_id: Option<String>, session_name: Option<String> },
     /// The process ended.
     Exited(Option<i32>),
+}
+
+/// Reads the token counts and cost Pi attaches to an assistant message, if present.
+fn usage_of(message: &Value) -> Option<crate::budget::Usage> {
+    let u = message.get("usage")?;
+    let n = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let cost = u.get("cost").and_then(|c| c.get("total")).and_then(Value::as_f64).unwrap_or(0.0);
+    Some(crate::budget::Usage {
+        provider: message.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        model: message.get("model").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        input: n("input"),
+        output: n("output"),
+        cache_read: n("cacheRead"),
+        cache_write: n("cacheWrite"),
+        cost_usd: cost,
+    })
 }
 
 fn text_of(content: &Value) -> String {
@@ -86,6 +103,7 @@ pub fn parse_record(line: &str) -> Option<PiEvent> {
             Some(PiEvent::MessageEnd {
                 text: text_of(message.get("content").unwrap_or(&Value::Null)),
                 error: if failed { Some(error.unwrap_or_else(|| "The model request failed.".into())) } else { error },
+                usage: usage_of(message),
             })
         }
         "tool_execution_start" => Some(PiEvent::ToolStart {
@@ -474,7 +492,7 @@ fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool, decisio
         }
     });
     if computer_use {
-        let mut env = json!({});
+        let mut env = json!({ "WORKMATE_HOME": data_dir.to_string_lossy() });
         // The driver reads native Wayland windows only when asked to; without this it sees just
         // the X11 apps running under XWayland.
         if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.eq_ignore_ascii_case("wayland")) {
@@ -525,11 +543,11 @@ mod tests {
         let thinking = r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}"#;
         assert_eq!(parse_record(thinking), None);
         let end = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"Hello "},{"type":"text","text":"there"}],"stopReason":"stop"}}"#;
-        assert_eq!(parse_record(end), Some(PiEvent::MessageEnd { text: "Hello there".into(), error: None }));
+        assert_eq!(parse_record(end), Some(PiEvent::MessageEnd { text: "Hello there".into(), error: None, usage: None }));
         let user = r#"{"type":"message_end","message":{"role":"user","content":"hi"}}"#;
         assert_eq!(parse_record(user), None);
         let failed = r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"401 invalid key"}}"#;
-        assert_eq!(parse_record(failed), Some(PiEvent::MessageEnd { text: String::new(), error: Some("401 invalid key".into()) }));
+        assert_eq!(parse_record(failed), Some(PiEvent::MessageEnd { text: String::new(), error: Some("401 invalid key".into()), usage: None }));
     }
 
     #[test]
@@ -620,4 +638,18 @@ mod tests {
         let failed = r#"{"type":"response","command":"get_state","success":false,"error":"nope"}"#;
         assert_eq!(parse_record(failed), Some(PiEvent::CommandFailed { command: "get_state".into(), error: "nope".into() }));
     }
+    #[test]
+    fn assistant_usage_is_parsed_with_cost_and_tokens() {
+        let line = r#"{"type":"message_end","message":{"role":"assistant","provider":"openrouter","model":"savant","content":[{"type":"text","text":"Done."}],"usage":{"input":1200,"output":340,"cacheRead":50,"cacheWrite":10,"totalTokens":1600,"cost":{"input":0.01,"output":0.02,"cacheRead":0.001,"cacheWrite":0.002,"total":0.033,"totalFromProvider":true}}}}"#;
+        match parse_record(line).unwrap() {
+            PiEvent::MessageEnd { text, error, usage } => {
+                assert_eq!((text.as_str(), error), ("Done.", None));
+                let u = usage.unwrap();
+                assert_eq!((u.provider.as_str(), u.model.as_str(), u.input, u.output, u.cache_read, u.cache_write), ("openrouter", "savant", 1200, 340, 50, 10));
+                assert!((u.cost_usd - 0.033).abs() < 1e-9);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
 }

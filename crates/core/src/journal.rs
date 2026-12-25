@@ -100,6 +100,41 @@ pub struct Delegation {
     pub updated_at: i64,
 }
 
+/// A durable background job: a task run in a space by its own agent session, independent of the
+/// main conversation. Stored in the journal so queued work survives a restart and running work
+/// is marked interrupted rather than silently lost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub id: String,
+    pub space_id: String,
+    pub title: String,
+    pub prompt: String,
+    /// `queued`, `running`, `done`, `failed`, `cancelled` or `interrupted`.
+    pub status: String,
+    pub result: String,
+    pub error: String,
+    pub receipt: String,
+    pub session_id: Option<String>,
+    /// Last progress line, for picking the work back up or showing it in the list.
+    pub checkpoint: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Job {
+    /// The short id shown in lists and typed to stop a job. It comes from the random part of
+    /// the id: the leading digits are the creation time, which jobs queued together share.
+    pub fn short_id(&self) -> &str {
+        let start = 12.min(self.id.len());
+        &self.id[start..(start + 8).min(self.id.len())]
+    }
+
+    /// Whether the job is still queued, running or interrupted, and so can be stopped.
+    pub fn is_open(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running" | "interrupted")
+    }
+}
+
 #[derive(Debug)]
 pub struct JournalError(pub String);
 
@@ -179,6 +214,62 @@ CREATE TABLE IF NOT EXISTS spaces (
     deleted_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS spaces_live ON spaces(deleted_at, handle);
+CREATE TABLE IF NOT EXISTS usage (
+    id          TEXT PRIMARY KEY,
+    space_id    TEXT NOT NULL DEFAULT 'inbox',
+    session_id  TEXT,
+    provider    TEXT NOT NULL DEFAULT '',
+    model       TEXT NOT NULL DEFAULT '',
+    input       INTEGER NOT NULL DEFAULT 0,
+    output      INTEGER NOT NULL DEFAULT 0,
+    cache_read  INTEGER NOT NULL DEFAULT 0,
+    cache_write INTEGER NOT NULL DEFAULT 0,
+    cost_usd    REAL NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_space ON usage(space_id, created_at);
+CREATE TABLE IF NOT EXISTS conversations (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    pi_session TEXT,
+    parent_id  TEXT,
+    role       TEXT NOT NULL DEFAULT '',
+    space_id   TEXT
+);
+CREATE INDEX IF NOT EXISTS conversations_recent ON conversations(updated_at);
+CREATE TABLE IF NOT EXISTS conversation_lines (
+    conversation_id TEXT NOT NULL,
+    id              TEXT NOT NULL,
+    ord             INTEGER NOT NULL,
+    body            TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, id)
+);
+CREATE INDEX IF NOT EXISTS conversation_lines_order ON conversation_lines(conversation_id, ord);
+CREATE TABLE IF NOT EXISTS jobs (
+    id         TEXT PRIMARY KEY,
+    space_id   TEXT NOT NULL DEFAULT 'inbox',
+    title      TEXT NOT NULL,
+    prompt     TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'queued',
+    result     TEXT NOT NULL DEFAULT '',
+    error      TEXT NOT NULL DEFAULT '',
+    receipt    TEXT NOT NULL DEFAULT '',
+    session_id TEXT,
+    checkpoint TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_space ON jobs(space_id, status, created_at);
+CREATE TABLE IF NOT EXISTS leases (
+    name        TEXT PRIMARY KEY,
+    holder      TEXT NOT NULL,
+    space_id    TEXT,
+    note        TEXT NOT NULL DEFAULT '',
+    acquired_at INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
+);
 ";
 
 /// A time-sortable unique id: 12 hex digits of milliseconds, then 16 of per-process randomness.
@@ -247,6 +338,11 @@ impl Journal {
             std::fs::create_dir_all(parent).map_err(|e| JournalError(e.to_string()))?;
         }
         Self::init(Connection::open(path)?)
+    }
+
+    /// The connection, for the modules of this crate that keep their own tables in the store.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// An in-memory journal, for tests and previews.
@@ -451,6 +547,204 @@ impl Journal {
             ),
             rusqlite::params_from_iter(params),
         )
+    }
+
+
+    /// Records what one model call cost, under the space it was spent in. Unknown spaces fall
+    /// back to Inbox. Returns the row's id.
+    pub fn record_usage(&self, space_id: &str, session_id: Option<&str>, usage: &crate::budget::Usage, now_ms: i64) -> Result<String> {
+        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+        let id = new_id(now_ms);
+        self.conn.execute(
+            "INSERT INTO usage (id, space_id, session_id, provider, model, input, output, cache_read, cache_write, cost_usd, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![id, space_id, session_id, usage.provider, usage.model, usage.input as i64, usage.output as i64, usage.cache_read as i64, usage.cache_write as i64, usage.cost_usd, now_ms],
+        )?;
+        Ok(id)
+    }
+
+    /// Total spend in USD for entries created in `[from_ms, to_ms)`, restricted to `space_ids`
+    /// (empty means every space).
+    pub fn spend_any(&self, space_ids: &[String], from_ms: i64, to_ms: i64) -> Result<f64> {
+        let (filter, args) = scope_filter(space_ids);
+        let mut params: Vec<rusqlite::types::Value> = vec![from_ms.into(), to_ms.into()];
+        params.extend(args.into_iter().map(Into::into));
+        let total: f64 = self.conn.query_row(
+            &format!("SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage WHERE created_at >= ?1 AND created_at < ?2{filter}"),
+            rusqlite::params_from_iter(params),
+            |row| row.get(0),
+        )?;
+        Ok(total)
+    }
+
+    /// How many usage rows exist for one space (for tests and the console).
+    pub fn usage_count(&self, space_id: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM usage WHERE space_id = ?1", [space_id], |row| row.get(0))?;
+        Ok(n as usize)
+    }
+
+    // ----- Leases: one holder at a time for a shared resource (the screen, a browser profile) -----
+
+    /// Tries to take the lease `name` for `holder`. Succeeds when it is free, already held by
+    /// the same holder, or expired; fails while another live holder owns it. Space is recorded
+    /// so a waiting agent can be told who has it.
+    pub fn acquire_lease(&self, name: &str, holder: &str, space_id: Option<&str>, note: &str, ttl_ms: i64, now_ms: i64) -> Result<bool> {
+        // Expired, or dated further ahead than any holder using this TTL could have written:
+        // the clock was set back since, and the lease would otherwise outlive its holder by as
+        // much. A live holder's heartbeat takes it again.
+        self.conn.execute("DELETE FROM leases WHERE name = ?1 AND (expires_at <= ?2 OR expires_at > ?2 + ?3)", params![name, now_ms, ttl_ms.max(1).saturating_mul(4)])?;
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO leases (name, holder, space_id, note, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, holder, space_id, note, now_ms, now_ms + ttl_ms.max(1)],
+        )?;
+        if changed > 0 {
+            return Ok(true);
+        }
+        // Already held by this holder: renew rather than fail.
+        Ok(self.conn.execute(
+            "UPDATE leases SET expires_at = ?3, space_id = COALESCE(?4, space_id), note = ?5 WHERE name = ?1 AND holder = ?2 AND expires_at > ?6",
+            params![name, holder, now_ms + ttl_ms.max(1), space_id, note, now_ms],
+        )? > 0)
+    }
+
+    /// Extends a lease this holder still owns. False if it expired or was lost.
+    pub fn renew_lease(&self, name: &str, holder: &str, ttl_ms: i64, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE leases SET expires_at = ?3 WHERE name = ?1 AND holder = ?2 AND expires_at > ?4",
+            params![name, holder, now_ms + ttl_ms.max(1), now_ms],
+        )? > 0)
+    }
+
+    /// Releases a lease if this holder owns it. False if it was free or held by someone else.
+    pub fn release_lease(&self, name: &str, holder: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM leases WHERE name = ?1 AND holder = ?2", params![name, holder])? > 0)
+    }
+
+    /// The live lease on `name` at `now_ms`, if any.
+    pub fn lease(&self, name: &str, now_ms: i64) -> Result<Option<crate::lease::Lease>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name, holder, space_id, note, acquired_at, expires_at FROM leases WHERE name = ?1 AND expires_at > ?2",
+                params![name, now_ms],
+                |row| {
+                    Ok(crate::lease::Lease {
+                        name: row.get(0)?,
+                        holder: row.get(1)?,
+                        space_id: row.get(2)?,
+                        note: row.get(3)?,
+                        acquired_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    // ----- Background jobs -----
+
+    fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+        Ok(Job {
+            id: row.get(0)?,
+            space_id: row.get(1)?,
+            title: row.get(2)?,
+            prompt: row.get(3)?,
+            status: row.get(4)?,
+            result: row.get(5)?,
+            error: row.get(6)?,
+            receipt: row.get(7)?,
+            session_id: row.get(8)?,
+            checkpoint: row.get(9)?,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    }
+
+    const JOB_COLUMNS: &'static str = "id, space_id, title, prompt, status, result, error, receipt, session_id, checkpoint, created_at, updated_at";
+
+    /// Queues a background job in a space. Unknown spaces fall back to Inbox. Returns its id.
+    pub fn add_job(&self, space_id: &str, prompt: &str, now_ms: i64) -> Result<String> {
+        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+        let prompt = prompt.trim();
+        let title: String = prompt.chars().take(64).collect();
+        let id = new_id(now_ms);
+        self.conn.execute(
+            "INSERT INTO jobs (id, space_id, title, prompt, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5)",
+            params![id, space_id, title, prompt, now_ms],
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<Option<Job>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM jobs WHERE id = ?1", Self::JOB_COLUMNS), [id], Self::row_to_job)
+            .optional()?)
+    }
+
+    /// Every job, newest first; optionally only one space's. `finished` false keeps only queued,
+    /// running and interrupted jobs.
+    pub fn jobs(&self, space_id: Option<&str>, include_finished: bool) -> Result<Vec<Job>> {
+        let mut sql = format!("SELECT {} FROM jobs WHERE 1 = 1", Self::JOB_COLUMNS);
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(space) = space_id {
+            sql.push_str(" AND space_id = ?");
+            params.push(space.to_owned().into());
+        }
+        if !include_finished {
+            sql.push_str(" AND status IN ('queued', 'running', 'interrupted')");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), Self::row_to_job)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Jobs waiting for the app to start them, oldest first.
+    pub fn requested_jobs(&self) -> Result<Vec<Job>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {} FROM jobs WHERE status = 'queued' ORDER BY created_at, id", Self::JOB_COLUMNS))?;
+        let rows = stmt.query_map([], Self::row_to_job)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Claims a queued job so only one runner starts it. False if it was already taken or cancelled.
+    pub fn claim_job(&self, id: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE jobs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'queued'", params![id, now_ms])? > 0)
+    }
+
+    /// Records where a running job has got to, for recovery and the job list.
+    pub fn progress_job(&self, id: &str, checkpoint: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET checkpoint = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'", params![id, checkpoint, now_ms])?;
+        Ok(())
+    }
+
+    /// Finishes a job with its report or failure. A finished job is not changed again unless the
+    /// same terminal status is written (idempotent for racing aborts).
+    pub fn finish_job(&self, id: &str, status: &str, result: &str, error: &str, receipt: &str, session_id: Option<&str>, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = ?2, result = ?3, error = ?4, receipt = ?5, session_id = COALESCE(?6, session_id), updated_at = ?7 WHERE id = ?1 AND status IN ('queued', 'running', 'interrupted')",
+            params![id, status, result, error, receipt, session_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Cancels a job that has not finished. Returns whether it changed.
+    pub fn cancel_job(&self, id: &str, why: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET status = 'cancelled', error = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('queued', 'running', 'interrupted')",
+            params![id, why, now_ms],
+        )? > 0)
+    }
+
+    /// Marks every running job as interrupted, with `why`. Called at start-up: queued jobs stay
+    /// queued and run once the app is back; a job that was mid-flight reports cleanly.
+    pub fn interrupt_jobs(&self, why: &str, now_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE jobs SET status = 'interrupted', error = ?1, updated_at = ?2 WHERE status = 'running'", params![why, now_ms])?)
+    }
+
+    /// How many jobs are queued or running right now.
+    pub fn active_jobs(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')", [], |row| row.get(0))?;
+        Ok(count as usize)
     }
 
     // ----- Spaces -----
@@ -947,6 +1241,94 @@ mod tests {
         let inbox_d = j.add_delegation_in(crate::spaces::INBOX_ID, "p", "goal", "", "", false, 6).unwrap();
         assert_eq!(j.get_delegation(&inbox_d).unwrap().unwrap().space_id, "inbox", "the Inbox space is kept apart from the hub");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_is_recorded_and_summed_per_space_and_window() {
+        use crate::budget::Usage;
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        let u = |cost: f64| Usage { provider: "openrouter".into(), model: "savant".into(), input: 100, output: 20, cache_read: 5, cache_write: 0, cost_usd: cost };
+        let a = j.record_usage(&dev.id, Some("s1"), &u(0.25), 100).unwrap();
+        j.record_usage(&dev.id, Some("s1"), &u(0.50), 200).unwrap();
+        j.record_usage("inbox", Some("s2"), &u(0.10), 150).unwrap();
+        assert!(!a.is_empty());
+        assert_eq!(j.usage_count(&dev.id).unwrap(), 2);
+        assert_eq!(j.spend_any(&[dev.id.clone()], 0, 1_000).unwrap(), 0.75);
+        assert!((j.spend_any(&[], 0, 1_000).unwrap() - 0.85).abs() < 1e-9, "hub sums every space");
+        assert!((j.spend_any(&[], 0, 150).unwrap() - 0.25).abs() < 1e-9, "half-open window: the entry at 150 is left out");
+        assert!(j.spend_any(&[dev.id.clone()], 500, 1_000).unwrap().abs() < 1e-9);
+        // Usage for an unknown or archived space falls back to Inbox rather than being lost.
+        assert_eq!(j.record_usage("nope", None, &u(0.01), 300).unwrap().len(), 28);
+        assert!((j.spend_any(&[crate::spaces::INBOX_ID.to_owned()], 0, 1_000).unwrap() - 0.11).abs() < 1e-9);
+    }
+
+    #[test]
+    fn jobs_queue_run_checkpoint_finish_cancel_and_interrupt() {
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        let a = j.add_job(&dev.id, "  fix the failing gate test and open a PR  ", 100).unwrap();
+        let b = j.add_job("inbox", "tidy the notes", 110).unwrap();
+        assert_eq!(j.active_jobs().unwrap(), 2);
+        let requested = j.requested_jobs().unwrap();
+        assert_eq!(requested.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec![a.as_str(), b.as_str()]);
+        assert_eq!(requested[0].space_id, dev.id);
+        assert_eq!(requested[0].title, "fix the failing gate test and open a PR");
+        assert_eq!(requested[0].status, "queued");
+        assert!(j.claim_job(&a, 120).unwrap());
+        assert!(!j.claim_job(&a, 121).unwrap(), "claimed once");
+        assert_eq!(j.requested_jobs().unwrap().len(), 1);
+        j.progress_job(&a, "bash: cargo test", 130).unwrap();
+        assert_eq!(j.get_job(&a).unwrap().unwrap().checkpoint, "bash: cargo test");
+        assert_eq!(j.jobs(Some(&dev.id), true).unwrap().len(), 1);
+        assert_eq!(j.jobs(None, true).unwrap().len(), 2);
+        // A running job interrupted by a restart reports cleanly; queued work survives.
+        assert_eq!(j.interrupt_jobs("Workmate restarted before the job finished.", 140).unwrap(), 1);
+        let got = j.get_job(&a).unwrap().unwrap();
+        assert_eq!((got.status.as_str(), got.error.as_str()), ("interrupted", "Workmate restarted before the job finished."));
+        assert_eq!(j.jobs(None, false).unwrap().iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec![b.as_str(), a.as_str()], "newest first");
+        // An interrupted job can be queued again by hand? No: finish_job closes it.
+        j.finish_job(&a, "done", "Tests pass; PR opened.", "", "Receipt: 3 commands", Some("child-9"), 150).unwrap();
+        let got = j.get_job(&a).unwrap().unwrap();
+        assert_eq!((got.status.as_str(), got.result.as_str(), got.session_id.as_deref()), ("done", "Tests pass; PR opened.", Some("child-9")));
+        j.finish_job(&a, "failed", "changed?", "late error", "", None, 151).unwrap();
+        assert_eq!(j.get_job(&a).unwrap().unwrap().status, "done", "a finished job is not rewritten");
+        assert!(j.cancel_job(&b, "Stopped by the user.", 160).unwrap());
+        assert!(!j.cancel_job(&b, "again", 161).unwrap());
+        assert_eq!(j.get_job(&b).unwrap().unwrap().status, "cancelled");
+        assert_eq!(j.active_jobs().unwrap(), 0);
+        // A job for a missing or archived space lands in Inbox.
+        assert_eq!(j.add_job("missing", "x", 170).map(|id| j.get_job(&id).unwrap().unwrap().space_id).unwrap(), "inbox");
+    }
+
+    #[test]
+    fn leases_are_exclusive_renewable_expiring_and_releasable() {
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        assert!(j.acquire_lease("screen", "a", Some(&dev.id), "click", 1_000, 100).unwrap());
+        assert!(!j.acquire_lease("screen", "b", None, "", 1_000, 150).unwrap(), "b cannot take a live lease");
+        let held = j.lease("screen", 150).unwrap().unwrap();
+        assert_eq!((held.holder.as_str(), held.space_id.as_deref()), ("a", Some(dev.id.as_str())));
+        assert!(j.renew_lease("screen", "a", 1_000, 900).unwrap());
+        assert_eq!(j.lease("screen", 900).unwrap().unwrap().expires_at, 1_900);
+        assert!(!j.renew_lease("screen", "b", 1_000, 900).unwrap(), "only the holder renews");
+        assert!(!j.release_lease("screen", "b").unwrap(), "only the holder releases");
+        // Expiry frees it for the next holder, even without a release.
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 1_900).unwrap());
+        assert_eq!(j.lease("screen", 1_900).unwrap().unwrap().holder, "b");
+        // Same holder re-acquiring renews instead of being refused.
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 2_000).unwrap());
+        assert_eq!(j.lease("screen", 2_000).unwrap().unwrap().expires_at, 2_500);
+        assert!(j.release_lease("screen", "b").unwrap());
+        assert!(j.lease("screen", 2_000).unwrap().is_none());
+        // A lease dated far past its TTL (the clock was set back) does not lock the screen.
+        assert!(j.acquire_lease("screen", "a", None, "", 500, 1_000_000).unwrap());
+        assert!(!j.acquire_lease("screen", "b", None, "", 500, 1_000_100).unwrap());
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 900_000).unwrap(), "30 minutes earlier by the clock");
+        assert!(j.release_lease("screen", "b").unwrap());
+        // Different resources have independent leases.
+        assert!(j.acquire_lease("browser", "c", None, "", 500, 2_000).unwrap());
+        assert!(j.acquire_lease("screen", "d", None, "", 500, 2_000).unwrap());
     }
 
 }
