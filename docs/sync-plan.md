@@ -121,10 +121,14 @@ All three merge correctly, so the choice rests on the rest:
 - cr-sqlite was not run. Its last release is from January 2024, and it would have to ship as a
   loadable SQLite extension inside a signed Mac app. It is ruled out on upkeep, not on a test.
 
-One rule found by the test: a conversation's lines must be a top-level list named after the
-conversation, not a list inside a shared map. Two devices that each start the same conversation
-offline would otherwise each create a list under the same key, and one device's lines would be
-lost on merge.
+One rule found by the test: a conversation's lines must hang off a top-level container named
+after the conversation, not a child of one shared map. Two devices that each start the same
+conversation offline would otherwise each create a child under the same key, and one device's
+lines would be lost on merge.
+
+Conversation lines are not append-only, as first assumed: the session puts the sentence summing
+up a turn in front of the reply, and rewrites it when the summary arrives. So a line has an id
+and a place, in the store and in the merged copy alike, and a changed line replaces the old one.
 
 The semantics are:
 
