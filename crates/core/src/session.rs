@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::approval::{self, Decision, Policy};
 use crate::budget;
-use crate::command::{self, BudgetAction, Command, SkillAction, SpaceAction};
+use crate::command::{self, BudgetAction, Command, JobAction, SkillAction, SpaceAction};
 use crate::journal::{self, Entry, Journal, Kind};
 use crate::pi::PiEvent;
 use crate::pomodoro::{self, Pomodoro};
@@ -111,6 +111,8 @@ pub enum Effect {
     FetchSkill(&'static str),
     /// Download this repository URL, then hand the result to [`Session::repo_fetched`].
     FetchRepo(String),
+    /// Stop a background job: the app aborts its agent and marks the job cancelled.
+    CancelJob(String),
 }
 
 /// What a sentence from the summary model is for.
@@ -414,6 +416,93 @@ impl Session {
         spaces::resolve(&self.settings, self.current_space().as_ref())
     }
 
+    /// Queues, lists or stops background jobs, one per space.
+    fn job_command(&mut self, action: JobAction, now_ms: i64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let spaces = self.journal.spaces(true).unwrap_or_default();
+        let space_name = |id: &str| spaces.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_else(|| "Inbox".to_owned());
+        match action {
+            JobAction::List(query) => {
+                let filter = match query {
+                    None => None,
+                    Some(q) => match self.journal.find_space(&q) {
+                        Ok(Some(space)) => Some(space.id),
+                        Ok(None) => {
+                            self.say(Role::Pet, format!("No space called \"{q}\". Type \"spaces\" to see them."), now_ms);
+                            return effects;
+                        }
+                        Err(e) => {
+                            self.say(Role::System, e, now_ms);
+                            return effects;
+                        }
+                    },
+                };
+                let jobs = self.journal.jobs(filter.as_deref(), true).unwrap_or_default();
+                if jobs.is_empty() {
+                    self.say(Role::Pet, "No background jobs yet. Start one with: work in <space>: <task>", now_ms);
+                } else {
+                    let lines = jobs
+                        .iter()
+                        .take(12)
+                        .map(|j| {
+                            let mut line = format!("{} · {}: {} · {}", j.status, space_name(&j.space_id), j.title, j.short_id());
+                            let detail = if !j.result.trim().is_empty() {
+                                j.result.trim().lines().next().unwrap_or("").chars().take(80).collect::<String>()
+                            } else if !j.error.trim().is_empty() {
+                                j.error.trim().chars().take(80).collect()
+                            } else if !j.checkpoint.trim().is_empty() {
+                                j.checkpoint.trim().chars().take(80).collect()
+                            } else {
+                                String::new()
+                            };
+                            if !detail.is_empty() {
+                                line.push_str(&format!(" — {detail}"));
+                            }
+                            line
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.say(Role::Pet, format!("Background jobs (newest first):\n{lines}\nStop one with: jobs stop <id>"), now_ms);
+                }
+            }
+            JobAction::Start { space, goal } => match self.journal.find_space(&space) {
+                Ok(Some(space)) => {
+                    match budget::status(&self.journal, &self.settings, Some(&space), now_ms, self.utc_offset_secs) {
+                        Ok(status) if status.reason().is_some() => {
+                            let why = status.reason().unwrap_or_default();
+                            self.say(Role::Pet, format!("{}: {why}. Raise the cap with \"{}\" before starting more work.", space.name, status.raise_hint(Some(&space)).unwrap_or_default()), now_ms);
+                            return effects;
+                        }
+                        _ => {}
+                    }
+                    match self.journal.add_job(&space.id, &goal, now_ms) {
+                        Ok(_) => self.say(Role::Pet, format!("Queued in {}: {goal}\nIt runs in its own session, in the background, and keeps going while we talk here. Track it with: jobs", space.name), now_ms),
+                        Err(e) => self.say(Role::System, e.to_string(), now_ms),
+                    }
+                }
+                Ok(None) => self.say(Role::Pet, format!("No space called \"{space}\". Type \"spaces\" to see them."), now_ms),
+                Err(e) => self.say(Role::System, e, now_ms),
+            },
+            JobAction::Stop(query) => {
+                // The id as the list shows it, or the start of the full one. Jobs that can still
+                // be stopped are looked at first, and a prefix that fits several stops none.
+                let needle = query.trim().to_lowercase();
+                let matching: Vec<_> = self.journal.jobs(None, true).unwrap_or_default().into_iter().filter(|j| j.short_id().starts_with(&needle) || j.id.to_lowercase().starts_with(&needle)).collect();
+                let open: Vec<_> = matching.iter().filter(|j| j.is_open()).collect();
+                match (open.as_slice(), matching.first()) {
+                    ([job], _) => {
+                        self.say(Role::Pet, format!("Stopping job {}: {}", job.short_id(), job.title), now_ms);
+                        effects.push(Effect::CancelJob(job.id.clone()));
+                    }
+                    ([], Some(job)) => self.say(Role::Pet, format!("Job {} is already {}.", job.short_id(), job.status), now_ms),
+                    ([], None) => self.say(Role::Pet, format!("No job with id starting \"{query}\". Type \"jobs\" to see them."), now_ms),
+                    (several, _) => self.say(Role::Pet, format!("\"{query}\" fits {} running jobs ({}). Type more of the id.", several.len(), several.iter().map(|j| j.short_id()).collect::<Vec<_>>().join(", ")), now_ms),
+                }
+            }
+        }
+        effects
+    }
+
     /// Shows spend and caps, or sets the global caps.
     fn budget_command(&mut self, action: BudgetAction, now_ms: i64) -> Vec<Effect> {
         let mut effects = Vec::new();
@@ -619,7 +708,12 @@ impl Session {
                     Ok(true) => {
                         let was_active = self.settings.active_spaces.iter().any(|s| s == &space.id);
                         self.settings.active_spaces.retain(|s| s != &space.id);
-                        self.say(Role::Pet, format!("Archived {}. Its journal entries are still in the hub.", space.name), now_ms);
+                        // Its background jobs go with it: they would otherwise run with the hub's
+                        // settings, in a space that no longer takes part in anything.
+                        let open: Vec<String> = self.journal.jobs(Some(&space.id), false).unwrap_or_default().into_iter().map(|j| j.id).collect();
+                        let stopped = if open.is_empty() { String::new() } else { format!(" Stopped {} background job(s) there.", open.len()) };
+                        effects.extend(open.into_iter().map(Effect::CancelJob));
+                        self.say(Role::Pet, format!("Archived {}. Its journal entries are still in the hub.{stopped}", space.name), now_ms);
                         if was_active {
                             self.spaces_changed();
                             effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
@@ -804,6 +898,17 @@ impl Session {
         if parsed == Command::Empty {
             return effects;
         }
+        // "work on the login bug: it fails after an hour" has the shape of a job command, and so
+        // does "job description for a designer". Several words that name no space are a sentence
+        // for the agent; one unknown word is more likely a mistyped handle, and is answered as such.
+        let parsed = match parsed {
+            Command::Job(JobAction::Start { ref space, .. }) | Command::Job(JobAction::List(Some(ref space)))
+                if space.split_whitespace().count() > 1 && matches!(self.journal.find_space(space), Ok(None)) =>
+            {
+                Command::Ask(input.trim().to_owned())
+            }
+            other => other,
+        };
         self.spoken = false;
         // A request typed while the agent works waits its turn, if the user set things up that
         // way. It joins the conversation when it is sent, not before.
@@ -1058,6 +1163,7 @@ impl Session {
             Command::Meeting(action) => effects.push(Effect::Meeting(action)),
             Command::Space(action) => effects.extend(self.space_command(action, now_ms)),
             Command::Budget(action) => effects.extend(self.budget_command(action, now_ms)),
+            Command::Job(action) => effects.extend(self.job_command(action, now_ms)),
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
                     // Words typed while an approval waits are the answer to it: no, and here is why.
@@ -2650,6 +2756,68 @@ mod tests {
         assert!(last(&s).contains("Client Acme: today $1.10 of $2.00"), "{}", last(&s));
         assert_eq!(s.submit("budget set daily off", T0 + 12), [Effect::SaveSettings]);
         assert_eq!(s.settings.daily_budget_usd, None);
+    }
+
+    #[test]
+    fn background_jobs_queue_list_stop_and_respect_budgets() {
+        let mut s = session();
+        s.submit("space new Workmate Dev", T0);
+        s.submit("space new Life", T0 + 1);
+        // Queueing while a conversation is busy is allowed: it runs independently.
+        s.activity = Activity::Thinking;
+        assert_eq!(s.submit("work in workmate-dev: fix the failing gate test", T0 + 2), []);
+        assert!(last(&s).contains("Queued in Workmate Dev: fix the failing gate test"), "{}", last(&s));
+        let jobs = s.journal.jobs(None, true).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "queued");
+        assert_eq!(jobs[0].space_id, s.journal.find_space("workmate-dev").unwrap().unwrap().id);
+        assert_eq!(s.journal.active_jobs().unwrap(), 1);
+        let _ = s.submit("work Life: book the flights", T0 + 3);
+        // Listing shows every job with its space and status; a space name filters.
+        let _ = s.submit("jobs", T0 + 4);
+        assert!(last(&s).contains("queued · Workmate Dev: fix the failing gate test") && last(&s).contains("queued · Life: book the flights"), "{}", last(&s));
+        let _ = s.submit("jobs life", T0 + 5);
+        assert!(last(&s).contains("book the flights") && !last(&s).contains("failing gate"), "{}", last(&s));
+        // Stopping by the id the list shows asks the app to cancel that job's agent. Jobs queued
+        // close together share the start of their full ids (the time), so that start stops none.
+        let newest = s.journal.jobs(None, false).unwrap()[0].clone();
+        let _ = s.submit("jobs", T0 + 6);
+        assert!(last(&s).contains(newest.short_id()), "{}", last(&s));
+        assert!(s.submit(&format!("jobs stop {}", &newest.id[..6]), T0 + 6).is_empty());
+        assert!(last(&s).contains("fits 2 running jobs"), "{}", last(&s));
+        let effects = s.submit(&format!("jobs stop {}", newest.short_id()), T0 + 6);
+        assert_eq!(effects, [Effect::CancelJob(newest.id.clone())], "{effects:?}");
+        // A finished job is not stopped again, and does not hide a running one.
+        s.journal.cancel_job(&newest.id, "Stopped by the user.", T0 + 6).unwrap();
+        assert!(s.submit(&format!("jobs stop {}", newest.short_id()), T0 + 6).is_empty());
+        assert!(last(&s).contains("is already cancelled"), "{}", last(&s));
+        let effects = s.submit(&format!("jobs stop {}", &newest.id[..6]), T0 + 6);
+        assert_eq!(effects, [Effect::CancelJob(jobs[0].id.clone())], "the one job still open");
+        // The whole task is kept, however long; only the title is cut for lists.
+        let long = format!("fix the failing gate test in crates/core, then open a PR and post the link in the journal {}", "x".repeat(40));
+        s.submit(&format!("work in life: {long}"), T0 + 6);
+        let queued = s.journal.jobs(None, false).unwrap()[0].clone();
+        assert_eq!((queued.prompt.as_str(), queued.title.chars().count()), (long.as_str(), 64));
+        // Sentences that only look like job commands go to the agent.
+        s.activity = Activity::Idle;
+        for sentence in ["work on the login bug: the token refresh fails after 1h", "job description for a senior designer"] {
+            assert_eq!(s.submit(sentence, T0 + 6), [Effect::Prompt(sentence.into())], "{sentence}");
+            s.activity = Activity::Idle;
+        }
+        // Archiving a space stops the jobs still open in it.
+        let effects = s.submit("space archive life", T0 + 6);
+        assert_eq!(effects, [Effect::CancelJob(queued.id.clone())]);
+        assert!(last(&s).contains("Stopped 1 background job(s)"), "{}", last(&s));
+        s.activity = Activity::Thinking;
+        // A task for a missing space is refused, not queued.
+        let _ = s.submit("work in nowhere: do a thing", T0 + 7);
+        assert!(last(&s).contains("No space called \"nowhere\""), "{}", last(&s));
+        // A space that has spent its cap does not take new background work.
+        s.submit("space set workmate-dev budget 0", T0 + 8);
+        s.journal.record_usage(&jobs[0].space_id, None, &crate::budget::Usage { cost_usd: 0.01, ..Default::default() }, T0 + 9).unwrap();
+        let _ = s.submit("work in workmate-dev: another task", T0 + 10);
+        assert!(last(&s).contains("the daily budget is reached") && last(&s).contains("space set workmate-dev budget"), "{}", last(&s));
+        assert_eq!(s.journal.jobs(None, true).unwrap().len(), 3, "nothing new was queued");
     }
 
 }
