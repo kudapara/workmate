@@ -140,7 +140,7 @@ fn an_allowed_command_runs_and_the_reply_arrives() {
     let trouble: Vec<_> = events.iter().filter(|e| matches!(e, PiEvent::Diagnostic(text) if text.to_lowercase().contains("extension"))).collect();
     assert!(trouble.is_empty(), "both extensions load cleanly: {trouble:#?}");
     assert!(events.iter().any(|e| matches!(e, PiEvent::ToolEnd { tool, is_error: false, .. } if tool == "bash")), "{events:#?}");
-    assert!(events.iter().any(|e| matches!(e, PiEvent::MessageEnd { text, error: None, usage: None } if text == "All done.")), "{events:#?}");
+    assert!(events.iter().any(|e| matches!(e, PiEvent::MessageEnd { text, error: None, .. } if text == "All done.")), "{events:#?}");
 }
 
 /// The summary path, against the real Pi: a separate one-shot run with no tools returns the

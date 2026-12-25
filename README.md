@@ -37,11 +37,13 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   not a hard limit. A space's `always-allow` list and folder replace the global ones for approvals
   while it is current. Workers inherit their parent's space. Entries and spaces carry
   sync-friendly ids, versions and tombstones, and existing journals migrate into the Inbox space on
-  first open. Every assistant message's tokens and cost are metered into a usage ledger under
-  the space that spent them; `budget` shows spend and caps for the hub (all spaces) and each
+  first open. The tokens and cost of every message from the main agent and its workers are
+  metered into a usage ledger under the space that spent them (the one-off calls to the summary
+  model and the decisions model's screen calls are not metered yet); `budget` shows spend and caps for the hub (all spaces) and each
   space, and `budget set daily 5` / `budget set monthly 80` / `budget set daily off` set the
-  global caps a space inherits. A space that reaches its cap refuses new requests and stops the
-  agent after the message that crossed it, until the cap is raised.
+  global caps a space inherits. A space that reaches its cap refuses new requests until the cap is
+  raised; an agent or worker whose message crossed it may finish that reply, and is stopped if it
+  reaches for another tool. A worker counts against the cap of the space it was delegated in.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.

@@ -231,7 +231,9 @@ pub fn parse(input: &str) -> Command {
                 _ => Command::Ask(input.to_owned()),
             }
         }
-        "budget" | "budgets" | "spend" => {
+        // Only these forms, so a request that starts with "budget" or "spend" reaches the agent.
+        "spend" if tail.is_empty() => Command::Budget(BudgetAction::List),
+        "budget" | "budgets" => {
             let (sub, rest) = head_tail(tail);
             match sub.as_str() {
                 "" | "list" | "status" if rest.is_empty() => Command::Budget(BudgetAction::List),
@@ -252,8 +254,9 @@ pub fn parse(input: &str) -> Command {
                     };
                     Command::Budget(BudgetAction::Set { monthly, amount: amount.flatten() })
                 }
-                "set" => Command::Ask(input.to_owned()),
-                _ => Command::Budget(BudgetAction::Show(tail.to_owned())),
+                // One word is a space's handle (or "hub"); anything longer is a sentence.
+                _ if rest.is_empty() && sub != "set" => Command::Budget(BudgetAction::Show(tail.to_owned())),
+                _ => Command::Ask(input.to_owned()),
             }
         }
         "open" | "resume" | "continue" if matches!(head_tail(tail).0.as_str(), "session" | "conversation" | "chat") && !head_tail(tail).1.is_empty() => Command::OpenSession(head_tail(tail).1.to_owned()),
@@ -483,7 +486,10 @@ mod tests {
         assert_eq!(parse("budget set daily off"), Command::Budget(BudgetAction::Set { monthly: false, amount: None }));
         assert!(matches!(parse("budget set weekly 5"), Command::Ask(_)));
         assert!(matches!(parse("budget set daily lots"), Command::Ask(_)));
-        assert!(matches!(parse("budget my time this week"), Command::Budget(BudgetAction::Show(_))));
+        assert_eq!(parse("spend"), Command::Budget(BudgetAction::List));
+        for sentence in ["budget my time this week", "spend 20 minutes reviewing the auth PR", "budget set", "spend less"] {
+            assert_eq!(parse(sentence), Command::Ask(sentence.into()), "{sentence}");
+        }
     }
 
 }

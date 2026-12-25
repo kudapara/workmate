@@ -180,6 +180,9 @@ pub struct Session {
     pub queue: VecDeque<String>,
     /// The model error of the turn under way, if it had one, for the notification at its end.
     turn_error: Option<String>,
+    /// Set when a message of the turn under way crossed the budget: what to say when the turn is
+    /// stopped. It is stopped only if it goes on to do more; a final reply is left to finish.
+    over_budget: Option<String>,
     pub agent: AgentStatus,
     /// Local UTC offset in seconds, for "today" and clock display.
     pub utc_offset_secs: i64,
@@ -223,6 +226,7 @@ impl Session {
             gates: VecDeque::new(),
             queue: VecDeque::new(),
             turn_error: None,
+            over_budget: None,
             agent: AgentStatus::Off("The agent has not started yet.".into()),
             utc_offset_secs,
             last_input_at: now_ms,
@@ -261,6 +265,7 @@ impl Session {
         self.gates.clear();
         self.queue.clear();
         self.turn_error = None;
+        self.over_budget = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.last_input_at = now_ms;
@@ -283,6 +288,7 @@ impl Session {
         self.gates.clear();
         self.queue.clear();
         self.turn_error = None;
+        self.over_budget = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.space_id = stored.space_id.clone();
@@ -1086,6 +1092,10 @@ impl Session {
             self.say(Role::Pet, format!("{saved}. Set up the agent and I will write notes from the next one."), now_ms);
         } else if self.is_busy() {
             self.say(Role::Pet, format!("{saved}. I'm in the middle of something else; ask me for the notes when I'm done."), now_ms);
+        } else if let Some(refusal) = self.budget_refusal(now_ms) {
+            // The notes are a model call over the whole transcript, like any other request.
+            self.say(Role::Pet, format!("{saved}. I did not write notes: the budget is used up."), now_ms);
+            self.say(Role::System, refusal, now_ms);
         } else {
             self.say(Role::Pet, format!("{saved}. Writing the notes now."), now_ms);
             self.activity = Activity::Thinking;
@@ -1111,17 +1121,36 @@ impl Session {
         Vec::new()
     }
 
+    /// Why no new work may start right now, when the current space (or the hub) has used up a
+    /// cap, as a message that names the command that raises that cap.
+    fn budget_refusal(&self, now_ms: i64) -> Option<String> {
+        let space = self.current_space();
+        let status = budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs).ok()?;
+        let why = status.reason()?;
+        let who = space.as_ref().map(|s| s.name.as_str()).unwrap_or("Workmate");
+        let hint = status.raise_hint(space.as_ref()).unwrap_or_default();
+        Some(format!("{who}: {why}. Raise it with \"{hint}\"{}.", if space.is_some() { ", or switch space" } else { "" }))
+    }
+
+    /// Records what one model call cost under the current space (the Inbox in the hub), and
+    /// returns the budget status afterwards. Also used for a message that arrives after its
+    /// agent was replaced: the provider bills it either way.
+    pub fn meter(&mut self, usage: &budget::Usage, now_ms: i64) -> Option<(budget::BudgetStatus, Option<Space>)> {
+        if !(usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0) {
+            return None;
+        }
+        let space = self.current_space();
+        let _ = self.journal.record_usage(&space.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned()), Some(&self.session_id), usage, now_ms);
+        budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs).ok().map(|status| (status, space))
+    }
+
     /// Hands a request to the agent: a new turn when it is free, a steer of the one under way
     /// when it is not.
     fn ask(&mut self, text: String, now_ms: i64) -> Vec<Effect> {
         // A space that has spent its cap does not start new work until the cap is raised.
-        let space = self.current_space();
-        if let Ok(status) = budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs) {
-            if let Some(why) = status.reason() {
-                let who = space.as_ref().map(|s| format!("{}: ", s.name)).unwrap_or_else(|| "Workmate: ".to_owned());
-                self.say(Role::System, format!("{who}{why}. Raise it with \"budget set daily <amount>\" or \"space set <space> budget <amount>\", or switch space."), now_ms);
-                return Vec::new();
-            }
+        if let Some(refusal) = self.budget_refusal(now_ms) {
+            self.say(Role::System, refusal, now_ms);
+            return Vec::new();
         }
         self.log(Kind::Ask, &text, json!({}), now_ms);
         if self.activity == Activity::Idle {
@@ -1130,6 +1159,7 @@ impl Session {
             self.progress_anchor = self.transcript.len();
             self.progress_request = text.clone();
             self.turn_error = None;
+            self.over_budget = None;
         }
         vec![Effect::Prompt(text)]
     }
@@ -1151,6 +1181,13 @@ impl Session {
     /// starts a turn when nothing is running.
     pub fn send_queued(&mut self, index: usize, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
+        // Checked before the request leaves the queue, so one that cannot be sent is not lost.
+        if index < self.queue.len() {
+            if let Some(refusal) = self.budget_refusal(now_ms) {
+                self.say(Role::System, refusal, now_ms);
+                return Vec::new();
+            }
+        }
         let Some(text) = self.queue.remove(index) else { return Vec::new() };
         if self.agent != AgentStatus::Ready {
             self.queue.insert(index.min(self.queue.len()), text);
@@ -1286,6 +1323,19 @@ impl Session {
     /// Handles one event from the agent.
     pub fn on_agent(&mut self, event: PiEvent, now_ms: i64) -> Vec<Effect> {
         let mut effects = Vec::new();
+        // The budget ran out earlier in this turn and the agent wants to carry on: stop it here,
+        // before the next tool runs and the next message is paid for.
+        if matches!(event, PiEvent::ToolStart { .. } | PiEvent::Gate { .. }) {
+            if let Some(said) = self.over_budget.take() {
+                self.say(Role::System, said, now_ms);
+                effects.extend(self.deny_all_gates(now_ms));
+                if let PiEvent::Gate { request_id, .. } = event {
+                    effects.push(Effect::AnswerGate { request_id, allow: false });
+                }
+                effects.push(Effect::Abort);
+                return effects;
+            }
+        }
         match event {
             PiEvent::AgentStart => {
                 self.activity = Activity::Thinking;
@@ -1310,18 +1360,13 @@ impl Session {
                     self.say(Role::System, format!("The model request failed: {error}"), now_ms);
                     self.turn_error = Some(error);
                 }
-                if let Some(usage) = &usage {
-                    if usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0 {
-                        let space = self.current_space();
-                        let _ = self.journal.record_usage(&space.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned()), Some(&self.session_id), usage, now_ms);
-                        if let Ok(status) = budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs) {
-                            if let Some(why) = status.reason() {
-                                let who = space.as_ref().map(|s| format!("Space {}", s.name)).unwrap_or_else(|| "Workmate".to_owned());
-                                self.say(Role::System, format!("{who} has reached its budget: {why}. Stopping; raise it with \"budget set daily <amount>\" or \"space set <space> budget <amount>\"."), now_ms);
-                                effects.push(Effect::Abort);
-                            }
-                        }
-                    }
+                if let Some((status, space)) = usage.as_ref().and_then(|usage| self.meter(usage, now_ms)) {
+                    // Not stopped here: this may be the final reply, with the work complete. The
+                    // turn is stopped when it next reaches for a tool (see the top of `on_agent`).
+                    self.over_budget = status.reason().map(|why| {
+                        let who = space.as_ref().map(|s| format!("Space {}", s.name)).unwrap_or_else(|| "Workmate".to_owned());
+                        format!("{who} has reached its budget: {why}. Stopping; raise it with \"{}\".", status.raise_hint(space.as_ref()).unwrap_or_default())
+                    });
                 }
             }
             PiEvent::ToolStart { tool, args, .. } => {
@@ -1363,7 +1408,13 @@ impl Session {
                 self.progress_request.clear();
                 self.activity = Activity::Idle;
                 self.streaming.clear();
-                let next = if aborted || error.is_some() || self.agent != AgentStatus::Ready { None } else { self.queue.pop_front() };
+                self.over_budget = None;
+                // With the budget used up the queue stays as it is: sending would only lose it.
+                let refusal = if aborted || error.is_some() || self.agent != AgentStatus::Ready || self.queue.is_empty() { None } else { self.budget_refusal(now_ms) };
+                let next = if aborted || error.is_some() || self.agent != AgentStatus::Ready || refusal.is_some() { None } else { self.queue.pop_front() };
+                if let Some(refusal) = refusal {
+                    self.say(Role::System, format!("{refusal} What is queued will wait."), now_ms);
+                }
                 if let Some(text) = next {
                     // The next request in the queue takes its turn.
                     self.say(Role::User, text.clone(), now_ms);
@@ -1417,6 +1468,7 @@ impl Session {
                 self.streaming.clear();
                 let code = code.map(|c| format!(" (exit code {c})")).unwrap_or_default();
                 self.turn_error = None;
+                self.over_budget = None;
                 self.agent = AgentStatus::Off(format!("The agent process stopped{code}. Press \"Restart agent\", or type \"restart agent\", to bring it back."));
                 effects.push(Effect::Attention { title: "The agent stopped".into(), body: "Open Workmate to restart it.".into() });
             }
@@ -2555,15 +2607,38 @@ mod tests {
         // Still under the cap: work goes ahead.
         s.activity = Activity::Idle;
         assert_eq!(s.submit("keep going", T0 + 4), [Effect::Prompt("keep going".into())]);
-        // The next message crosses the cap: the agent is aborted and told why.
+        // The next message crosses the cap. A final reply is left to finish; a turn that reaches
+        // for another tool is stopped there and told why, naming the cap that tripped.
         s.activity = Activity::Thinking;
         let effects = s.on_agent(PiEvent::MessageEnd { text: "More.".into(), error: None, usage: Some(usage(0.50)) }, T0 + 5);
-        assert!(effects.contains(&Effect::Abort), "{effects:?}");
-        assert!(last(&s).contains("has reached its budget") && last(&s).contains("daily budget is reached ($1.10 of $1.00)"), "{}", last(&s));
+        assert!(!effects.contains(&Effect::Abort), "{effects:?}");
+        let effects = s.on_agent(PiEvent::Gate { request_id: "g1".into(), tool: "bash".into(), input: json!({"command": "make"}) }, T0 + 5);
+        assert_eq!(effects, [Effect::AnswerGate { request_id: "g1".into(), allow: false }, Effect::Abort]);
+        assert!(last(&s).contains("has reached its budget") && last(&s).contains("daily budget is reached ($1.10 of $1.00)") && last(&s).contains("space set client-acme budget <amount>"), "{}", last(&s));
+        // A request queued during that turn is not lost when the turn settles over budget.
+        s.settings.queue_while_busy = true;
+        s.queue.push_back("queued while busy".into());
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 5);
+        assert_eq!(s.queue.len(), 1, "the queue is kept");
+        assert!(last(&s).contains("What is queued will wait"), "{}", last(&s));
+        assert!(s.send_queued(0, T0 + 5).is_empty());
+        assert_eq!(s.queue.len(), 1, "sending by hand does not lose it either");
+        s.queue.clear();
         // New requests are refused before any prompt is sent.
         s.activity = Activity::Idle;
         assert!(s.submit("one more thing", T0 + 6).is_empty());
-        assert!(last(&s).contains("Client Acme: the daily budget is reached") && last(&s).contains("budget set daily"), "{}", last(&s));
+        assert!(last(&s).contains("Client Acme: the daily budget is reached") && last(&s).contains("space set client-acme budget <amount>"), "{}", last(&s));
+        // Meeting notes are a request like any other.
+        s.settings.meeting_notes = true;
+        assert!(s.meeting_ended("Standup", 15, "we talked", "/tmp/standup.md", T0 + 6).is_empty());
+        assert!(last(&s).contains("the daily budget is reached"), "{}", last(&s));
+        // The monthly cap names its own command, and the global one when the space has none.
+        s.submit("space set client-acme budget inherit", T0 + 6);
+        s.submit("budget set monthly 1", T0 + 6);
+        assert!(s.submit("and another", T0 + 6).is_empty());
+        assert!(last(&s).contains("the monthly budget is reached") && last(&s).contains("\"budget set monthly <amount>\""), "{}", last(&s));
+        s.submit("budget set monthly off", T0 + 6);
+        s.submit("space set client-acme budget 1", T0 + 6);
         // Raising the cap lets work resume.
         let _ = s.submit("space set client-acme budget inherit", T0 + 7);
         assert_eq!(s.submit("budget set daily 2", T0 + 8), [Effect::SaveSettings]);
