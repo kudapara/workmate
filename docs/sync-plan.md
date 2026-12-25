@@ -89,11 +89,44 @@ Rules of thumb:
 
 Use an established CRDT library rather than hand-written clocks and resolvers: the difficult
 cases (concurrent delete and edit, duplicated and reordered delivery, long-offline peers) are
-where hand-rolled sync breaks, and they are what these libraries are tested on. Choosing one is
-the first task of M0 (§10); candidates to evaluate are Automerge, Loro, Yrs and cr-sqlite, the
-last being a SQLite extension that merges tables directly and so fits the existing store.
+where hand-rolled sync breaks, and they are what these libraries are tested on.
 
-Whatever the library, the semantics are:
+**The library is Loro.** Automerge 0.13, Loro 1.21 and Yrs 0.28 were each run on this shape in
+December 2026: journal rows as a map of maps, conversations as lists.
+
+| | Automerge | Loro | Yrs |
+|---|---|---|---|
+| Random merge test, 300 runs of 3 devices | all pass | all pass | all pass |
+| Build 10,000 rows, 2,000 edits, 500 deletes | 1,028 ms | 69 ms | 39 ms |
+| That journal on disk (3.06 MB of text) | 0.54 MB | 3.38 MB, 2.83 MB trimmed | 3.71 MB |
+| Load it | 135 ms | 7 ms | 32 ms |
+| One edit on the wire | 107 bytes | 92 bytes | 9,120 bytes |
+| Merge two devices, 2,000 offline changes each | 116 ms | 28 ms | 28 ms |
+| Build a 20,000-line conversation | 2,068 ms | 54 ms | 30 ms |
+| Crates pulled in | 46 | 104 | 34 |
+| Clean release build, 8 cores | 21 s | 37 s | 8 s |
+
+All three merge correctly, so the choice rests on the rest:
+
+- Loro sends exactly what the other side lacks, given its version, which is the request both
+  transports make on reconnect. It keeps whole numbers whole, keeps history (who changed what,
+  for audit) and can drop history before a point (§3.3). It costs the most crates and the
+  longest build.
+- Yrs is the lightest and as fast, but the plain "what changed since" call resends the full
+  list of deletions every time (the 9 KB above, growing with every delete), numbers come back
+  as floats, and it keeps no history.
+- Automerge is 15 to 40 times slower to write here and cannot drop history. Its small files
+  are partly the test's doing: the test text is built from sixteen words and compresses far
+  better than real notes will.
+- cr-sqlite was not run. Its last release is from January 2024, and it would have to ship as a
+  loadable SQLite extension inside a signed Mac app. It is ruled out on upkeep, not on a test.
+
+One rule found by the test: a conversation's lines must be a top-level list named after the
+conversation, not a list inside a shared map. Two devices that each start the same conversation
+offline would otherwise each create a list under the same key, and one device's lines would be
+lost on merge.
+
+The semantics are:
 
 - **Add-only data** (entries, usage rows, conversation lines, job progress): a set keyed by id.
   Adding the same id twice is a no-op. Ids stay client-generated and time-sortable, as today.
@@ -349,16 +382,15 @@ Decided:
 
 - Clients are fully usable offline for hours or days and sync when they reach the VPS.
 - The VPS is the authority for coordination and can run work itself.
-- Convergent state uses a CRDT library, not hand-written merge rules.
+- Convergent state uses a CRDT library, not hand-written merge rules. The library is Loro (§3.2).
 - The first server is a single self-hosted program with SQLite.
 - Two transports from the first server release, one protocol: SSH for machines that can be given
   access to the VPS, WebSocket over TLS with invitations for those that cannot.
 
 Open:
 
-1. Which CRDT library (M0 decides, by test).
-2. May the VPS agent run with auto-approve for jobs the owner marks as trusted, or does every
+1. May the VPS agent run with auto-approve for jobs the owner marks as trusted, or does every
    gated action always wait for a person?
-3. How large an offline allowance a device gets by default, as a share of what is left.
-4. Team keys: personal only at first, or a team-held key from M4?
-5. Mobile: native shells around the Rust core, or a cross-platform UI layer?
+2. How large an offline allowance a device gets by default, as a share of what is left.
+3. Team keys: personal only at first, or a team-held key from M4?
+4. Mobile: native shells around the Rust core, or a cross-platform UI layer?
