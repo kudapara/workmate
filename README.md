@@ -22,6 +22,18 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   timestamped entry in a local SQLite file with full-text search.
 - **The agent.** Anything that is not a built-in command goes to Pi with your chosen provider and
   key. It can search and write the journal, start the timer, read files and run commands.
+- **Spaces.** A space is a project-scoped slice of Workmate: its own brief, journal scope, persona
+  (totem, name, colour), models, key and daily/monthly budget caps, tool/skill allowlists, worker
+  limits and working folder. Everything it does not set is inherited from the global settings, so
+  a space stores only its differences. `space new Workmate Dev for the repo`, `space use workmate-dev`,
+  `space off`, `spaces`, `space brief <name>: <text>`, `space set <name> <key> <value>` (model,
+  provider, key, budget, monthly-budget, cwd, computer-use, tools, skills, always-allow, totem,
+  pet-name, color, greeting, purpose), `space info <name>`, `space archive <name>`. Several spaces
+  can be active at once: reads cover every active space and journal writes go to the most recently
+  entered one. The agent process is told which space it runs in (`WORKMATE_SPACE`), and its journal
+  tools act inside that space; workers inherit their parent's space. Entries and spaces carry
+  sync-friendly ids, versions and tombstones, and existing journals migrate into the Inbox space on
+  first open.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.

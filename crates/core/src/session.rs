@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approval::{self, Decision, Policy};
-use crate::command::{self, Command, SkillAction};
+use crate::command::{self, Command, SkillAction, SpaceAction};
 use crate::journal::{self, Entry, Journal, Kind};
 use crate::pi::PiEvent;
 use crate::pomodoro::{self, Pomodoro};
 use crate::progress::Progress;
 use crate::settings::Settings;
 use crate::skills;
+use crate::spaces::{self, Space};
 
 /// Who a transcript line is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +279,12 @@ impl Session {
         self.turn_error = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
+        // Returning to a conversation brings its space back to the front, if it still exists.
+        if let Some(id) = &stored.space_id {
+            if !self.settings.active_spaces.iter().any(|s| s == id) && self.journal.space(id).ok().flatten().is_some_and(|s| s.deleted_at.is_none()) {
+                self.settings.active_spaces.push(id.clone());
+            }
+        }
         self.last_input_at = now_ms;
     }
 
@@ -291,6 +298,7 @@ impl Session {
             pi_session: self.pi_session.clone(),
             parent_id: self.parent_id.clone(),
             role: self.role.clone(),
+            space_id: self.current_space().map(|s| s.id),
             lines: self.transcript.clone(),
         }
     }
@@ -338,13 +346,250 @@ impl Session {
     }
 
     fn log(&mut self, kind: Kind, body: &str, meta: Value, now_ms: i64) -> Option<Entry> {
-        match self.journal.add(kind, body, meta, now_ms) {
+        match self.journal.add_in(&self.write_space(), kind, body, meta, now_ms) {
             Ok(entry) => Some(entry),
             Err(e) => {
                 self.say(Role::System, format!("Could not save to the journal: {e}"), now_ms);
                 None
             }
         }
+    }
+
+    /// The active spaces, in the order they were opened, skipping any that were archived or
+    /// deleted since. Empty in the main hub.
+    pub fn active_spaces(&self) -> Vec<Space> {
+        let live = self.journal.spaces(false).unwrap_or_default();
+        self.settings.active_spaces.iter().filter_map(|id| live.iter().find(|s| &s.id == id).cloned()).collect()
+    }
+
+    /// The current space: the most recently entered active space. Journal writes go here.
+    pub fn current_space(&self) -> Option<Space> {
+        self.active_spaces().pop()
+    }
+
+    /// The space id journal writes go to: the current space, or Inbox in the hub.
+    fn write_space(&self) -> String {
+        self.current_space().map(|s| s.id).unwrap_or_else(|| spaces::INBOX_ID.to_owned())
+    }
+
+    /// The space ids reads cover: every active space, or none (meaning all) in the hub.
+    fn scope_ids(&self) -> Vec<String> {
+        self.active_spaces().into_iter().map(|s| s.id).collect()
+    }
+
+    /// The settings in force right now: global settings with the current space's overrides applied.
+    pub fn resolved(&self) -> spaces::Resolved {
+        spaces::resolve(&self.settings, self.current_space().as_ref())
+    }
+
+    /// Runs a space command and returns what the app must do about it.
+    fn space_command(&mut self, action: SpaceAction, now_ms: i64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match action {
+            SpaceAction::List => {
+                let active = self.active_spaces();
+                let all = self.journal.spaces(false).unwrap_or_default();
+                if all.is_empty() {
+                    self.say(Role::Pet, "No spaces yet. Create one with: space new <name>", now_ms);
+                } else {
+                    let current = active.last().map(|s| s.id.clone());
+                    let lines = all
+                        .iter()
+                        .map(|s| {
+                            let mark = match (&current, active.iter().any(|a| a.id == s.id)) {
+                                (Some(c), _) if *c == s.id => "●",
+                                (_, true) => "○",
+                                _ => "·",
+                            };
+                            let purpose = if s.purpose.is_empty() { String::new() } else { format!(" — {}", s.purpose) };
+                            format!("{mark} {} (@{}){purpose}", s.name, s.handle)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let hint = if active.is_empty() {
+                        "Hub mode: you see every space's journal. Enter one with: space use <name>".to_owned()
+                    } else {
+                        format!("Active: {}. Notes go to {}.", active.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "), current.and_then(|id| all.iter().find(|s| s.id == id)).map(|s| s.name.as_str()).unwrap_or("the hub"))
+                    };
+                    self.say(Role::Pet, format!("Spaces (● current, ○ active):\n{lines}\n{hint}"), now_ms);
+                }
+            }
+            SpaceAction::New { name, purpose } => match self.journal.create_space(&name, &purpose, now_ms) {
+                Ok(space) => {
+                    self.say(Role::Pet, format!("Created space {} (@{}).{} Enter it with: space use {}", space.name, space.handle, if space.purpose.is_empty() { String::new() } else { format!(" {}", space.purpose) }, space.handle), now_ms);
+                }
+                Err(e) => self.say(Role::System, e.to_string(), now_ms),
+            },
+            SpaceAction::Use(query) => {
+                if self.is_busy() {
+                    self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then switch spaces.", now_ms);
+                    return effects;
+                }
+                match self.journal.find_space(&query) {
+                    Ok(Some(space)) => {
+                        if self.settings.active_spaces.iter().any(|s| s == &space.id) {
+                            // Already active: move it to the front so it becomes the current one.
+                            self.settings.active_spaces.retain(|s| s != &space.id);
+                        } else if let Some(old) = self.settings.active_spaces.iter().position(|s| self.journal.space(s).ok().flatten().is_none_or(|x| x.deleted_at.is_some())) {
+                            self.settings.active_spaces.remove(old);
+                        }
+                        self.settings.active_spaces.push(space.id.clone());
+                        let resolved = spaces::resolve(&self.settings, Some(&space));
+                        let greeting = if resolved.greeting.is_empty() {
+                            format!("Entered {}. Active: {}.", space.name, self.active_spaces().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))
+                        } else {
+                            resolved.greeting.clone()
+                        };
+                        self.say(Role::Pet, greeting, now_ms);
+                        effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                    }
+                    Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"spaces\" to see them."), now_ms),
+                    Err(e) => self.say(Role::System, e, now_ms),
+                }
+            }
+            SpaceAction::Off(query) => {
+                if self.is_busy() {
+                    self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then leave a space.", now_ms);
+                    return effects;
+                }
+                match query {
+                    None => {
+                        if self.settings.active_spaces.is_empty() {
+                            self.say(Role::Pet, "No space is active; you are already in the hub.", now_ms);
+                        } else {
+                            self.settings.active_spaces.clear();
+                            self.say(Role::Pet, "Left every space. You are back in the hub: every journal is in view.", now_ms);
+                            effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                        }
+                    }
+                    Some(query) => match self.journal.find_space(&query) {
+                        Ok(Some(space)) => {
+                            let before = self.settings.active_spaces.len();
+                            self.settings.active_spaces.retain(|s| s != &space.id);
+                            if self.settings.active_spaces.len() == before {
+                                self.say(Role::Pet, format!("{} is not active.", space.name), now_ms);
+                            } else {
+                                self.say(Role::Pet, format!("Left {}. Active: {}.", space.name, if self.settings.active_spaces.is_empty() { "hub".to_owned() } else { self.active_spaces().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ") }), now_ms);
+                                effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                            }
+                        }
+                        Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"spaces\" to see them."), now_ms),
+                        Err(e) => self.say(Role::System, e, now_ms),
+                    },
+                }
+            }
+            SpaceAction::Brief { name, text } => match self.journal.find_space(&name) {
+                Ok(Some(mut space)) => {
+                    space.brief = text;
+                    match self.journal.save_space(space.clone(), now_ms) {
+                        Ok(_) => self.say(Role::Pet, format!("Updated the brief for {}.", space.name), now_ms),
+                        Err(e) => self.say(Role::System, e.to_string(), now_ms),
+                    }
+                }
+                Ok(None) => self.say(Role::Pet, format!("No space called \"{name}\". Type \"spaces\" to see them."), now_ms),
+                Err(e) => self.say(Role::System, e, now_ms),
+            },
+            SpaceAction::Set { name, key, value } => match self.journal.find_space(&name) {
+                Ok(Some(space)) => {
+                    let id = space.id.clone();
+                    let current = self.current_space().is_some_and(|s| s.id == id);
+                    match self.configure_space(space, &key, &value) {
+                        Ok(updated) => match self.journal.save_space(updated.clone(), now_ms) {
+                            Ok(_) => {
+                                self.say(Role::Pet, format!("Set {} for {}.", key, updated.name), now_ms);
+                                if current {
+                                    effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                                }
+                            }
+                            Err(e) => self.say(Role::System, e.to_string(), now_ms),
+                        },
+                        Err(e) => self.say(Role::System, e, now_ms),
+                    }
+                }
+                Ok(None) => self.say(Role::Pet, format!("No space called \"{name}\". Type \"spaces\" to see them."), now_ms),
+                Err(e) => self.say(Role::System, e, now_ms),
+            },
+            SpaceAction::Archive(query) => match self.journal.find_space(&query) {
+                Ok(Some(space)) => match self.journal.archive_space(&space.id, now_ms) {
+                    Ok(true) => {
+                        self.settings.active_spaces.retain(|s| s != &space.id);
+                        self.say(Role::Pet, format!("Archived {}. Its journal entries are still in the hub.", space.name), now_ms);
+                        effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                    }
+                    Ok(false) => self.say(Role::Pet, format!("{} is already archived.", space.name), now_ms),
+                    Err(e) => self.say(Role::System, e.to_string(), now_ms),
+                },
+                Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"spaces\" to see them."), now_ms),
+                Err(e) => self.say(Role::System, e, now_ms),
+            },
+            SpaceAction::Show(query) => match self.journal.find_space(&query) {
+                Ok(Some(space)) => {
+                    let r = spaces::resolve(&self.settings, Some(&space));
+                    let active = self.settings.active_spaces.iter().any(|s| s == &space.id);
+                    let mut lines = vec![format!("{} (@{}){}", space.name, space.handle, if active { " · active" } else { "" })];
+                    if !space.purpose.is_empty() {
+                        lines.push(space.purpose.clone());
+                    }
+                    if !space.brief.is_empty() {
+                        lines.push(format!("Brief: {}", space.brief));
+                    }
+                    lines.push(format!("Pet: {} · provider {} · model {}", r.pet_name, if r.provider.is_empty() { "global" } else { &r.provider }, if r.model.is_empty() { "default" } else { &r.model }));
+                    if let Some(b) = r.daily_budget_usd {
+                        lines.push(format!("Daily budget: ${b:.2}"));
+                    }
+                    if let Some(b) = r.monthly_budget_usd {
+                        lines.push(format!("Monthly budget: ${b:.2}"));
+                    }
+                    if let Some(k) = &r.key_ref {
+                        lines.push(format!("Key: {k}"));
+                    }
+                    self.say(Role::Pet, lines.join("\n"), now_ms);
+                }
+                Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"spaces\" to see them."), now_ms),
+                Err(e) => self.say(Role::System, e, now_ms),
+            },
+        }
+        effects
+    }
+
+    /// Applies one `space set` override to a space, returning the changed space. Lists take
+    /// comma-separated values; `inherit` (or an empty value) clears an override.
+    fn configure_space(&mut self, mut space: Space, key: &str, value: &str) -> Result<Space, String> {
+        let v = value.trim();
+        let cleared = matches!(v.to_lowercase().as_str(), "inherit" | "clear" | "none" | "default") || v.is_empty();
+        let opt = |v: &str| if cleared { None } else { Some(v.to_owned()) };
+        let list = |v: &str| if cleared { None } else { Some(v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>()) };
+        let onoff = || match v.to_lowercase().as_str() {
+            "on" | "true" | "yes" | "1" => Ok(true),
+            "off" | "false" | "no" | "0" | "inherit" | "default" => Ok(false),
+            _ => Err(format!("expected on or off, got \"{v}\"")),
+        };
+        match key.to_lowercase().as_str() {
+            "model" => space.overrides.model = opt(v),
+            "provider" => space.overrides.provider = opt(v),
+            "summary-model" | "summarizer" => space.overrides.summary_model = opt(v),
+            "decision-model" | "decider" => space.overrides.decision_model = opt(v),
+            "child-model" => space.overrides.child_model = opt(v),
+            "key" | "key-ref" => space.overrides.key_ref = opt(v),
+            "budget" | "daily-budget" => {
+                space.overrides.daily_budget_usd = if cleared { None } else { Some(v.parse::<f64>().ok().filter(|b| *b >= 0.0).ok_or_else(|| format!("expected a dollar amount, got \"{v}\""))?) };
+            }
+            "monthly-budget" => {
+                space.overrides.monthly_budget_usd = if cleared { None } else { Some(v.parse::<f64>().ok().filter(|b| *b >= 0.0).ok_or_else(|| format!("expected a dollar amount, got \"{v}\""))?) };
+            }
+            "cwd" | "folder" => space.overrides.agent_cwd = opt(v),
+            "computer-use" => space.overrides.computer_use = if cleared { None } else { Some(onoff()?) },
+            "tools" => space.overrides.tools = list(v),
+            "skills" => space.overrides.skills = list(v),
+            "always-allow" => space.overrides.always_allow = if cleared { None } else { Some(v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()) },
+            "totem" => space.persona.totem = opt(v),
+            "pet-name" | "name" => space.persona.name = opt(v),
+            "color" | "colour" => space.persona.color = opt(v),
+            "greeting" => space.persona.greeting = opt(v),
+            "purpose" => space.purpose = if cleared { String::new() } else { v.to_owned() },
+            other => return Err(format!("unknown setting \"{other}\". Try: model, provider, key, budget, monthly-budget, cwd, computer-use, tools, skills, always-allow, totem, pet-name, color, greeting, purpose")),
+        }
+        Ok(space)
     }
 
     /// The most recent line the pet or Workmate said, for the speech bubble.
@@ -411,7 +656,7 @@ impl Session {
 
     fn recap(&mut self, label: &str, days_back: i64, now_ms: i64) {
         let (from, to) = self.day_range(now_ms, days_back);
-        match self.journal.between(from, to) {
+        match self.journal.between_any(&self.scope_ids(), from, to) {
             Ok(entries) => {
                 let kept: Vec<Entry> = entries.into_iter().filter(|e| !matches!(e.kind, Kind::Reply | Kind::Action)).collect();
                 let mut text = format!("{label}: {}", journal::digest(&kept));
@@ -499,7 +744,7 @@ impl Session {
             }
             Command::Done(text) => {
                 let needle = text.to_lowercase();
-                let open = self.journal.of_kind(Kind::Todo, true, 200).unwrap_or_default();
+                let open = self.journal.of_kind_any(&self.scope_ids(), Kind::Todo, true, 200).unwrap_or_default();
                 match open.iter().find(|e| e.body.to_lowercase().contains(&needle)) {
                     Some(todo) => {
                         self.journal.set_done(&todo.id, true, now_ms).ok();
@@ -509,7 +754,7 @@ impl Session {
                     None => self.say(Role::Pet, format!("I found no open todo matching \"{text}\"."), now_ms),
                 }
             }
-            Command::Search(text) => match self.journal.search(&text, 8) {
+            Command::Search(text) => match self.journal.search_any(&self.scope_ids(), &text, 8) {
                 Ok(found) if found.is_empty() => self.say(Role::Pet, format!("Nothing in the journal matches \"{text}\"."), now_ms),
                 Ok(found) => {
                     let lines = found
@@ -535,7 +780,7 @@ impl Session {
             Command::Today => self.recap("Today", 0, now_ms),
             Command::Yesterday => self.recap("Yesterday", 1, now_ms),
             Command::Todos => {
-                let open = self.journal.of_kind(Kind::Todo, true, 20).unwrap_or_default();
+                let open = self.journal.of_kind_any(&self.scope_ids(), Kind::Todo, true, 20).unwrap_or_default();
                 if open.is_empty() {
                     self.say(Role::Pet, "No open todos.", now_ms);
                 } else {
@@ -687,6 +932,7 @@ impl Session {
                 },
             },
             Command::Meeting(action) => effects.push(Effect::Meeting(action)),
+            Command::Space(action) => effects.extend(self.space_command(action, now_ms)),
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
                     // Words typed while an approval waits are the answer to it: no, and here is why.
@@ -1219,7 +1465,7 @@ impl Session {
 
     /// Open sticky notes, oldest first.
     pub fn stickies(&self) -> Vec<Entry> {
-        let mut notes = self.journal.of_kind(Kind::Sticky, true, 12).unwrap_or_default();
+        let mut notes = self.journal.of_kind_any(&self.scope_ids(), Kind::Sticky, true, 12).unwrap_or_default();
         notes.reverse();
         notes
     }
@@ -1943,4 +2189,113 @@ mod tests {
         s.on_agent(PiEvent::Exited(Some(1)), T0 + 3);
         assert!(matches!(&s.agent, AgentStatus::Off(reason) if reason.contains("exit code 1")));
     }
+    #[test]
+    fn spaces_scope_the_journal_and_stack_active_spaces() {
+        let mut s = session();
+        assert_eq!(s.submit("space new Workmate Dev for the repo", T0), []);
+        assert!(last(&s).contains("Created space Workmate Dev (@workmate-dev)"), "{}", last(&s));
+        assert_eq!(s.submit("space new Life", T0 + 1), []);
+        // In the hub: writes go to Inbox and reads see everything.
+        s.submit("note: hub thought", T0 + 2);
+        assert_eq!(s.journal.recent(1).unwrap()[0].space_id, "inbox");
+
+        let effects = s.submit("space use workmate-dev", T0 + 3);
+        assert_eq!(effects, [Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.active_spaces.len(), 1);
+        assert!(last(&s).contains("Entered Workmate Dev"), "{}", last(&s));
+        s.submit("note: gate rewrite", T0 + 4);
+        let dev_id = s.current_space().unwrap().id.clone();
+        assert_eq!(s.journal.recent(1).unwrap()[0].space_id, dev_id);
+
+        // A second space can be active at once; the newest is current and gets the writes.
+        assert_eq!(s.submit("space use life", T0 + 5), [Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.active_spaces().len(), 2);
+        s.submit("todo: fix the bike", T0 + 6);
+        let life_id = s.current_space().unwrap().id.clone();
+        assert_eq!(s.journal.recent(1).unwrap()[0].space_id, life_id);
+        // Reads cover every active space, but not the hub-only note.
+        s.submit("todos", T0 + 7);
+        assert!(last(&s).contains("fix the bike") && !last(&s).contains("hub thought"), "{}", last(&s));
+        s.submit("find gate", T0 + 8);
+        assert!(last(&s).contains("gate rewrite"), "{}", last(&s));
+        s.submit("find hub thought", T0 + 9);
+        assert!(last(&s).contains("Nothing in the journal"), "{}", last(&s));
+
+        // Entering an already-active space moves it to the front.
+        assert_eq!(s.submit("space use workmate-dev", T0 + 10), [Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.current_space().unwrap().id, dev_id);
+        assert_eq!(s.settings.active_spaces, vec![life_id.clone(), dev_id.clone()]);
+
+        // Overrides resolve global -> space.
+        s.settings.provider = "anthropic".into();
+        s.settings.model = "claude".into();
+        s.submit("space set workmate-dev model savant", T0 + 11);
+        assert_eq!(s.resolved().model, "savant");
+        assert_eq!(s.resolved().provider, "anthropic");
+        s.submit("space set workmate-dev model inherit", T0 + 12);
+        assert_eq!(s.resolved().model, "claude");
+
+        // Leaving one, leaving all, and archiving while busy.
+        assert_eq!(s.submit("space off workmate-dev", T0 + 13), [Effect::SaveSettings, Effect::RestartAgent]);
+        assert_eq!(s.settings.active_spaces, vec![life_id.clone()]);
+        assert_eq!(s.submit("space off", T0 + 14), [Effect::SaveSettings, Effect::RestartAgent]);
+        assert!(s.settings.active_spaces.is_empty() && s.current_space().is_none());
+        assert_eq!(s.write_space(), "inbox");
+        s.submit("space use life", T0 + 15);
+        s.activity = Activity::Thinking;
+        assert!(s.submit("space off life", T0 + 16).is_empty());
+        assert!(last(&s).contains("I'm in the middle of something"), "{}", last(&s));
+        s.activity = Activity::Idle;
+        let _ = s.submit("space archive life", T0 + 17);
+        assert!(s.settings.active_spaces.is_empty());
+        assert!(s.journal.find_space("life").unwrap().is_none());
+        // Archived life entries are still visible from the hub.
+        s.submit("todos", T0 + 18);
+        assert!(last(&s).contains("fix the bike"), "{}", last(&s));
+    }
+
+    #[test]
+    fn a_space_can_hold_persona_key_and_budget_overrides() {
+        let mut s = session();
+        s.submit("space new Client Acme", T0);
+        s.submit("space use client-acme", T0 + 1);
+        for (i, cmd) in [
+            "space set client-acme model openrouter/savant",
+            "space set client-acme key acme-key",
+            "space set client-acme budget 5",
+            "space set client-acme monthly-budget 80",
+            "space set client-acme computer-use off",
+            "space set client-acme tools journal_search,journal_add",
+            "space set client-acme skills research",
+            "space set client-acme totem nzou",
+            "space set client-acme pet-name Tembo",
+            "space set client-acme color #ff8800",
+            "space set client-acme greeting Ready when you are.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.settings.computer_use = true;
+            let _ = s.submit(cmd, T0 + 2 + i as i64);
+        }
+        let r = s.resolved();
+        assert_eq!(r.model, "openrouter/savant");
+        assert_eq!(r.key_ref.as_deref(), Some("acme-key"));
+        assert_eq!(r.daily_budget_usd, Some(5.0));
+        assert_eq!(r.monthly_budget_usd, Some(80.0));
+        assert!(!r.computer_use, "space override narrows the global setting");
+        assert!(r.allows_tool("journal_search") && !r.allows_tool("pomodoro_start"));
+        assert!(r.allows_skill("research") && !r.allows_skill("other"));
+        assert_eq!((r.totem.as_str(), r.pet_name.as_str(), r.color.as_deref()), ("nzou", "Tembo", Some("#ff8800")));
+        assert_eq!(r.greeting, "Ready when you are.");
+        // Clearing an override hands the field back to the global settings.
+        let _ = s.submit("space set client-acme key inherit", T0 + 30);
+        let _ = s.submit("space set client-acme budget inherit", T0 + 31);
+        assert_eq!(s.resolved().key_ref, None);
+        assert_eq!(s.resolved().daily_budget_usd, None);
+        // Show reports what is in force.
+        let _ = s.submit("space info client-acme", T0 + 32);
+        assert!(last(&s).contains("Tembo") && last(&s).contains("openrouter/savant") && last(&s).contains("Monthly budget: $80.00"), "{}", last(&s));
+    }
+
 }

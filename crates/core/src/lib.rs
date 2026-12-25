@@ -9,6 +9,7 @@
 //! - [`pi`]: the client for the Pi agent sidecar (`pi --mode rpc`, JSON lines over stdio).
 //! - [`mcp`]: a small MCP server exposing the journal to the agent.
 //! - [`meeting`]: listening to a call: noticing it, cutting it into utterances, the transcript.
+//! - [`spaces`]: project-scoped slices of Workmate that inherit from the global settings.
 //! - [`settings`] and [`paths`]: where things live on each platform.
 
 pub mod approval;
@@ -27,6 +28,7 @@ pub mod session;
 pub mod sessions;
 pub mod settings;
 pub mod skills;
+pub mod spaces;
 pub mod voice;
 
 /// Milliseconds since the Unix epoch.

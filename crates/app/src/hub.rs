@@ -775,6 +775,26 @@ impl Hub {
     }
 
     /// Starts (or restarts) the Pi sidecar from the current settings.
+    /// Global settings with a space's overrides layered on, together with the resolved view the
+    /// agent start needs (key name, persona, limits). `space_id` of `None` resolves the hub.
+    fn effective_settings(&self, space_id: Option<&str>) -> (Settings, workmate_core::spaces::Resolved) {
+        let s = self.session();
+        let space = space_id.and_then(|id| s.journal.space(id).ok().flatten()).filter(|x| x.deleted_at.is_none());
+        let resolved = workmate_core::spaces::resolve(&s.settings, space.as_ref());
+        let mut eff = s.settings.clone();
+        eff.provider = resolved.provider.clone();
+        eff.model = resolved.model.clone();
+        eff.summary_model = resolved.summary_model.clone();
+        eff.decision_model = resolved.decision_model.clone();
+        eff.child_model = resolved.child_model.clone();
+        eff.computer_use = resolved.computer_use;
+        eff.agent_cwd = resolved.agent_cwd.clone();
+        eff.max_children = resolved.max_children;
+        eff.max_depth = resolved.max_depth;
+        eff.always_allow = resolved.always_allow.clone();
+        (eff, resolved)
+    }
+
     pub fn start_agent(self: &Arc<Self>) {
         if self.headless {
             return;
@@ -783,14 +803,20 @@ impl Hub {
         if let Some(old) = lock(&self.pi).take() {
             std::thread::spawn(move || old.shutdown());
         }
-        let settings = self.session().settings.clone();
+        let space_id = self.session().current_space().map(|s| s.id);
+        let active_spaces: Vec<String> = self.session().active_spaces().into_iter().map(|s| s.id).collect();
+        let (settings, resolved) = self.effective_settings(space_id.as_deref());
         let provider = settings.provider.trim().to_lowercase();
         if provider.is_empty() {
             return self.set_agent_off("No AI provider is set up yet. Open the console (tray icon, then Console) and choose one under Setup.");
         }
         let mut env = Vec::new();
-        match (settings::api_key_env(&provider), stored_key(&provider)) {
+        let key_name = resolved.key_ref.clone().unwrap_or_else(|| provider.clone());
+        match (settings::api_key_env(&provider), stored_key(&key_name)) {
             (Some(var), Some(key)) => env.push((var.to_owned(), key)),
+            (Some(_), None) if resolved.key_ref.is_some() => {
+                return self.set_agent_off(format!("No API key named {key_name} is stored for this space. Add one in the console under Setup, or clear the space's key with: space set <space> key inherit"));
+            }
             (Some(var), None) if std::env::var_os(var).is_none() => {
                 return self.set_agent_off(format!("No API key is stored for {provider}. Add one in the console under Setup."));
             }
@@ -829,6 +855,10 @@ impl Hub {
         env.push(("WORKMATE_AGENT_DEPTH".to_owned(), "0".to_owned()));
         env.push(("WORKMATE_MAX_DEPTH".to_owned(), settings.max_depth.max(1).to_string()));
         env.push(("WORKMATE_MAX_CHILDREN".to_owned(), settings.max_children.max(1).to_string()));
+        if let Some(id) = &space_id {
+            env.push(("WORKMATE_SPACE".to_owned(), id.clone()));
+        }
+        env.push(("WORKMATE_ACTIVE_SPACES".to_owned(), active_spaces.join(",")));
         let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         // In a macOS app bundle the agent ships in Contents/Resources, next to Contents/MacOS.
         let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
@@ -854,12 +884,12 @@ impl Hub {
         let agent_dir = paths::pi_agent_dir();
         let gate = agent_dir.join("workmate-gate.ts");
         let screens = agent_dir.join("workmate-screens.ts");
-        let totem = totems::totem(&settings.pet);
+        let totem = totems::totem(&resolved.totem);
         let persona_file = agent_dir.join("workmate-persona.md");
         let prepared = std::fs::create_dir_all(&agent_dir)
             .and_then(|_| std::fs::write(&gate, GATE_EXTENSION))
             .and_then(|_| std::fs::write(&screens, SCREENS_EXTENSION))
-            .and_then(|_| std::fs::write(&persona_file, persona(totem.name, totem.animal, screen)))
+            .and_then(|_| std::fs::write(&persona_file, persona(&resolved.pet_name, totem.animal, screen)))
             .and_then(|_| pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model));
         if let Err(e) = prepared {
             return self.set_agent_off(format!("Could not prepare the agent's files: {e}"));
@@ -929,7 +959,8 @@ impl Hub {
             return;
         };
         let depth = parent_depth + 1;
-        let settings = self.session().settings.clone();
+        let space_id = Some(d.space_id.clone()).filter(|id| id != workmate_core::spaces::INBOX_ID);
+        let (settings, resolved) = self.effective_settings(space_id.as_deref());
         let max_depth = settings.max_depth.max(1);
         if depth > max_depth {
             self.fail_delegation(&d, &format!("Delegation depth limit reached (depth {depth}, limit {max_depth})."));
@@ -997,7 +1028,7 @@ impl Hub {
         let generation = child.generation.fetch_add(1, Ordering::SeqCst) + 1;
         lock(&self.children).push(child.clone());
         self.nudge();
-        let config = match self.child_config(&child_settings, cwd, &child_id, depth) {
+        let config = match self.child_config(&child_settings, &resolved, space_id.as_deref(), cwd, &child_id, depth) {
             Ok(config) => config,
             Err(e) => {
                 self.complete_agent(&child, "failed", "", &e, "");
@@ -1031,14 +1062,16 @@ impl Hub {
 
     /// Builds the Pi configuration for a worker agent: same provider, keys and tools as the
     /// parent, but its own fresh session and its own depth.
-    fn child_config(&self, settings: &Settings, cwd: PathBuf, session_id: &str, depth: u32) -> Result<PiConfig, String> {
+    fn child_config(&self, settings: &Settings, resolved: &workmate_core::spaces::Resolved, space_id: Option<&str>, cwd: PathBuf, session_id: &str, depth: u32) -> Result<PiConfig, String> {
         let provider = settings.provider.trim().to_lowercase();
         if provider.is_empty() {
             return Err("No AI provider is set up yet.".to_owned());
         }
         let mut env = Vec::new();
-        match (settings::api_key_env(&provider), stored_key(&provider)) {
+        let key_name = resolved.key_ref.clone().unwrap_or_else(|| provider.clone());
+        match (settings::api_key_env(&provider), stored_key(&key_name)) {
             (Some(var), Some(key)) => env.push((var.to_owned(), key)),
+            (Some(_), None) if resolved.key_ref.is_some() => return Err(format!("No API key named {key_name} is stored for this space.")),
             (Some(var), None) if std::env::var_os(var).is_none() => return Err(format!("No API key is stored for {provider}.")),
             _ => {}
         }
@@ -1059,6 +1092,10 @@ impl Hub {
         env.push(("WORKMATE_AGENT_DEPTH".to_owned(), depth.to_string()));
         env.push(("WORKMATE_MAX_DEPTH".to_owned(), settings.max_depth.max(1).to_string()));
         env.push(("WORKMATE_MAX_CHILDREN".to_owned(), settings.max_children.max(1).to_string()));
+        if let Some(id) = space_id {
+            env.push(("WORKMATE_SPACE".to_owned(), id.to_owned()));
+        }
+        env.push(("WORKMATE_ACTIVE_SPACES".to_owned(), space_id.unwrap_or("").to_owned()));
 
         let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let resources = beside.as_ref().and_then(|dir| dir.parent()).map(|contents| contents.join("Resources"));
@@ -1067,13 +1104,13 @@ impl Hub {
         let agent_dir = paths::pi_agent_dir();
         let gate = agent_dir.join("workmate-gate.ts");
         let screens = agent_dir.join("workmate-screens.ts");
-        let totem = totems::totem(&settings.pet);
+        let totem = totems::totem(&resolved.totem);
         let persona_file = agent_dir.join("workmate-persona.md");
         let prepare = || -> std::io::Result<()> {
             std::fs::create_dir_all(&agent_dir)?;
             std::fs::write(&gate, GATE_EXTENSION)?;
             std::fs::write(&screens, SCREENS_EXTENSION)?;
-            std::fs::write(&persona_file, persona(totem.name, totem.animal, screen))?;
+            std::fs::write(&persona_file, persona(&resolved.pet_name, totem.animal, screen))?;
             pi::write_mcp_config(&agent_dir, &std::env::current_exe()?, &paths::data_dir(), settings.computer_use && crate::COMPUTER_USE_BUILT, &settings.decision_model)
         };
         prepare().map_err(|e| format!("Could not prepare the agent's files: {e}"))?;

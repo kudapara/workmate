@@ -31,6 +31,9 @@ pub struct StoredSession {
     /// The worker's role label, when it was a delegated worker.
     #[serde(default)]
     pub role: String,
+    /// The space the conversation was started in; `None` is the main hub.
+    #[serde(default)]
+    pub space_id: Option<String>,
     #[serde(default)]
     pub lines: Vec<Line>,
 }
@@ -46,6 +49,8 @@ pub struct SessionSummary {
     pub pi_session: Option<String>,
     /// Set on delegated worker conversations: the parent session id.
     pub parent_id: Option<String>,
+    /// The space the conversation belongs to; `None` is the main hub.
+    pub space_id: Option<String>,
     /// True when this row only exists in Pi's session folder and is imported when opened.
     pub imported: bool,
 }
@@ -152,6 +157,7 @@ pub fn summary_of(stored: &StoredSession) -> SessionSummary {
         message_count: stored.lines.len(),
         pi_session: stored.pi_session.clone(),
         parent_id: stored.parent_id.clone(),
+        space_id: stored.space_id.clone(),
         imported: false,
     }
 }
@@ -314,6 +320,7 @@ pub fn read_pi_session(path: &Path) -> Result<(PiSessionInfo, StoredSession), St
         pi_session: Some(path.to_string_lossy().into_owned()),
         parent_id: None,
         role: String::new(),
+        space_id: None,
         lines,
     };
     Ok((pi, stored))
@@ -375,6 +382,7 @@ pub fn summaries(store_root: &Path, agent_dir: &Path) -> Vec<SessionSummary> {
             message_count: info.message_count,
             pi_session: Some(path),
             parent_id: None,
+            space_id: None,
             imported: true,
         });
     }
@@ -455,6 +463,7 @@ mod tests {
             pi_session: Some("/pi/a.jsonl".into()),
             parent_id: None,
             role: String::new(),
+            space_id: None,
             lines: vec![
                 Line::new(Role::Pet, "Hello.", 1_000),
                 Line::new(Role::User, "Book flights for the trip", 1_200),
@@ -468,6 +477,7 @@ mod tests {
             pi_session: None,
             parent_id: None,
             role: String::new(),
+            space_id: None,
             lines: vec![],
         };
         save(&store, &a).unwrap();
@@ -489,6 +499,7 @@ mod tests {
             pi_session: None,
             parent_id: Some(b.id.clone()),
             role: "coder".into(),
+            space_id: None,
             lines: vec![],
         };
         save(&store, &worker).unwrap();

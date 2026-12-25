@@ -18,13 +18,22 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
+/// Optional `space` argument shared by the journal tools.
+pub fn space_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "Space handle, name or id to act in; \"all\" searches every space. Defaults to the space this agent runs in, or all spaces in the hub."
+    })
+}
+
 /// The tools on offer, as MCP `tools/list` reports them.
 pub fn tools() -> Value {
+    let space = space_arg();
     json!([
         tool(
             "journal_search",
             "Full-text search the user's work journal (notes, todos, stickies, focus sessions, past questions and answers). Use this before answering anything about what the user did, noted or planned.",
-            json!({"query": {"type": "string", "description": "Words to look for."}, "limit": {"type": "integer", "description": "Max results, default 10."}}),
+            json!({"query": {"type": "string", "description": "Words to look for."}, "limit": {"type": "integer", "description": "Max results, default 10."}, "space": space}),
             &["query"],
         ),
         tool(
@@ -33,17 +42,24 @@ pub fn tools() -> Value {
             json!({
                 "hours": {"type": "number", "description": "Only entries from the last N hours."},
                 "kind": {"type": "string", "enum": Kind::ALL.map(Kind::as_str)},
-                "limit": {"type": "integer", "description": "Max entries, default 30."}
+                "limit": {"type": "integer", "description": "Max entries, default 30."},
+                "space": space
             }),
             &[],
         ),
         tool(
             "journal_add",
             "Save something to the journal for the user: a note, a todo, or a sticky note pinned on their screen.",
-            json!({"kind": {"type": "string", "enum": ["note", "todo", "sticky"]}, "text": {"type": "string"}}),
+            json!({"kind": {"type": "string", "enum": ["note", "todo", "sticky"]}, "text": {"type": "string"}, "space": space}),
             &["kind", "text"],
         ),
-        tool("todo_done", "Mark a todo as done by its id.", json!({"id": {"type": "string"}}), &["id"]),
+        tool("todo_done", "Mark a todo as done by its id.", json!({"id": {"type": "string"}, "space": space}), &["id"]),
+        tool(
+            "spaces_list",
+            "List the user's spaces (projects): name, handle, purpose and which are active. Use this when the user mentions a project or asks what spaces exist.",
+            json!({}),
+            &[],
+        ),
         tool(
             "pomodoro_start",
             "Start a focus timer on the user's desktop pet.",
@@ -153,9 +169,10 @@ fn delegate_task_with(journal: &Journal, args: &Value, now_ms: i64, env: &Delega
             tasks.len()
         ));
     }
+    let space = env_space().unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
     let mut ids = Vec::with_capacity(tasks.len());
     for (goal, context, role) in &tasks {
-        ids.push(journal.add_delegation(&parent, goal, context, role, worktree, now_ms).map_err(|e| e.to_string())?);
+        ids.push(journal.add_delegation_in(&space, &parent, goal, context, role, worktree, now_ms).map_err(|e| e.to_string())?);
     }
     let timeout_secs = args
         .get("timeout_seconds")
@@ -220,6 +237,29 @@ fn limit(args: &Value, default: usize) -> usize {
     args.get("limit").and_then(Value::as_u64).map(|n| n.clamp(1, 200) as usize).unwrap_or(default)
 }
 
+/// The space an agent process is scoped to, set by the app as `WORKMATE_SPACE` (a space id).
+pub fn env_space() -> Option<String> {
+    std::env::var("WORKMATE_SPACE").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Works out which space a tool call acts in. `Ok(None)` means every space (the hub). An explicit
+/// `space` argument wins over the agent's own scope; `"all"` widens to the hub.
+fn resolve_scope(journal: &Journal, args: &Value, env: Option<&str>) -> Result<Option<String>, String> {
+    let explicit = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let wanted = match explicit {
+        Some(s) if matches!(s.to_lowercase().as_str(), "all" | "hub" | "*") => return Ok(None),
+        Some(s) => s.to_owned(),
+        None => match env {
+            Some(id) => id.to_owned(),
+            None => return Ok(None),
+        },
+    };
+    match journal.find_space(&wanted).map_err(|e| e.to_string())? {
+        Some(space) => Ok(Some(space.id)),
+        None => Err(format!("No space called \"{wanted}\". Use spaces_list to see them.")),
+    }
+}
+
 /// Runs one tool. `Err` is a message for the model, not a protocol failure.
 pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Result<String, String> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -227,7 +267,8 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
     match name {
         "journal_search" => {
             let query = text("query").ok_or("query is required")?;
-            Ok(listing(&journal.search(query, limit(args, 10)).map_err(fail)?, "No matching entries."))
+            let scope = resolve_scope(journal, args, env_space().as_deref())?;
+            Ok(listing(&journal.search_any(&scope.into_iter().collect::<Vec<_>>(), query, limit(args, 10)).map_err(fail)?, "No matching entries."))
         }
         "journal_recent" => {
             let kind = match text("kind") {
@@ -235,7 +276,8 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
                 None => None,
             };
             let since = args.get("hours").and_then(Value::as_f64).map(|h| now_ms - (h.max(0.0) * 3_600_000.0) as i64);
-            let mut entries = journal.recent(500).map_err(fail)?;
+            let scope = resolve_scope(journal, args, env_space().as_deref())?;
+            let mut entries = journal.recent_any(&scope.into_iter().collect::<Vec<_>>(), 500).map_err(fail)?;
             entries.retain(|e| kind.is_none_or(|k| e.kind == k) && since.is_none_or(|s| e.created_at >= s));
             entries.truncate(limit(args, 30));
             entries.reverse();
@@ -249,7 +291,8 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
                 _ => return Err("kind must be note, todo or sticky".into()),
             };
             let body = text("text").ok_or("text is required")?;
-            let entry = journal.add(kind, body, json!({"by": "agent"}), now_ms).map_err(fail)?;
+            let space = resolve_scope(journal, args, env_space().as_deref())?.unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+            let entry = journal.add_in(&space, kind, body, json!({"by": "agent"}), now_ms).map_err(fail)?;
             Ok(format!("Saved {} {}.", kind.as_str(), entry.id))
         }
         "todo_done" => {
@@ -260,6 +303,27 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
                     Ok(format!("Marked done: {}", e.body))
                 }
                 _ => Err(format!("no todo with id {id}")),
+            }
+        }
+        "spaces_list" => {
+            let active: Vec<String> = std::env::var("WORKMATE_ACTIVE_SPACES").ok().map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            let all = journal.spaces(false).map_err(fail)?;
+            if all.is_empty() {
+                Ok("No spaces yet.".into())
+            } else {
+                Ok(all
+                    .iter()
+                    .map(|s| {
+                        let mark = if active.iter().any(|a| a == &s.id || a == &s.handle) { "*" } else { "-" };
+                        let purpose = if s.purpose.is_empty() { String::new() } else { format!(" — {}", s.purpose) };
+                        let here = match env_space() {
+                            Some(env) if env == s.id => " (this agent's space)",
+                            _ => "",
+                        };
+                        format!("{mark} {} (@{}){purpose}{here}", s.name, s.handle)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
             }
         }
         "pomodoro_start" => {
@@ -344,7 +408,7 @@ mod tests {
         assert_eq!(handle(&j, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), 0), None);
         let list = handle(&j, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 0).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["journal_search", "journal_recent", "journal_add", "todo_done", "pomodoro_start", "pomodoro_stop", "delegate_task"]);
+        assert_eq!(names, ["journal_search", "journal_recent", "journal_add", "todo_done", "spaces_list", "pomodoro_start", "pomodoro_stop", "delegate_task"]);
         let unknown = handle(&j, &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}), 0).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
     }
@@ -474,4 +538,24 @@ mod tests {
         assert_eq!(lines[0], json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
         assert_eq!(lines[1]["error"]["code"], -32700);
     }
+    #[test]
+    fn journal_tools_act_in_the_named_space_or_the_agents_own() {
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        j.add(Kind::Note, "hub note", json!({}), 2).unwrap();
+        call(&j, "journal_add", json!({"kind": "note", "text": "dev note", "space": "workmate-dev"}));
+        let dev_entry = j.recent(1).unwrap()[0].clone();
+        assert_eq!(dev_entry.space_id, dev.id);
+        let in_dev = call(&j, "journal_search", json!({"query": "note", "space": "workmate"}));
+        let text = in_dev["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("dev note") && !text.contains("hub note"), "{text}");
+        let all = call(&j, "journal_search", json!({"query": "note", "space": "all"}));
+        let text = all["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("dev note") && text.contains("hub note"), "{text}");
+        assert_eq!(call(&j, "journal_search", json!({"query": "note", "space": "nope"}))["isError"], true);
+        let listed = call(&j, "spaces_list", json!({}));
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Workmate Dev (@workmate-dev)"), "{text}");
+    }
+
 }

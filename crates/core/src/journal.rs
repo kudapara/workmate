@@ -59,6 +59,8 @@ pub struct Entry {
     pub done: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The space this entry belongs to. Always set; Inbox for unfiled entries.
+    pub space_id: String,
 }
 
 /// A request left for the running app by another process (the MCP server the agent talks to).
@@ -88,6 +90,8 @@ pub struct Delegation {
     /// Runtime-built receipt of the child's tool calls.
     pub receipt: String,
     pub child_session: Option<String>,
+    /// The space the requesting agent ran in; workers inherit it.
+    pub space_id: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -118,7 +122,8 @@ CREATE TABLE IF NOT EXISTS entries (
     done       INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    deleted_at INTEGER
+    deleted_at INTEGER,
+    space_id   TEXT NOT NULL DEFAULT 'inbox'
 );
 CREATE INDEX IF NOT EXISTS entries_created ON entries(created_at);
 CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind, created_at);
@@ -151,14 +156,29 @@ CREATE TABLE IF NOT EXISTS delegations (
     error         TEXT NOT NULL DEFAULT '',
     receipt       TEXT NOT NULL DEFAULT '',
     child_session TEXT,
+    space_id      TEXT NOT NULL DEFAULT 'inbox',
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS delegations_status ON delegations(status, created_at);
+CREATE TABLE IF NOT EXISTS spaces (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    handle     TEXT NOT NULL,
+    purpose    TEXT NOT NULL DEFAULT '',
+    brief      TEXT NOT NULL DEFAULT '',
+    persona    TEXT NOT NULL DEFAULT '{}',
+    overrides  TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version    INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS spaces_live ON spaces(deleted_at, handle);
 ";
 
 /// A time-sortable unique id: 12 hex digits of milliseconds, then 16 of per-process randomness.
-fn new_id(now_ms: i64) -> String {
+pub fn new_id(now_ms: i64) -> String {
     use std::hash::{BuildHasher, Hasher};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -185,11 +205,21 @@ fn fts_query(text: &str) -> Option<String> {
     )
 }
 
+/// SQL fragment and arguments restricting a query to a set of spaces. An empty set means the
+/// whole journal (the hub view), and yields an empty filter.
+fn scope_filter(space_ids: &[String]) -> (String, Vec<String>) {
+    if space_ids.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let marks = vec!["?"; space_ids.len()].join(", ");
+    (format!(" AND space_id IN ({marks})"), space_ids.to_vec())
+}
+
 pub struct Journal {
     conn: Connection,
 }
 
-const COLUMNS: &str = "id, kind, body, meta, done, created_at, updated_at";
+const COLUMNS: &str = "id, kind, body, meta, done, created_at, updated_at, space_id";
 
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     let kind: String = row.get(1)?;
@@ -202,6 +232,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         done: row.get::<_, i64>(4)? != 0,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        space_id: row.get(7)?,
     })
 }
 
@@ -224,11 +255,36 @@ impl Journal {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // Migrate journals created before spaces existed: entries and delegations gain a space.
+        for table in ["entries", "delegations"] {
+            let has: bool = conn
+                .prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(std::result::Result::ok)
+                .any(|c| c == "space_id");
+            if !has {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN space_id TEXT NOT NULL DEFAULT 'inbox'"), [])?;
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_space ON entries(space_id, created_at); CREATE INDEX IF NOT EXISTS delegations_space ON delegations(space_id, status, created_at);")?;
+        // The Inbox always exists, so every entry has a real space to point at.
+        let inbox = crate::spaces::inbox(0);
+        conn.execute(
+            "INSERT OR IGNORE INTO spaces (id, name, handle, purpose, brief, persona, overrides, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', 0, 0, 1)",
+            params![inbox.id, inbox.name, inbox.handle, inbox.purpose, inbox.brief],
+        )?;
         Ok(Journal { conn })
     }
 
     /// Appends an entry stamped `now_ms` and returns it.
     pub fn add(&self, kind: Kind, body: &str, meta: serde_json::Value, now_ms: i64) -> Result<Entry> {
+        self.add_in(crate::spaces::INBOX_ID, kind, body, meta, now_ms)
+    }
+
+    /// Appends an entry to one space. Unknown spaces fall back to Inbox so a stale id never
+    /// loses a note.
+    pub fn add_in(&self, space_id: &str, kind: Kind, body: &str, meta: serde_json::Value, now_ms: i64) -> Result<Entry> {
+        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
         let entry = Entry {
             id: new_id(now_ms),
             kind,
@@ -237,12 +293,26 @@ impl Journal {
             done: false,
             created_at: now_ms,
             updated_at: now_ms,
+            space_id,
         };
         self.conn.execute(
-            "INSERT INTO entries (id, kind, body, meta, done, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
-            params![entry.id, kind.as_str(), entry.body, entry.meta.to_string(), now_ms],
+            "INSERT INTO entries (id, kind, body, meta, done, created_at, updated_at, space_id) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, ?6)",
+            params![entry.id, kind.as_str(), entry.body, entry.meta.to_string(), now_ms, entry.space_id],
         )?;
         Ok(entry)
+    }
+
+    fn live_space_id(&self, id: &str) -> Option<String> {
+        self.conn.query_row("SELECT id FROM spaces WHERE id = ?1 AND deleted_at IS NULL", [id], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// Moves an entry to another (live) space. Returns false if either side is missing.
+    pub fn move_entry(&self, id: &str, space_id: &str, now_ms: i64) -> Result<bool> {
+        let Some(space_id) = self.live_space_id(space_id) else { return Ok(false) };
+        Ok(self.conn.execute(
+            "UPDATE entries SET space_id = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, space_id, now_ms],
+        )? > 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Entry>> {
@@ -274,45 +344,219 @@ impl Journal {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// The newest `limit` entries, newest first.
+    /// The newest `limit` entries across every space, newest first.
     pub fn recent(&self, limit: usize) -> Result<Vec<Entry>> {
+        self.recent_any(&[], limit)
+    }
+
+    /// The newest `limit` entries in one space, newest first.
+    pub fn recent_in(&self, space_id: &str, limit: usize) -> Result<Vec<Entry>> {
+        self.recent_any(&[space_id.to_owned()], limit)
+    }
+
+    /// The newest `limit` entries in any of `space_ids`, newest first. An empty list means all
+    /// spaces (the hub view).
+    pub fn recent_any(&self, space_ids: &[String], limit: usize) -> Result<Vec<Entry>> {
+        let (filter, args) = scope_filter(space_ids);
+        let mut params: Vec<rusqlite::types::Value> = args.into_iter().map(Into::into).collect();
+        params.push((limit as i64).into());
         self.query(
-            &format!("SELECT {COLUMNS} FROM entries WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ?1"),
-            [limit as i64],
+            &format!("SELECT {COLUMNS} FROM entries WHERE deleted_at IS NULL{filter} ORDER BY created_at DESC, id DESC LIMIT ?"),
+            rusqlite::params_from_iter(params),
         )
     }
 
-    /// Entries created in `[from_ms, to_ms)`, oldest first.
+    /// Entries created in `[from_ms, to_ms)`, oldest first, across every space.
     pub fn between(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Entry>> {
+        self.between_any(&[], from_ms, to_ms)
+    }
+
+    /// Entries created in `[from_ms, to_ms)` within `space_ids` (empty = all), oldest first.
+    pub fn between_any(&self, space_ids: &[String], from_ms: i64, to_ms: i64) -> Result<Vec<Entry>> {
+        let (filter, args) = scope_filter(space_ids);
+        let mut params: Vec<rusqlite::types::Value> = vec![from_ms.into(), to_ms.into()];
+        params.extend(args.into_iter().map(Into::into));
         self.query(
             &format!(
-                "SELECT {COLUMNS} FROM entries WHERE deleted_at IS NULL AND created_at >= ?1 AND created_at < ?2 \
+                "SELECT {COLUMNS} FROM entries WHERE deleted_at IS NULL AND created_at >= ?1 AND created_at < ?2{filter} \
                  ORDER BY created_at, id"
             ),
-            [from_ms, to_ms],
+            rusqlite::params_from_iter(params),
         )
     }
 
     /// Entries of one kind, newest first. `open_only` keeps just the ones not marked done.
     pub fn of_kind(&self, kind: Kind, open_only: bool, limit: usize) -> Result<Vec<Entry>> {
+        self.of_kind_any(&[], kind, open_only, limit)
+    }
+
+    /// Entries of one kind within `space_ids` (empty = all), newest first.
+    pub fn of_kind_any(&self, space_ids: &[String], kind: Kind, open_only: bool, limit: usize) -> Result<Vec<Entry>> {
+        let (filter, args) = scope_filter(space_ids);
+        let mut params: Vec<rusqlite::types::Value> = vec![kind.as_str().to_owned().into(), (open_only as i64).into()];
+        params.extend(args.into_iter().map(Into::into));
+        params.push((limit as i64).into());
         self.query(
             &format!(
-                "SELECT {COLUMNS} FROM entries WHERE deleted_at IS NULL AND kind = ?1 AND (?2 = 0 OR done = 0) \
-                 ORDER BY created_at DESC, id DESC LIMIT ?3"
+                "SELECT {COLUMNS} FROM entries WHERE deleted_at IS NULL AND kind = ?1 AND (?2 = 0 OR done = 0){filter} \
+                 ORDER BY created_at DESC, id DESC LIMIT ?"
             ),
-            params![kind.as_str(), open_only as i64, limit as i64],
+            rusqlite::params_from_iter(params),
         )
     }
 
-    /// Full-text search over entry bodies, best match first. Empty text returns nothing.
+    /// Full-text search over entry bodies in every space, best match first. Empty text returns nothing.
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Entry>> {
+        self.search_any(&[], text, limit)
+    }
+
+    /// Full-text search within `space_ids` (empty = all), best match first.
+    pub fn search_any(&self, space_ids: &[String], text: &str, limit: usize) -> Result<Vec<Entry>> {
         let Some(query) = fts_query(text) else { return Ok(Vec::new()) };
+        let (filter, args) = scope_filter(space_ids);
+        let filter = filter.replace("space_id", "e.space_id");
+        let mut params: Vec<rusqlite::types::Value> = vec![query.into()];
+        params.extend(args.into_iter().map(Into::into));
+        params.push((limit as i64).into());
         self.query(
-            "SELECT e.id, e.kind, e.body, e.meta, e.done, e.created_at, e.updated_at \
-             FROM entries_fts f JOIN entries e ON e.rowid = f.rowid \
-             WHERE entries_fts MATCH ?1 AND e.deleted_at IS NULL ORDER BY bm25(entries_fts), e.created_at DESC LIMIT ?2",
-            params![query, limit as i64],
+            &format!(
+                "SELECT {} FROM entries_fts f JOIN entries e ON e.rowid = f.rowid \
+                 WHERE entries_fts MATCH ?1 AND e.deleted_at IS NULL{filter} ORDER BY bm25(entries_fts), e.created_at DESC LIMIT ?",
+                COLUMNS.split(", ").map(|c| format!("e.{c}")).collect::<Vec<_>>().join(", ")
+            ),
+            rusqlite::params_from_iter(params),
         )
+    }
+
+    // ----- Spaces -----
+
+    fn row_to_space(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::spaces::Space> {
+        let persona: String = row.get(5)?;
+        let overrides: String = row.get(6)?;
+        Ok(crate::spaces::Space {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            handle: row.get(2)?,
+            purpose: row.get(3)?,
+            brief: row.get(4)?,
+            persona: serde_json::from_str(&persona).unwrap_or_default(),
+            overrides: serde_json::from_str(&overrides).unwrap_or_default(),
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+            version: row.get(9)?,
+            deleted_at: row.get(10)?,
+        })
+    }
+
+    const SPACE_COLUMNS: &'static str = "id, name, handle, purpose, brief, persona, overrides, created_at, updated_at, version, deleted_at";
+
+    /// Every space, newest first. Archived (soft-deleted) spaces are left out unless asked for.
+    pub fn spaces(&self, include_archived: bool) -> Result<Vec<crate::spaces::Space>> {
+        let sql = format!(
+            "SELECT {} FROM spaces{} ORDER BY created_at DESC, id DESC",
+            Self::SPACE_COLUMNS,
+            if include_archived { "" } else { " WHERE deleted_at IS NULL" }
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::row_to_space)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// One space by id (including archived ones, for history).
+    pub fn space(&self, id: &str) -> Result<Option<crate::spaces::Space>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM spaces WHERE id = ?1", Self::SPACE_COLUMNS), [id], Self::row_to_space)
+            .optional()?)
+    }
+
+    /// Finds a live space by id, handle, name or unique prefix. See [`crate::spaces::find`].
+    pub fn find_space(&self, query: &str) -> std::result::Result<Option<crate::spaces::Space>, String> {
+        let all = self.spaces(false).map_err(|e| e.to_string())?;
+        crate::spaces::find(&all, query).map(|s| s.cloned())
+    }
+
+    /// Creates a space. The name must not be empty and must not clash with a live space's name or
+    /// handle; the handle is derived from the name.
+    pub fn create_space(&self, name: &str, purpose: &str, now_ms: i64) -> Result<crate::spaces::Space> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(JournalError("a space needs a name".into()));
+        }
+        let handle = crate::spaces::handle_for(name);
+        if handle.is_empty() {
+            return Err(JournalError(format!("\"{name}\" has no letters or digits to make a handle from")));
+        }
+        let existing = self.spaces(false)?;
+        if let Some(clash) = existing.iter().find(|s| s.handle == handle || s.name.eq_ignore_ascii_case(name)) {
+            return Err(JournalError(format!("there is already a space called {} (handle `{}`)", clash.name, clash.handle)));
+        }
+        let space = crate::spaces::Space {
+            id: new_id(now_ms),
+            name: name.to_owned(),
+            handle,
+            purpose: purpose.trim().to_owned(),
+            brief: String::new(),
+            persona: Default::default(),
+            overrides: Default::default(),
+            created_at: now_ms,
+            updated_at: now_ms,
+            version: 1,
+            deleted_at: None,
+        };
+        self.conn.execute(
+            "INSERT INTO spaces (id, name, handle, purpose, brief, persona, overrides, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1)",
+            params![space.id, space.name, space.handle, space.purpose, space.brief, serde_json::to_string(&space.persona).unwrap_or_default(), serde_json::to_string(&space.overrides).unwrap_or_default(), now_ms],
+        )?;
+        Ok(space)
+    }
+
+    /// Writes a changed space back, bumping its version and updated_at. Refuses to rename it into
+    /// another live space's name or handle, or to edit the Inbox's identity.
+    pub fn save_space(&self, mut space: crate::spaces::Space, now_ms: i64) -> Result<crate::spaces::Space> {
+        let existing = self.spaces(true)?;
+        let Some(old) = existing.iter().find(|s| s.id == space.id) else {
+            return Err(JournalError(format!("no space with id {}", space.id)));
+        };
+        let name = space.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(JournalError("a space needs a name".into()));
+        }
+        let handle = if space.id == crate::spaces::INBOX_ID { crate::spaces::INBOX_HANDLE.to_owned() } else { crate::spaces::handle_for(&name) };
+        if handle.is_empty() {
+            return Err(JournalError(format!("\"{name}\" has no letters or digits to make a handle from")));
+        }
+        if let Some(clash) = existing.iter().find(|s| s.id != space.id && s.deleted_at.is_none() && (s.handle == handle || s.name.eq_ignore_ascii_case(&name))) {
+            return Err(JournalError(format!("there is already a space called {} (handle `{}`)", clash.name, clash.handle)));
+        }
+        if space.id == crate::spaces::INBOX_ID && (name != old.name || !space.purpose.is_empty() && space.purpose != old.purpose) {
+            // The Inbox may change its brief and overrides, but keeps its name and purpose fixed.
+            space.name = old.name.clone();
+        }
+        space.name = name;
+        space.handle = handle;
+        space.purpose = space.purpose.trim().to_owned();
+        space.updated_at = now_ms.max(old.updated_at);
+        space.version = old.version + 1;
+        space.created_at = old.created_at;
+        space.deleted_at = old.deleted_at;
+        self.conn.execute(
+            "UPDATE spaces SET name = ?2, handle = ?3, purpose = ?4, brief = ?5, persona = ?6, overrides = ?7, updated_at = ?8, version = ?9 WHERE id = ?1",
+            params![space.id, space.name, space.handle, space.purpose, space.brief, serde_json::to_string(&space.persona).unwrap_or_default(), serde_json::to_string(&space.overrides).unwrap_or_default(), space.updated_at, space.version],
+        )?;
+        Ok(space)
+    }
+
+    /// Archives a space (tombstone). Its entries stay in the journal and remain visible from the
+    /// hub, and the space no longer matches commands. The Inbox cannot be archived.
+    pub fn archive_space(&self, id: &str, now_ms: i64) -> Result<bool> {
+        if id == crate::spaces::INBOX_ID {
+            return Err(JournalError("the Inbox cannot be archived".into()));
+        }
+        Ok(self.conn.execute(
+            "UPDATE spaces SET deleted_at = ?2, updated_at = ?2, version = version + 1 WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, now_ms],
+        )? > 0)
     }
 
     /// Leaves a request for the running app (used by the MCP process).
@@ -343,10 +587,17 @@ impl Journal {
     /// Records a delegated task for the running app to pick up. `worktree` asks for an isolated
     /// git worktree for the worker. Returns its id.
     pub fn add_delegation(&self, parent_id: &str, goal: &str, context: &str, role: &str, worktree: bool, now_ms: i64) -> Result<String> {
+        self.add_delegation_in(crate::spaces::INBOX_ID, parent_id, goal, context, role, worktree, now_ms)
+    }
+
+    /// Records a delegated task in a space, so a worker inherits its parent's scope. Unknown
+    /// spaces fall back to Inbox.
+    pub fn add_delegation_in(&self, space_id: &str, parent_id: &str, goal: &str, context: &str, role: &str, worktree: bool, now_ms: i64) -> Result<String> {
+        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
         let id = new_id(now_ms);
         self.conn.execute(
-            "INSERT INTO delegations (id, parent_id, goal, context, role, worktree, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'requested', ?7, ?7)",
-            params![id, parent_id, goal.trim(), context.trim(), role.trim(), if worktree { Some("requested") } else { None }, now_ms],
+            "INSERT INTO delegations (id, parent_id, goal, context, role, worktree, status, space_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'requested', ?7, ?8, ?8)",
+            params![id, parent_id, goal.trim(), context.trim(), role.trim(), if worktree { Some("requested") } else { None }, space_id, now_ms],
         )?;
         Ok(id)
     }
@@ -364,12 +615,13 @@ impl Journal {
             error: row.get(8)?,
             receipt: row.get(9)?,
             child_session: row.get(10)?,
-            created_at: row.get(11)?,
-            updated_at: row.get(12)?,
+            space_id: row.get(11)?,
+            created_at: row.get(12)?,
+            updated_at: row.get(13)?,
         })
     }
 
-    const DELEGATION_COLUMNS: &'static str = "id, parent_id, goal, context, role, worktree, status, result, error, receipt, child_session, created_at, updated_at";
+    const DELEGATION_COLUMNS: &'static str = "id, parent_id, goal, context, role, worktree, status, result, error, receipt, child_session, space_id, created_at, updated_at";
 
     /// Gets a delegation by id.
     pub fn get_delegation(&self, id: &str) -> Result<Option<Delegation>> {
@@ -575,4 +827,88 @@ mod tests {
         assert_eq!(digest(&j.recent(10).unwrap()), "2 focus session(s), 50 min · 1 note(s)");
         assert_eq!(digest(&[]), "Nothing logged yet.");
     }
+    #[test]
+    fn spaces_round_trip_and_queries_are_scoped() {
+        let j = Journal::in_memory().unwrap();
+        let inbox = j.space(crate::spaces::INBOX_ID).unwrap().unwrap();
+        assert_eq!((inbox.name.as_str(), inbox.handle.as_str()), ("Inbox", "inbox"));
+        let dev = j.create_space("Workmate Dev", "the repo", 10).unwrap();
+        let life = j.create_space("Life", "", 20).unwrap();
+        assert!(j.create_space("workmate dev", "", 30).is_err(), "names and handles are unique");
+        assert!(j.create_space("  ", "", 31).is_err());
+        assert_eq!(j.spaces(false).unwrap().len(), 3);
+
+        let a = j.add(Kind::Note, "unfiled thought", json!({}), 100).unwrap();
+        let b = j.add_in(&dev.id, Kind::Note, "fix the gate", json!({}), 101).unwrap();
+        let c = j.add_in(&life.id, Kind::Todo, "fix the bike", json!({}), 102).unwrap();
+        assert_eq!((a.space_id.as_str(), b.space_id.as_str(), c.space_id.as_str()), ("inbox", dev.id.as_str(), life.id.as_str()));
+        assert_eq!(j.add_in("missing-space", Kind::Note, "stray", json!({}), 103).unwrap().space_id, "inbox", "unknown space falls back to Inbox");
+
+        assert_eq!(j.recent_in(&dev.id, 10).unwrap().iter().map(|e| e.body.as_str()).collect::<Vec<_>>(), ["fix the gate"]);
+        assert_eq!(j.recent_any(&[dev.id.clone(), life.id.clone()], 10).unwrap().len(), 2);
+        assert_eq!(j.recent(10).unwrap().len(), 4, "hub sees every space");
+        assert_eq!(j.search("fix", 10).unwrap().len(), 2);
+        assert_eq!(j.search_any(&[dev.id.clone()], "fix", 10).unwrap().iter().map(|e| e.body.as_str()).collect::<Vec<_>>(), ["fix the gate"]);
+        assert!(j.search_any(&[life.id.clone()], "gate", 10).unwrap().is_empty());
+        assert_eq!(j.of_kind_any(&[life.id.clone()], Kind::Todo, true, 10).unwrap().len(), 1);
+        assert!(j.of_kind_any(&[dev.id.clone()], Kind::Todo, true, 10).unwrap().is_empty());
+        assert_eq!(j.between_any(&[dev.id.clone()], 100, 200).unwrap().len(), 1);
+        assert_eq!(j.between(0, 200).unwrap().len(), 4);
+
+        // Moving an entry files it under another space; moving to a missing one changes nothing.
+        assert!(j.move_entry(&a.id, &dev.id, 110).unwrap());
+        assert_eq!(j.get(&a.id).unwrap().unwrap().space_id, dev.id);
+        assert!(!j.move_entry(&a.id, "missing", 111).unwrap());
+        assert_eq!(j.get(&a.id).unwrap().unwrap().space_id, dev.id);
+
+        // Editing a space bumps its version and updates its handle with its name.
+        let mut edited = dev.clone();
+        edited.name = "Workmate Core".into();
+        edited.purpose = "the core crate".into();
+        edited.overrides.model = Some("savant".into());
+        edited.persona.totem = Some("nzou".into());
+        let saved = j.save_space(edited, 120).unwrap();
+        assert_eq!((saved.handle.as_str(), saved.version, saved.overrides.model.as_deref()), ("workmate-core", 2, Some("savant")));
+        assert_eq!(j.space(&dev.id).unwrap().unwrap().persona.totem.as_deref(), Some("nzou"));
+        assert!(j.find_space("workmate").unwrap().unwrap().id == dev.id, "prefix finds the renamed space");
+        assert_eq!(j.find_space("@workmate").unwrap().unwrap().id, dev.id);
+
+        // Archiving hides the space from commands and lists but keeps its entries from the hub.
+        assert!(j.archive_space(&life.id, 130).unwrap());
+        assert!(j.archive_space(&life.id, 131).unwrap() == false);
+        assert!(j.archive_space(crate::spaces::INBOX_ID, 132).is_err());
+        assert!(j.find_space("life").unwrap().is_none());
+        assert_eq!(j.spaces(false).unwrap().len(), 2);
+        assert_eq!(j.spaces(true).unwrap().len(), 3);
+        assert_eq!(j.recent(10).unwrap().len(), 4, "archived entries still visible from the hub");
+        assert_eq!(j.add_in(&life.id, Kind::Note, "after archive", json!({}), 140).unwrap().space_id, "inbox");
+    }
+
+    #[test]
+    fn old_journals_gain_spaces_without_losing_entries() {
+        let dir = std::env::temp_dir().join(format!("workmate-journal-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.sqlite");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE entries (id TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER);
+                 CREATE TABLE delegations (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, goal TEXT NOT NULL, context TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', worktree TEXT, status TEXT NOT NULL DEFAULT 'requested', result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '', child_session TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO entries (id, kind, body, created_at, updated_at) VALUES ('old-1', 'note', 'from before spaces', 1, 1);",
+            )
+            .unwrap();
+        }
+        let j = Journal::open(&path).unwrap();
+        let old = j.get("old-1").unwrap().unwrap();
+        assert_eq!((old.body.as_str(), old.space_id.as_str()), ("from before spaces", "inbox"));
+        let dev = j.create_space("Dev", "", 2).unwrap();
+        let new = j.add_in(&dev.id, Kind::Note, "new world", json!({}), 3).unwrap();
+        assert_eq!(new.space_id, dev.id);
+        let d = j.add_delegation_in(&dev.id, "p", "goal", "", "", false, 4).unwrap();
+        assert_eq!(j.get_delegation(&d).unwrap().unwrap().space_id, dev.id);
+        assert_eq!(j.add_delegation("p", "goal", "", "", false, 5).map(|id| j.get_delegation(&id).unwrap().unwrap().space_id).unwrap(), "inbox");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
