@@ -115,6 +115,6 @@ fn the_agent_reads_a_window_and_the_model_sees_the_screenshot() {
         assert!(events.iter().any(|e| matches!(e, PiEvent::ToolEnd { tool: t, is_error: false, .. } if t == tool)), "{tool} succeeded\n{trace}");
     }
     assert!(requests.last().unwrap()["images"].as_u64().unwrap() >= 1, "the screenshot reached the model as an image\n{trace}");
-    assert!(events.iter().any(|e| matches!(e, PiEvent::MessageEnd { text, error: None } if text == "All done.")), "{trace}");
+    assert!(events.iter().any(|e| matches!(e, PiEvent::MessageEnd { text, error: None, .. } if text == "All done.")), "{trace}");
     std::fs::remove_dir_all(&dir).ok();
 }

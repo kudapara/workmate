@@ -175,6 +175,20 @@ CREATE TABLE IF NOT EXISTS spaces (
     deleted_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS spaces_live ON spaces(deleted_at, handle);
+CREATE TABLE IF NOT EXISTS usage (
+    id          TEXT PRIMARY KEY,
+    space_id    TEXT NOT NULL DEFAULT 'inbox',
+    session_id  TEXT,
+    provider    TEXT NOT NULL DEFAULT '',
+    model       TEXT NOT NULL DEFAULT '',
+    input       INTEGER NOT NULL DEFAULT 0,
+    output      INTEGER NOT NULL DEFAULT 0,
+    cache_read  INTEGER NOT NULL DEFAULT 0,
+    cache_write INTEGER NOT NULL DEFAULT 0,
+    cost_usd    REAL NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_space ON usage(space_id, created_at);
 ";
 
 /// A time-sortable unique id: 12 hex digits of milliseconds, then 16 of per-process randomness.
@@ -426,6 +440,39 @@ impl Journal {
             ),
             rusqlite::params_from_iter(params),
         )
+    }
+
+
+    /// Records what one model call cost, under the space it was spent in. Unknown spaces fall
+    /// back to Inbox. Returns the row's id.
+    pub fn record_usage(&self, space_id: &str, session_id: Option<&str>, usage: &crate::budget::Usage, now_ms: i64) -> Result<String> {
+        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+        let id = new_id(now_ms);
+        self.conn.execute(
+            "INSERT INTO usage (id, space_id, session_id, provider, model, input, output, cache_read, cache_write, cost_usd, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![id, space_id, session_id, usage.provider, usage.model, usage.input as i64, usage.output as i64, usage.cache_read as i64, usage.cache_write as i64, usage.cost_usd, now_ms],
+        )?;
+        Ok(id)
+    }
+
+    /// Total spend in USD for entries created in `[from_ms, to_ms)`, restricted to `space_ids`
+    /// (empty means every space).
+    pub fn spend_any(&self, space_ids: &[String], from_ms: i64, to_ms: i64) -> Result<f64> {
+        let (filter, args) = scope_filter(space_ids);
+        let mut params: Vec<rusqlite::types::Value> = vec![from_ms.into(), to_ms.into()];
+        params.extend(args.into_iter().map(Into::into));
+        let total: f64 = self.conn.query_row(
+            &format!("SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage WHERE created_at >= ?1 AND created_at < ?2{filter}"),
+            rusqlite::params_from_iter(params),
+            |row| row.get(0),
+        )?;
+        Ok(total)
+    }
+
+    /// How many usage rows exist for one space (for tests and the console).
+    pub fn usage_count(&self, space_id: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM usage WHERE space_id = ?1", [space_id], |row| row.get(0))?;
+        Ok(n as usize)
     }
 
     // ----- Spaces -----
@@ -909,6 +956,26 @@ mod tests {
         assert_eq!(j.get_delegation(&d).unwrap().unwrap().space_id, dev.id);
         assert_eq!(j.add_delegation("p", "goal", "", "", false, 5).map(|id| j.get_delegation(&id).unwrap().unwrap().space_id).unwrap(), "inbox");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_is_recorded_and_summed_per_space_and_window() {
+        use crate::budget::Usage;
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        let u = |cost: f64| Usage { provider: "openrouter".into(), model: "savant".into(), input: 100, output: 20, cache_read: 5, cache_write: 0, cost_usd: cost };
+        let a = j.record_usage(&dev.id, Some("s1"), &u(0.25), 100).unwrap();
+        j.record_usage(&dev.id, Some("s1"), &u(0.50), 200).unwrap();
+        j.record_usage("inbox", Some("s2"), &u(0.10), 150).unwrap();
+        assert!(!a.is_empty());
+        assert_eq!(j.usage_count(&dev.id).unwrap(), 2);
+        assert_eq!(j.spend_any(&[dev.id.clone()], 0, 1_000).unwrap(), 0.75);
+        assert!((j.spend_any(&[], 0, 1_000).unwrap() - 0.85).abs() < 1e-9, "hub sums every space");
+        assert!((j.spend_any(&[], 0, 150).unwrap() - 0.25).abs() < 1e-9, "half-open window: the entry at 150 is left out");
+        assert!(j.spend_any(&[dev.id.clone()], 500, 1_000).unwrap().abs() < 1e-9);
+        // Usage for an unknown or archived space falls back to Inbox rather than being lost.
+        assert_eq!(j.record_usage("nope", None, &u(0.01), 300).unwrap().len(), 28);
+        assert!((j.spend_any(&[crate::spaces::INBOX_ID.to_owned()], 0, 1_000).unwrap() - 0.11).abs() < 1e-9);
     }
 
 }

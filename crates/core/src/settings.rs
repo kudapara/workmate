@@ -68,6 +68,11 @@ pub struct Settings {
     pub queue_while_busy: bool,
     /// The quest bar's width and its conversation's height, as last dragged.
     pub panel_size: Option<[f32; 2]>,
+    /// Global daily spend cap in USD; `None` means unlimited. Spaces inherit it unless they set
+    /// their own.
+    pub daily_budget_usd: Option<f64>,
+    /// Global monthly spend cap in USD; `None` means unlimited.
+    pub monthly_budget_usd: Option<f64>,
     /// Spaces open on this machine, oldest first. The last one is the current space: journal
     /// writes go there, and reads cover every open space. Empty is the main hub (all spaces).
     /// Machine-local, so it is not synced with the spaces themselves.
@@ -105,6 +110,8 @@ impl Default for Settings {
             child_model: String::new(),
             queue_while_busy: false,
             panel_size: None,
+            daily_budget_usd: None,
+            monthly_budget_usd: None,
             active_spaces: Vec::new(),
         }
     }

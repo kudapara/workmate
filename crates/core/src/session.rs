@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approval::{self, Decision, Policy};
-use crate::command::{self, Command, SkillAction, SpaceAction};
+use crate::budget;
+use crate::command::{self, BudgetAction, Command, SkillAction, SpaceAction};
 use crate::journal::{self, Entry, Journal, Kind};
 use crate::pi::PiEvent;
 use crate::pomodoro::{self, Pomodoro};
@@ -380,6 +381,54 @@ impl Session {
     /// The settings in force right now: global settings with the current space's overrides applied.
     pub fn resolved(&self) -> spaces::Resolved {
         spaces::resolve(&self.settings, self.current_space().as_ref())
+    }
+
+    /// Shows spend and caps, or sets the global caps.
+    fn budget_command(&mut self, action: BudgetAction, now_ms: i64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let line = |space: Option<&Space>| -> String {
+            let status = budget::status(&self.journal, &self.settings, space, now_ms, self.utc_offset_secs).unwrap_or(budget::BudgetStatus { daily_cap: None, daily_spent: 0.0, monthly_cap: None, monthly_spent: 0.0 });
+            let exhausted = if status.exhausted() { " · exhausted" } else { "" };
+            format!("{}{exhausted}", status.summary())
+        };
+        match action {
+            BudgetAction::List => {
+                let spaces = self.journal.spaces(false).unwrap_or_default();
+                let active: Vec<String> = self.settings.active_spaces.clone();
+                let mut lines = vec![format!("Hub (all spaces): {}", line(None))];
+                for space in &spaces {
+                    let mark = if active.last() == Some(&space.id) { "●" } else if active.contains(&space.id) { "○" } else { "·" };
+                    lines.push(format!("{mark} {}: {}", space.name, line(Some(space))));
+                }
+                self.say(Role::Pet, format!("Budgets:\n{}", lines.join("\n")), now_ms);
+            }
+            BudgetAction::Show(query) => {
+                if matches!(query.to_lowercase().as_str(), "hub" | "all" | "everything") {
+                    self.say(Role::Pet, format!("Hub (all spaces): {}", line(None)), now_ms);
+                } else {
+                    match self.journal.find_space(&query) {
+                        Ok(Some(space)) => self.say(Role::Pet, format!("{}: {}", space.name, line(Some(&space))), now_ms),
+                        Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"budget\" to see them all."), now_ms),
+                        Err(e) => self.say(Role::System, e, now_ms),
+                    }
+                }
+            }
+            BudgetAction::Set { monthly, amount } => {
+                if monthly {
+                    self.settings.monthly_budget_usd = amount;
+                } else {
+                    self.settings.daily_budget_usd = amount;
+                }
+                let what = if monthly { "Monthly" } else { "Daily" };
+                let text = match amount {
+                    Some(v) => format!("{what} budget set to ${v:.2}."),
+                    None => format!("{what} budget cleared."),
+                };
+                self.say(Role::Pet, text, now_ms);
+                effects.push(Effect::SaveSettings);
+            }
+        }
+        effects
     }
 
     /// Runs a space command and returns what the app must do about it.
@@ -933,6 +982,7 @@ impl Session {
             },
             Command::Meeting(action) => effects.push(Effect::Meeting(action)),
             Command::Space(action) => effects.extend(self.space_command(action, now_ms)),
+            Command::Budget(action) => effects.extend(self.budget_command(action, now_ms)),
             Command::Ask(text) => match &self.agent {
                 AgentStatus::Ready => {
                     // Words typed while an approval waits are the answer to it: no, and here is why.
@@ -995,6 +1045,15 @@ impl Session {
     /// Hands a request to the agent: a new turn when it is free, a steer of the one under way
     /// when it is not.
     fn ask(&mut self, text: String, now_ms: i64) -> Vec<Effect> {
+        // A space that has spent its cap does not start new work until the cap is raised.
+        let space = self.current_space();
+        if let Ok(status) = budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs) {
+            if let Some(why) = status.reason() {
+                let who = space.as_ref().map(|s| format!("{}: ", s.name)).unwrap_or_else(|| "Workmate: ".to_owned());
+                self.say(Role::System, format!("{who}{why}. Raise it with \"budget set daily <amount>\" or \"space set <space> budget <amount>\", or switch space."), now_ms);
+                return Vec::new();
+            }
+        }
         self.log(Kind::Ask, &text, json!({}), now_ms);
         if self.activity == Activity::Idle {
             self.activity = Activity::Thinking;
@@ -1158,7 +1217,7 @@ impl Session {
                 self.streaming.clear();
             }
             PiEvent::TextDelta(delta) => self.streaming.push_str(&delta),
-            PiEvent::MessageEnd { text, error } => {
+            PiEvent::MessageEnd { text, error, usage } => {
                 self.streaming.clear();
                 let text = text.trim().to_owned();
                 if !text.is_empty() {
@@ -1171,6 +1230,19 @@ impl Session {
                 if let Some(error) = error {
                     self.say(Role::System, format!("The model request failed: {error}"), now_ms);
                     self.turn_error = Some(error);
+                }
+                if let Some(usage) = &usage {
+                    if usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0 {
+                        let space = self.current_space();
+                        let _ = self.journal.record_usage(&space.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned()), Some(&self.session_id), usage, now_ms);
+                        if let Ok(status) = budget::status(&self.journal, &self.settings, space.as_ref(), now_ms, self.utc_offset_secs) {
+                            if let Some(why) = status.reason() {
+                                let who = space.as_ref().map(|s| format!("Space {}", s.name)).unwrap_or_else(|| "Workmate".to_owned());
+                                self.say(Role::System, format!("{who} has reached its budget: {why}. Stopping; raise it with \"budget set daily <amount>\" or \"space set <space> budget <amount>\"."), now_ms);
+                                effects.push(Effect::Abort);
+                            }
+                        }
+                    }
                 }
             }
             PiEvent::ToolStart { tool, args, .. } => {
@@ -1618,7 +1690,7 @@ mod tests {
         s.submit("explain everything", T0);
         s.on_agent(PiEvent::AgentStart, T0 + 1);
         let long = "This is a complete answer. ".repeat(60);
-        s.on_agent(PiEvent::MessageEnd { text: long.clone(), error: None }, T0 + 2);
+        s.on_agent(PiEvent::MessageEnd { text: long.clone(), error: None, usage: None }, T0 + 2);
         assert_eq!(s.transcript.last().unwrap().text, long.trim(), "a long reply is never cut short");
         assert!(s.transcript.last().unwrap().text.len() > 1000);
     }
@@ -1643,7 +1715,7 @@ mod tests {
         s.on_agent(PiEvent::TextDelta("Two ".into()), T0);
         s.on_agent(PiEvent::TextDelta("things.".into()), T0);
         assert_eq!(s.streaming, "Two things.");
-        let effects = s.on_agent(PiEvent::MessageEnd { text: "Two things.\n".into(), error: None }, T0 + 5);
+        let effects = s.on_agent(PiEvent::MessageEnd { text: "Two things.\n".into(), error: None, usage: None }, T0 + 5);
         assert_eq!(effects, vec![Effect::Speak("Two things.".into())]);
         assert_eq!(s.streaming, "");
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 6);
@@ -1689,10 +1761,10 @@ mod tests {
         s.agent = AgentStatus::Ready;
         let effects = s.submit_spoken("who should I call about the invoice?", T0);
         assert!(!effects.iter().any(|e| matches!(e, Effect::Speak(_))));
-        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "You called Tariro.".into(), error: None }, T0 + 5), vec![Effect::Speak("You called Tariro.".into())]);
+        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "You called Tariro.".into(), error: None, usage: None }, T0 + 5), vec![Effect::Speak("You called Tariro.".into())]);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 6);
         s.submit("and yesterday?", T0 + 7);
-        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "Nothing logged.".into(), error: None }, T0 + 9), vec![]);
+        assert_eq!(s.on_agent(PiEvent::MessageEnd { text: "Nothing logged.".into(), error: None, usage: None }, T0 + 9), vec![]);
     }
 
     #[test]
@@ -1841,7 +1913,7 @@ mod tests {
         s.submit("tidy the downloads folder", T0);
         s.on_agent(PiEvent::ToolStart { id: "t1".into(), tool: "bash".into(), args: json!({"command": "ls ~/Downloads"}) }, T0 + 100);
         s.on_agent(PiEvent::ToolEnd { id: "t1".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 200);
-        s.on_agent(PiEvent::MessageEnd { text: "Tidied: 14 files moved.\nNothing was deleted.".into(), error: None }, T0 + 300);
+        s.on_agent(PiEvent::MessageEnd { text: "Tidied: 14 files moved.\nNothing was deleted.".into(), error: None, usage: None }, T0 + 300);
         let effects = s.on_agent(PiEvent::Settled { aborted: false }, T0 + 400);
         assert!(effects.contains(&Effect::Attention { title: "Workmate is done".into(), body: "Tidied: 14 files moved.".into() }), "{effects:?}");
         let work = s.transcript.iter().find(|l| l.role == Role::Tool).unwrap();
@@ -1850,11 +1922,11 @@ mod tests {
         assert_eq!(&kept, work, "and the steps are saved with the conversation");
 
         s.submit("what is 2 + 2", T0 + 1_000);
-        s.on_agent(PiEvent::MessageEnd { text: "4.".into(), error: None }, T0 + 2_000);
+        s.on_agent(PiEvent::MessageEnd { text: "4.".into(), error: None, usage: None }, T0 + 2_000);
         assert_eq!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 2_100), vec![], "a quick answer is not a notification");
 
         s.submit("fetch the report", T0 + 3_000);
-        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()) }, T0 + 3_500);
+        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()), usage: None }, T0 + 3_500);
         assert_eq!(s.on_agent(PiEvent::Settled { aborted: false }, T0 + 3_600), vec![Effect::Attention { title: "Workmate hit a problem".into(), body: "429 rate limited".into() }]);
     }
 
@@ -1979,7 +2051,7 @@ mod tests {
         s.on_agent(PiEvent::ToolEnd { id: "t2".into(), tool: "read".into(), is_error: true, output: "missing file".into() }, T0 + 3_700);
         assert_eq!(s.transcript.len(), before, "tool ends do not add transcript lines either");
         assert_eq!(s.progress.live_line(), Some("Working · 1 command, 1 file lookup, 1 failed · 3s"));
-        s.on_agent(PiEvent::MessageEnd { text: "I fixed it.".into(), error: None }, T0 + 4_000);
+        s.on_agent(PiEvent::MessageEnd { text: "I fixed it.".into(), error: None, usage: None }, T0 + 4_000);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 4_100);
         assert_eq!(s.progress.live_line(), None);
         assert_eq!(s.activity, Activity::Idle);
@@ -1991,7 +2063,7 @@ mod tests {
         // A normal answer with no tools stays clean: no summary line.
         s.submit("hello", T0 + 10_000);
         s.on_agent(PiEvent::AgentStart, T0 + 10_100);
-        s.on_agent(PiEvent::MessageEnd { text: "Hi.".into(), error: None }, T0 + 10_200);
+        s.on_agent(PiEvent::MessageEnd { text: "Hi.".into(), error: None, usage: None }, T0 + 10_200);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 10_300);
         assert_eq!(s.transcript.iter().filter(|l| l.role == Role::Tool).count(), 1, "still only the earlier summary");
         assert_eq!(s.transcript.last().map(|l| l.text.as_str()), Some("Hi."));
@@ -2006,7 +2078,7 @@ mod tests {
                 s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: "bash".into(), args: json!({"command": format!("cargo test --step {i}")}) }, T0 + 200);
                 s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 300);
             }
-            s.on_agent(PiEvent::MessageEnd { text: "Fixed.".into(), error: None }, T0 + 400);
+            s.on_agent(PiEvent::MessageEnd { text: "Fixed.".into(), error: None, usage: None }, T0 + 400);
             s.on_agent(PiEvent::Settled { aborted: false }, T0 + 500)
         };
         let mut s = session();
@@ -2064,7 +2136,7 @@ mod tests {
         // The sentence shows while the turn runs, and goes when it ends.
         assert!(s.summary_answered(target, Some("Preparing the export.")));
         assert_eq!(s.progress.live_note(), Some("Preparing the export."));
-        s.on_agent(PiEvent::MessageEnd { text: "Exported.".into(), error: None }, T0 + 30_000);
+        s.on_agent(PiEvent::MessageEnd { text: "Exported.".into(), error: None, usage: None }, T0 + 30_000);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 30_100);
         assert_eq!(s.progress.live_note(), None);
         assert!(!s.summary_answered(target, Some("Late.")), "a late answer does not touch the next turn");
@@ -2093,7 +2165,7 @@ mod tests {
         for i in 0..5 {
             s.note(format!("note during the turn {i}"), T0 + 400);
         }
-        s.on_agent(PiEvent::MessageEnd { text: "Tidied.".into(), error: None }, T0 + 500);
+        s.on_agent(PiEvent::MessageEnd { text: "Tidied.".into(), error: None, usage: None }, T0 + 500);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 600);
         assert_eq!(s.transcript.len(), MAX_LINES);
         let ask = s.transcript.iter().position(|l| l.role == Role::User && l.text == "tidy the repo").expect("the request is still there");
@@ -2296,6 +2368,45 @@ mod tests {
         // Show reports what is in force.
         let _ = s.submit("space info client-acme", T0 + 32);
         assert!(last(&s).contains("Tembo") && last(&s).contains("openrouter/savant") && last(&s).contains("Monthly budget: $80.00"), "{}", last(&s));
+    }
+
+    #[test]
+    fn budget_caps_meter_usage_and_block_work_until_raised() {
+        use crate::budget::Usage;
+        let mut s = session();
+        s.submit("space new Client Acme", T0);
+        s.submit("space use client-acme", T0 + 1);
+        s.submit("space set client-acme budget 1", T0 + 2);
+        let usage = |cost: f64| Usage { provider: "openrouter".into(), model: "savant".into(), input: 100, output: 50, cache_read: 0, cache_write: 0, cost_usd: cost };
+        // An assistant message reports what it cost; it lands in the current space.
+        s.activity = Activity::Thinking;
+        let _ = s.on_agent(PiEvent::MessageEnd { text: "Done.".into(), error: None, usage: Some(usage(0.60)) }, T0 + 3);
+        let dev_id = s.current_space().unwrap().id.clone();
+        assert_eq!(s.journal.usage_count(&dev_id).unwrap(), 1);
+        assert!((s.journal.spend_any(&[dev_id.clone()], 0, T0 + 100).unwrap() - 0.60).abs() < 1e-9);
+        // Still under the cap: work goes ahead.
+        s.activity = Activity::Idle;
+        assert_eq!(s.submit("keep going", T0 + 4), [Effect::Prompt("keep going".into())]);
+        // The next message crosses the cap: the agent is aborted and told why.
+        s.activity = Activity::Thinking;
+        let effects = s.on_agent(PiEvent::MessageEnd { text: "More.".into(), error: None, usage: Some(usage(0.50)) }, T0 + 5);
+        assert!(effects.contains(&Effect::Abort), "{effects:?}");
+        assert!(last(&s).contains("has reached its budget") && last(&s).contains("daily budget is reached ($1.10 of $1.00)"), "{}", last(&s));
+        // New requests are refused before any prompt is sent.
+        s.activity = Activity::Idle;
+        assert!(s.submit("one more thing", T0 + 6).is_empty());
+        assert!(last(&s).contains("Client Acme: the daily budget is reached") && last(&s).contains("budget set daily"), "{}", last(&s));
+        // Raising the cap lets work resume.
+        let _ = s.submit("space set client-acme budget inherit", T0 + 7);
+        assert_eq!(s.submit("budget set daily 2", T0 + 8), [Effect::SaveSettings]);
+        assert_eq!(s.submit("go on", T0 + 9), [Effect::Prompt("go on".into())]);
+        // The budget command reports every scope and one on request.
+        s.submit("budget", T0 + 10);
+        assert!(last(&s).contains("Client Acme: today $1.10 of $2.00"), "{}", last(&s));
+        s.submit("budget client-acme", T0 + 11);
+        assert!(last(&s).contains("Client Acme: today $1.10 of $2.00"), "{}", last(&s));
+        assert_eq!(s.submit("budget set daily off", T0 + 12), [Effect::SaveSettings]);
+        assert_eq!(s.settings.daily_budget_usd, None);
     }
 
 }

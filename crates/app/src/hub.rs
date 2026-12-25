@@ -39,6 +39,8 @@ pub struct Agent {
     pub role: String,
     pub goal: String,
     pub delegation_id: String,
+    /// The space the delegation was requested in; usage and budget count against it.
+    pub space_id: String,
     pub worktree: Option<PathBuf>,
     session: Mutex<Session>,
     pi: Mutex<Option<Arc<Pi>>>,
@@ -961,6 +963,21 @@ impl Hub {
         let depth = parent_depth + 1;
         let space_id = Some(d.space_id.clone()).filter(|id| id != workmate_core::spaces::INBOX_ID);
         let (settings, resolved) = self.effective_settings(space_id.as_deref());
+        {
+            let s = self.session();
+            let budget_space = space_id.as_deref().and_then(|id| s.journal.space(id).ok().flatten()).filter(|x| x.deleted_at.is_none());
+            let day_start = workmate_core::day_start_ms(now, utc_offset_secs());
+            let month_start = workmate_core::budget::month_start_ms(now, utc_offset_secs());
+            let scope: Vec<String> = budget_space.as_ref().map(|x| vec![x.id.clone()]).unwrap_or_default();
+            let daily = s.journal.spend_any(&scope, day_start, now + 1).unwrap_or(0.0);
+            let monthly = s.journal.spend_any(&scope, month_start, now + 1).unwrap_or(0.0);
+            let status = workmate_core::budget::BudgetStatus { daily_cap: resolved.daily_budget_usd, daily_spent: daily, monthly_cap: resolved.monthly_budget_usd, monthly_spent: monthly };
+            if let Some(why) = status.reason() {
+                drop(s);
+                self.fail_delegation(&d, &format!("Budget reached: {why}. Raise the cap before starting more work."));
+                return;
+            }
+        }
         let max_depth = settings.max_depth.max(1);
         if depth > max_depth {
             self.fail_delegation(&d, &format!("Delegation depth limit reached (depth {depth}, limit {max_depth})."));
@@ -1017,6 +1034,7 @@ impl Hub {
             role: d.role.clone(),
             goal: d.goal.clone(),
             delegation_id: d.id.clone(),
+            space_id: d.space_id.clone(),
             worktree: d.worktree.as_deref().filter(|w| *w != "requested").map(PathBuf::from),
             session: Mutex::new(child_session),
             pi: Mutex::new(None),
@@ -1194,6 +1212,13 @@ impl Hub {
         };
         if let PiEvent::MessageEnd { error: Some(error), .. } = &event {
             *lock(&child.model_error) = Some(error.clone());
+        }
+        // A worker's own journal is in memory, so its spend is written to the shared journal here,
+        // under the space the delegation was requested in.
+        if let PiEvent::MessageEnd { usage: Some(usage), .. } = &event {
+            if usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0 {
+                let _ = self.session().journal.record_usage(&child.space_id, Some(&child.id), usage, now);
+            }
         }
         let settled = matches!(event, PiEvent::Settled { .. });
         let aborted = matches!(event, PiEvent::Settled { aborted: true });

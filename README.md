@@ -33,7 +33,11 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   entered one. The agent process is told which space it runs in (`WORKMATE_SPACE`), and its journal
   tools act inside that space; workers inherit their parent's space. Entries and spaces carry
   sync-friendly ids, versions and tombstones, and existing journals migrate into the Inbox space on
-  first open.
+  first open. Every assistant message's tokens and cost are metered into a usage ledger under
+  the space that spent them; `budget` shows spend and caps for the hub (all spaces) and each
+  space, and `budget set daily 5` / `budget set monthly 80` / `budget set daily off` set the
+  global caps a space inherits. A space that reaches its cap refuses new requests and stops the
+  agent after the message that crossed it, until the cap is raised.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.
