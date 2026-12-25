@@ -71,6 +71,10 @@ pub struct Settings {
     /// When the work log was last looked at, in milliseconds since the epoch: what ended after
     /// this is shown as new.
     pub worklog_seen_at: i64,
+    /// Spaces open on this machine, oldest first. The last one is the current space: journal
+    /// writes go there, and reads cover every open space. Empty is the main hub (all spaces).
+    /// Machine-local, so it is not synced with the spaces themselves.
+    pub active_spaces: Vec<String>,
 }
 
 impl Default for Settings {
@@ -105,6 +109,7 @@ impl Default for Settings {
             queue_while_busy: false,
             panel_size: None,
             worklog_seen_at: 0,
+            active_spaces: Vec::new(),
         }
     }
 }

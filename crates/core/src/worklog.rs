@@ -126,6 +126,11 @@ impl Work {
     /// Writes this work into the journal as one entry and returns it. It joins the thread of
     /// its conversation if it began within [`JOIN_WITHIN_MS`] of that thread's last entry.
     pub fn record(&self, journal: &Journal, now_ms: i64) -> crate::journal::Result<Entry> {
+        self.record_in(journal, crate::spaces::INBOX_ID, now_ms)
+    }
+
+    /// The same, into one space: the one the work was done in.
+    pub fn record_in(&self, journal: &Journal, space_id: &str, now_ms: i64) -> crate::journal::Result<Entry> {
         let mut work = self.clone();
         if work.conversation.is_empty() {
             work.conversation = work.session.clone();
@@ -138,7 +143,7 @@ impl Work {
             .map(|last| last.thread_id().to_owned())
             .unwrap_or_default();
         let meta = serde_json::to_value(&work).unwrap_or_default();
-        journal.add(Kind::Work, first_line(&work.request), meta, now_ms)
+        journal.add_in(space_id, Kind::Work, first_line(&work.request), meta, now_ms)
     }
 }
 
