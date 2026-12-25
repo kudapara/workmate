@@ -361,6 +361,7 @@ cargo test -p workmate-computer --test pi_computer -- --ignored   # needs Pi in 
 | What | Where |
 |---|---|
 | Journal, settings | macOS `~/Library/Application Support/Workmate`, Linux `~/.local/share/workmate`, Windows `%APPDATA%\Workmate` |
+| This machine's own settings | `machine.json` in that folder: where the pet stands, the hotkeys, the agent's folder, the commands allowed to run unasked, and what the microphone and screen may be used for. `settings.json` holds only what is the same on every machine you use |
 | Pi's config and sessions | `pi/` inside that folder, separate from any Pi you use in a terminal |
 | Agent's scratch workspace | `workspace/` inside that folder |
 | API keys | Linux/Windows: OS keychain, service `dev.workmate.api-key`. macOS: `credentials/<provider>.key` in the data folder, AES-256-GCM encrypted with a key derived from the Mac's hardware UUID (a key left in the Keychain by an older build is moved there on first read and the Keychain item removed). This stops a copied file being read on another Mac; it does not stop another program running as you on this Mac, which the Keychain did |

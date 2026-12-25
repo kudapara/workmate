@@ -2002,7 +2002,7 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     } else if !voice_ready {
         format!("To talk to me, download the speech model first (about {} MB, once, from huggingface.co). After that nothing you say leaves this computer.", workmate_core::voice::MODEL_MEGABYTES)
     } else if talk_key.trim().is_empty() {
-        "No talk key is set (talk_hotkey in settings.json).".to_owned()
+        "No talk key is set (talk_hotkey in machine.json).".to_owned()
     } else {
         format!("Hold {talk_key}, speak, and let go. What you say is turned into text on this computer and answered aloud. Holding the key also stops me talking.")
     };

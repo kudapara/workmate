@@ -1,4 +1,5 @@
-//! User settings, stored as JSON in the data directory. API keys are never written here: the app
+//! User settings, stored as JSON in the data directory: what is the person's in `settings.json`,
+//! what is this machine's in `machine.json` (see [`MACHINE_LOCAL`]). API keys are never written here: the app
 //! keeps them in its credential store (the OS keychain, or an encrypted owner-only file on macOS)
 //! and hands them to the agent process as an environment variable.
 
@@ -121,21 +122,65 @@ impl Default for Settings {
     }
 }
 
+/// Settings that belong to this machine and not to the person: where things are on its screen
+/// and disk, its keyboard, what its hardware may be used for, and what may run on it unasked.
+/// They are kept in their own file beside the settings ([`machine_path`]) so that the settings
+/// file holds only what is the same on every machine the person uses, and can be synced whole
+/// (see `docs/sync-plan.md`). Permissions are here on purpose: allowing a command on one
+/// machine must never allow it on another.
+pub const MACHINE_LOCAL: &[&str] = &[
+    "pet_at", "panel_size", "active_spaces", "pi_path", "agent_cwd", "hotkey", "talk_hotkey", "always_allow", "computer_use",
+    "meeting_detect", "meeting_auto", "meeting_calendar", "max_children",
+];
+
+/// The file holding this machine's own settings, beside the settings file at `path`.
+pub fn machine_path(path: &Path) -> std::path::PathBuf {
+    path.with_file_name("machine.json")
+}
+
+fn read_object(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Writes beside the target, then renames, so a crash never leaves half a file.
+fn write_object(path: &Path, map: serde_json::Map<String, serde_json::Value>) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
 impl Settings {
-    /// Loads settings, falling back to defaults when the file is missing or unreadable.
+    /// Loads settings from `path` and this machine's own from the file beside it, falling back
+    /// to defaults for whatever is missing or unreadable. A settings file from before the two
+    /// were split still holds the machine's values, and they are read from there until the
+    /// first save moves them.
     pub fn load(path: &Path) -> Settings {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut all = read_object(path).unwrap_or_default();
+        for (key, value) in read_object(&machine_path(path)).unwrap_or_default() {
+            if MACHINE_LOCAL.contains(&key.as_str()) {
+                all.insert(key, value);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(all)).unwrap_or_default()
     }
 
+    /// Saves the settings to `path` and this machine's own to the file beside it.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        // Write beside the target, then rename, so a crash never leaves half a file.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)
+        let serde_json::Value::Object(all) = serde_json::to_value(self).map_err(std::io::Error::other)? else {
+            return Err(std::io::Error::other("settings did not serialise to an object"));
+        };
+        let (machine, shared): (serde_json::Map<_, _>, serde_json::Map<_, _>) = all.into_iter().partition(|(key, _)| MACHINE_LOCAL.contains(&key.as_str()));
+        // The machine's file first: if the second write fails, the old settings file still has
+        // everything it had.
+        write_object(&machine_path(path), machine)?;
+        write_object(path, shared)
     }
 }
 
@@ -180,6 +225,49 @@ mod tests {
         assert_eq!(loaded.hotkey, "Alt+Space", "missing fields take defaults");
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn this_machines_settings_are_kept_apart_from_the_persons() {
+        let dir = std::env::temp_dir().join(format!("workmate-settings-split-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let keys = |file: &Path| read_object(file).unwrap().keys().cloned().collect::<Vec<_>>();
+        // Every name in the list is a real setting, so a renamed field cannot quietly start syncing.
+        let serde_json::Value::Object(all) = serde_json::to_value(Settings::default()).unwrap() else { panic!() };
+        for name in MACHINE_LOCAL {
+            assert!(all.contains_key(*name), "{name} is not a setting");
+        }
+        let mut s = Settings::default();
+        s.pet = "shumba".into();
+        s.model = "deepseek/chat".into();
+        s.pet_at = Some([0.25, 0.5]);
+        s.always_allow = vec!["git status".into(), "make test".into()];
+        s.active_spaces = vec!["space-1".into()];
+        s.agent_cwd = "/home/me/code".into();
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s, "the two files load back as one");
+        let (shared, machine) = (keys(&path), keys(&machine_path(&path)));
+        assert!(shared.iter().all(|k| !MACHINE_LOCAL.contains(&k.as_str())), "{shared:?}");
+        assert!(shared.contains(&"pet".to_owned()) && shared.contains(&"daily_budget_usd".to_owned()) && shared.contains(&"worklog_seen_at".to_owned()));
+        assert_eq!(machine.len(), MACHINE_LOCAL.len());
+        // Another machine's settings file arriving by sync changes what is the person's and
+        // nothing that is this machine's: not its folders, and not what may run unasked.
+        std::fs::write(&path, r#"{"pet":"nzou","model":"other/model","always_allow":["rm -rf"],"agent_cwd":"/somewhere/else","pet_at":[0.9,0.9]}"#).unwrap();
+        let merged = Settings::load(&path);
+        assert_eq!((merged.pet.as_str(), merged.model.as_str()), ("nzou", "other/model"));
+        assert_eq!((merged.always_allow, merged.agent_cwd.as_str(), merged.pet_at), (vec!["git status".to_owned(), "make test".to_owned()], "/home/me/code", Some([0.25, 0.5])));
+        // A settings file from before the split is read whole, and the first save splits it.
+        std::fs::remove_file(machine_path(&path)).unwrap();
+        std::fs::write(&path, r#"{"pet":"nzou","agent_cwd":"/old/place","always_allow":["git log"],"hotkey":"Ctrl+Space"}"#).unwrap();
+        let old = Settings::load(&path);
+        assert_eq!((old.agent_cwd.as_str(), old.hotkey.as_str(), old.always_allow.as_slice()), ("/old/place", "Ctrl+Space", &["git log".to_owned()][..]));
+        old.save(&path).unwrap();
+        assert!(!keys(&path).contains(&"agent_cwd".to_owned()) && keys(&machine_path(&path)).contains(&"agent_cwd".to_owned()));
+        assert_eq!(Settings::load(&path), old);
+        // A broken machine file costs only the machine's settings.
+        std::fs::write(machine_path(&path), "not json").unwrap();
+        assert_eq!((Settings::load(&path).pet.as_str(), Settings::load(&path).agent_cwd.as_str()), ("nzou", ""));
         std::fs::remove_dir_all(&dir).ok();
     }
 
