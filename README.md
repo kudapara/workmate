@@ -71,7 +71,34 @@ The wallpaper and editor window in the picture above are drawn placeholders.
   not a hard limit. A space's `always-allow` list and folder replace the global ones for approvals
   while it is current. Workers inherit their parent's space. Entries and spaces carry
   sync-friendly ids, versions and tombstones, and existing journals migrate into the Inbox space on
-  first open.
+  first open. The tokens and cost of every message from the main agent and its workers are
+  metered into a usage ledger under the space that spent them (the one-off calls to the summary
+  model and the decisions model's screen calls are not metered yet); `budget` shows spend and caps for the hub (all spaces) and each
+  space, and `budget set daily 5` / `budget set monthly 80` / `budget set daily off` set the
+  global caps a space inherits. A space that reaches its cap refuses new requests until the cap is
+  raised; an agent or worker whose message crossed it may finish that reply, and is stopped if it
+  reaches for another tool. A worker counts against the cap of the space it was delegated in.
+  Console → Spaces lists every
+  space with which are active, creates and archives them, and edits the selected space's brief,
+  persona (totem, pet name, colour, greeting), model, named key and daily/monthly caps; it also
+  shows global caps, per-space spend and background jobs with a Stop button. The pet and console
+  use the current space's persona (its totem, name and accent colour, with alert and sleeping
+  moods keeping their own colours). Setup holds named keys: store an API key under a name such as
+  `acme-key` and pick it for a space, and it is kept encrypted beside the provider keys.
+  Independent work runs in the
+  background: `work in <space>: <task>` queues a durable job that runs in its own agent session
+  for that space, in parallel with the main conversation and other jobs (its own persona file,
+  working folder, journal scope and model); `jobs` lists them with status, checkpoint and report,
+  and `jobs stop <id>` cancels one. As many jobs run at once as workers may
+  (the worker limit); the rest wait in the queue. Archiving a space stops its jobs. Queued jobs survive a restart; running ones are marked
+  interrupted with a clean error. Jobs appear in Console → Agents like workers, with their own
+  approvals. Shared resources are leased rather than raced: every computer-use call takes the
+  `screen` lease in the journal, waits up to 20 seconds for the current holder (or until the call
+  is cancelled), and otherwise tells the agent which space has the screen so it can do other work
+  first. The lease lasts 15 seconds and is renewed by a heartbeat while the call runs, so a long
+  operating loop keeps it and an agent that dies frees the screen within seconds; after a call
+  the same agent keeps it for a 10-second grace period, so its next step is not interleaved with
+  another agent's.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.
