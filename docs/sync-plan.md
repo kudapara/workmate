@@ -1,290 +1,364 @@
-# Workmate Sync — architecture plan
+# Workmate Sync: architecture plan
 
-Status: proposal for review. Nothing in this document is implemented yet; the local foundations
-(spaces, usage ledger, durable jobs, leases) are already in place in the `spaces-*` pull requests.
+Status: proposal for review. Nothing in this document is implemented yet. Of the local
+foundations it builds on, only the spaces foundation and the work log are on `main`; the usage
+ledger, durable jobs, leases and the Spaces tab are on the `spaces-screen-lease` branch and have
+to land on `main` first (see M0).
 
 ## 1. What we are building
 
-One Workmate account that works the same everywhere: desktop app, another desktop, mobile app,
-and — later — shared team spaces where people work with their own agents in the same room.
+A Workmate server running on a VPS, and any number of clients connected to it: desktops, later
+phones, later teammates. The clients and the server coordinate and get the work done together.
 
-- Everything the user sees stays in sync in real time: journal entries, todos, stickies, focus
-  sessions, spaces, settings, conversations, background jobs, budgets, approvals and presence.
-- Changes appear on the other device within a second when online; everything converges when a
-  device comes back after being offline.
-- Multiple devices can write at the same time without losing or duplicating work.
-- Agents are first-class sync participants: a background job started on the desktop streams its
-  progress and approvals to the phone; a teammate's agent can post into a shared space.
-- Collaboration is additive: a personal account is just a team of one. Shared spaces have
-  members, roles and an audit trail.
+Two decisions shape everything below.
+
+1. **Clients are fully usable offline for hours or days, and sync when they reach the VPS.** A
+   client holds a full copy of what it may read, writes locally first, and never waits for the
+   network to save a note or run its own agent.
+2. **The VPS is always on, and is the authority for coordination.** It is where a job is
+   claimed, a shared budget is checked and an approval is settled. It is also a place work can
+   run: a headless Workmate with no screen and no microphone, so work continues when every
+   desktop is closed.
+
+What that gives the user:
+
+- Everything the user sees converges: journal entries, todos, stickies, focus sessions, spaces,
+  the work log, conversations, background jobs, budgets and approvals.
+- Changes appear on other connected clients within a second; a client that was offline catches
+  up when it reconnects, and nothing it wrote meanwhile is lost or duplicated.
+- A job started on the desktop can be watched and approved from another client, or handed to the
+  VPS to finish overnight.
+- Collaboration is additive: a personal account is a team of one. Shared spaces have members,
+  roles and an audit trail.
 
 ### Non-goals for the first version
 
-- Real-time collaborative text editing (CRDT rich text) inside a single note. Notes stay
-  last-write-wins per field; concurrent edits to the same note keep both versions as a conflict
-  note rather than merging characters.
-- Running an agent on the server. Agents always run on a device the user controls (desktop
-  today, possibly a hosted runner later); the server routes, stores and relays.
-- Syncing secrets. API keys and credentials never leave the device (see §8).
+- Real-time collaborative editing of the text inside one note. Two offline edits to the same
+  note body keep both versions (see §3.4); characters are not merged.
+- Syncing secrets between clients. Keys stay where they are used (see §8).
+- A hosted multi-tenant service. The first server is one VPS for one person or one team.
 
-## 2. What syncs, and where it lives
+## 2. Two kinds of state
 
-| Data | Syncs | Notes |
-|---|---|---|
-| Journal entries (note/todo/sticky/focus/ask/reply/action) | Yes | Append-mostly, soft delete |
-| Spaces + brief + persona + overrides | Yes | Small, rarely written |
-| Usage ledger (tokens, cost) | Yes | Append-only; sums across devices |
-| Background jobs (status, checkpoint, report) | Yes | Execution state changes stream live |
-| Conversations / sessions | Yes | Messages append-only; Pi session files stay local |
-| Approvals (pending/resolved) | Yes | Routed to the device/person the approver is on |
-| Settings | Split | Personal preferences sync; machine-local values stay local |
-| Leases | **Local** | A screen lease belongs to a device, not an account |
-| API keys, Pi auth, local paths, PID, caches | **Never** | Stay in the device credential store |
-| Attachments (meeting audio? transcripts, screenshots, files) | Yes | Blobs in object store; metadata in sync log |
+This is the central idea of the plan. Mixing the two is what makes sync designs fail.
+
+**Convergent state** is anything where two clients may both write while apart, and it is enough
+that they end up agreeing. Notes, todos, entries, usage rows, the turns of a conversation. This
+state is replicated with CRDTs (§3): every client holds it, writes it offline, and merging is
+automatic and order-independent.
+
+**Coordinated state** is anything where agreeing afterwards is not enough, because only one
+party may act. Claiming a job, spending against a shared budget, answering an approval, holding
+a lease. A CRDT cannot provide this: two offline clients that both claim a job will both run
+it, and the merge will only record that it ran twice. This state is decided by the server (§5),
+and a client that cannot reach the server cannot take part in it.
+
+The consequence for offline use, stated plainly:
+
+| Offline, a client can | Offline, a client cannot |
+|---|---|
+| Read everything it had synced | See what others wrote since |
+| Write notes, todos, stickies, focus sessions | Claim a job offered to "any device" |
+| Talk to its own agent and run its own jobs | Spend beyond its offline allowance of a shared budget (§9) |
+| Answer approvals for work running on itself | Answer approvals for work running elsewhere |
+
+## 3. Convergent state: what syncs and how it merges
+
+### 3.1 What syncs
+
+| Data | Syncs | Shape | Notes |
+|---|---|---|---|
+| Journal entries (note, todo, sticky, focus, ask, reply, action, work) | Yes | Add-once record with a few editable fields | Todo ticks, moves between spaces and work-log headlines are edits |
+| Spaces: brief, persona, overrides | Yes | Record of independently editable fields | Small, rarely written |
+| Usage ledger (tokens, cost) | Yes | Add-only | Sums across clients |
+| Delegations and background jobs: goal, report, receipt | Yes | Add-once record; status is coordinated (§5) | |
+| Conversations | Yes | Add-only list of lines | Today these are JSON files rewritten whole and cut at 200 lines; they move into the store first (M0) |
+| Read markers (work log last seen, per person) | Yes | Largest value wins | So "since you last looked" is the same on every client |
+| Settings | Split | Field record | Preferences sync; machine-local values (pet position, panel size, open spaces, paths) do not |
+| Meeting transcripts and other files | Yes | Blob by content hash | No audio: Workmate never saves any |
+| The `requests` queue | **Never** | | It is how the agent's MCP process talks to the app on one machine |
+| Leases | **Never** | | A screen lease belongs to one machine |
+| API keys, Pi auth, local paths, caches, full-text index | **Never** | | Rebuilt or held locally |
 
 Rules of thumb:
 
-- Anything with a stable id, `created_at`, `updated_at` and a tombstone is syncable.
-- Machine-local state is a separate table or a separate file, never mixed into synced rows.
-- Secrets are referenced by name (`key_ref`), resolved to values only on the device.
+- Machine-local state lives in its own table or file, never in a synced row.
+- Secrets are referenced by name (`key_ref`) and resolved where the work runs.
 
-## 3. Identity, clocks and conflict handling
+### 3.2 Merge rules, by shape
 
-### 3.1 Ids
+Use an established CRDT library rather than hand-written clocks and resolvers: the difficult
+cases (concurrent delete and edit, duplicated and reordered delivery, long-offline peers) are
+where hand-rolled sync breaks, and they are what these libraries are tested on. Choosing one is
+the first task of M0 (§10); candidates to evaluate are Automerge, Loro, Yrs and cr-sqlite, the
+last being a SQLite extension that merges tables directly and so fits the existing store.
 
-- All records use time-sortable, globally unique ids (already the case for entries, spaces, jobs,
-  usage). Keep them client-generated: a device must be able to create offline.
-- Composite entities carry their parent id (`space_id`, `session_id`, `job_id`).
-- Add an `origin` column (device id) to every synced row for audit and debugging.
+Whatever the library, the semantics are:
 
-### 3.2 Versioning
+- **Add-only data** (entries, usage rows, conversation lines, job progress): a set keyed by id.
+  Adding the same id twice is a no-op. Ids stay client-generated and time-sortable, as today.
+- **Editable fields** (a todo's done flag, an entry's space, a space's colour or brief): each
+  field is its own last-writer-wins register, so ticking a todo on one client and moving it on
+  another keeps both. `meta` is a JSON blob today; the fields in it that can be edited apart
+  (a work entry's thread headline, for one) become fields of their own.
+- **Deletes** are tombstones that win over concurrent edits. A deleted row stays deleted.
+- **Ordering** comes from the library's logical clocks. Wall-clock time is for display only.
+- Every change carries the device and person that made it, for audit.
 
-- Each row carries `version` (monotonic per row on the writing device), `updated_at` (wall clock,
-  for display and coarse ordering) and `deleted_at` (tombstone).
-- Ordering between two versions of the same row is decided by a **Hybrid Logical Clock** stamp:
-  `(updated_at_ms, counter, origin_device_id)`. Wall clocks are untrusted for ordering; the HLC is
-  carried in a `hlc` text column (or two columns `hlc_ms`, `hlc_seq`) and updated on every write.
-- Field-level last-write-wins for small records (settings, space overrides): the resolver compares
-  the field's stamp, not the row's, so editing a space's colour on the phone and its brief on the
-  desktop keeps both.
-- Append-only entities (entries, replies, usage rows, job progress events) never conflict by
-  construction; duplicate ids are idempotent no-ops.
+### 3.3 Long-offline clients and compaction
 
-### 3.3 Deletes
+Tombstones and old history are compacted after 90 days. A client that returns after longer than
+that cannot merge its history with the server's, so it does this instead:
 
-- Soft deletes only; tombstones are retained for 90 days before compaction, long enough for a
-  phone that was offline over a holiday.
-- Deleting a space archives it; deleting entries keeps them in the hub history as today.
+1. Sets its unsent changes aside.
+2. Takes a fresh snapshot from the server.
+3. Replays the unsent changes onto it: new rows are kept; edits to rows that no longer exist are
+   dropped and listed for the user ("3 edits were to entries deleted while you were away").
 
-### 3.4 Conflict policy
+Replaying blindly would bring deleted rows back, so step 3 is a rule, not an optimisation.
 
-- Most conflicts should be impossible by design (append-only, field-level LWW).
-- When two devices edit the same field of the same note body before syncing, the winner is
-  deterministic (HLC + device id) and the loser is preserved as a `kind=note` conflict entry in
-  the same space: "Earlier version from <device> at <time>: …". The UI shows a small conflict
-  badge on the note. No silent data loss.
+### 3.4 The one real conflict
 
-## 4. Event log and real-time transport
+Two clients edit the body of the same note while apart. The later edit becomes the body; the
+other is kept as a note beside it in the same space ("Earlier version from <device> at <time>"),
+and the note carries a small badge. Nothing is lost silently.
 
-### 4.1 Server-side model
+## 4. Replication
 
-- Every write produces an immutable **change event**:
-  `{ event_id, account_id, space_id, entity, entity_id, op: upsert|delete, patch, hlc, origin, actor, created_at }`.
-- Events are appended to a per-account log (Postgres table, partitioned by month) with a
-  monotonically increasing `seq` per account. The log is the source of truth for replication.
-- Rows are a materialised view rebuilt from events (or updated in the same transaction). Clients
-  can always recover a full snapshot by asking for the latest state per id.
+### 4.1 Streams
+
+Changes travel in **streams**, and a stream is the unit of access control and of catching up:
+
+- one stream per space, holding everything in that space;
+- one stream per person, for what belongs to no space (preferences, read markers, devices).
+
+The cursor a client keeps is per stream. This is deliberately not one log per account: a shared
+space is read by several accounts, and each must be able to catch up on it independently.
 
 ### 4.2 Transport
 
-- **WebSocket** for live streams (bidirectional, works for desktop and mobile). Fallback to
-  server-sent events / long-poll on hostile networks.
-- Each connection subscribes to channels: `account:<id>`, `space:<id>` for every space the
-  principal can read, plus `presence:<space>` and `device:<id>` for targeted messages.
-- Client → server: batched event pushes (outbox flush) with idempotency keys.
-- Server → client: `event` frames with `seq`; client acknowledges the highest applied `seq`.
-- On connect or reconnect the client sends its last `seq` per account and receives only the gap.
-  If the gap is too large (compacted), server sends a snapshot and a new cursor.
-- Presence: device online/offline, current space, agent busy/idle, typing not needed at first.
-  Presence is ephemeral and never stored in the log.
+The protocol is a sequence of messages over any two-way byte stream, and says nothing about how
+that stream is made. Two transports carry it from the first server release, because some
+devices can be given SSH access to the VPS and some cannot:
 
-### 4.3 Backpressure and ordering
+| | SSH | WebSocket over TLS |
+|---|---|---|
+| For | The owner's own machines | Devices that must not have SSH access: teammates, phones, a borrowed laptop |
+| How | The client runs `ssh <vps> workmate sync`; that command joins the running server through a local socket | The client connects to `wss://<vps>/sync` |
+| Who it is | The SSH key, which is the device's identity | A device credential issued by an invitation (§8) |
+| Server needs | Nothing new: port 22 | A public port, a domain and a certificate |
+| Revoked by | Removing the key | Revoking the credential |
 
-- Events for a given `entity_id` are ordered by `seq`; clients apply in order and ignore already
-  applied `seq`s.
-- Large bursts (meeting transcript, job log) are chunked; progress events are coalesced to one
-  per second per job.
-- Blob content is uploaded out-of-band (presigned URL), then referenced by hash in the event.
+Both end in the same place: an authenticated device speaking the same messages to the same
+server, with the same access checks. A device is not trusted more for arriving by SSH; what it
+may read and do comes from who it belongs to (§7), never from the transport. Keeping the two
+identical above the byte stream is a rule: no feature may exist on one and not the other.
 
-## 5. Client sync engine (desktop and mobile)
+A server with only the owner's machines can leave the WebSocket port closed altogether.
 
-A single Rust crate, `workmate-sync`, shared by desktop and the mobile core (FFI).
+- On connect, the client sends its cursor for each stream it follows and receives what it is
+  missing; then both sides push changes as they happen.
+- Client to server: batches of local changes, safe to resend.
+- If the gap is older than the compaction window, the server sends a snapshot (§3.3).
+- Neither transport resumes a dropped connection. The client sends keepalives, reconnects with
+  backoff and catches up from its cursors.
+- Presence (who is connected, which agent is busy on what) is sent live and never stored.
+- Files are uploaded separately and referenced by hash.
+- Progress from a running job is coalesced to about one update a second.
 
-- **Local store**: the existing SQLite journal, migrated with `hlc`, `origin`, `seq`, `dirty`.
-- **Outbox**: every local mutation writes the row and an outbox row in one transaction. A
-  flusher batches outbox rows to the server, retrying with exponential backoff; idempotent by
-  `(origin, local_seq)`.
-- **Inbox**: applied events update rows and record the high-water `seq`. Applying is idempotent
-  and transactional per batch.
-- **Snapshots**: first sign-in or large gaps fetch a paginated snapshot (`/snapshot?cursor=`), then
-  stream from the cursor. Snapshot generation uses a consistent server-side transaction.
-- **Offline**: the app remains fully usable; the outbox grows. On reconnect it pushes then pulls.
-  Long offline gaps (> compaction window) trigger a fresh snapshot plus re-push of unsent outbox.
-- **Background execution on mobile**: the OS may kill the app. Push notifications wake it for
-  approvals/urgent events; the durable log means it misses nothing while asleep.
-- **Threading**: sync runs on its own runtime and never blocks the UI; the existing hub gets
-  change callbacks so open views can refresh.
+### 4.3 Client engine
 
-## 6. Multi-device and mobile
+One Rust crate, `workmate-sync`, used by the desktop, by the server's own headless Workmate and
+later by a mobile core.
 
-- Each install is a **device** with an id, name, platform, push token, last-seen and capabilities
-  (has screen, has agent, has microphone). Devices are listed in account settings and can be
-  revoked.
-- **Agent execution location**: every background job records `run_on: device_id`. Queued jobs for
-  an offline device wait, or are offered to another capable device ("run on phone" is not
-  offered for shell/file work; "run on second desktop" is). The UI says where a job is running.
-- **Leases are per device**: a screen lease name is `screen@<device_id>`; a phone cannot take the
-  desktop's screen. Jobs on the same device coordinate as today; jobs on different devices do not
-  block each other.
-- **Approvals**: a pending approval belongs to the session on its device. If the app is not in
-  front there, it is pushed to the user's other devices (with the job's space, tool and summary)
-  and can be answered from any of them; the answering device streams the verdict back to the
-  owning device, which performs it. The owner device stays the enforcement point.
-- **Mobile app role**: read/write journal, todos, stickies, focus, chat with the agent (messages
-  relay to the device running the agent), watch jobs live, answer approvals, view budgets and
-  spaces. Heavy file/shell work stays on desktop.
-- **Push**: APNs/FCM with a minimal payload (type, ids, space); content is fetched over the
-  encrypted connection. Push tokens are device-local and never logged.
+- The local store stays SQLite. Every local write also records the change to send, in the same
+  transaction, so a crash cannot lose one or send one that was not saved.
+- A sender pushes unsent changes with backoff; a receiver applies incoming ones in a transaction
+  and moves the cursor.
+- Sync runs off the UI thread; open views are told what changed and redraw.
 
-## 7. Teams and collaboration
+## 5. Coordinated state: what the server decides
 
-### 7.1 Model
+These go through the server as requests with a yes or no answer. None of them is a CRDT.
 
-- `Account` (person) → `Membership` (role in a `Team`/`Workspace`) → `Space`.
-- A space has an owner and members with roles: `owner`, `admin`, `editor`, `viewer`, plus
-  per-space agent permissions (may start jobs, may approve).
-- Every space, entry, job, usage row and event records `actor` (person id) and `origin`
-  (device/agent). Agent actions are attributed to the person who owns the agent and marked
-  `by_agent: true`, with the agent's name.
-- **Shared space** is the collaboration unit. Personal spaces stay private; sharing a space
-  invites members and fans out the subscription to `space:<id>`.
+### 5.1 Claims
 
-### 7.2 Real-time collaboration behaviour
+- A job or delegated task is either pinned to a device (`run_on`) or offered to any device that
+  can do it.
+- To run an offered job, a device asks the server for a **claim**. The server grants it to one
+  device only, with an expiry. The device renews it while it works; if it stops renewing
+  (crashed, went offline), the claim lapses and the job is offered again.
+- A device may always run jobs pinned to itself without asking, which is what keeps personal
+  work fully offline.
+- A job must be safe to restart after a lapsed claim: it resumes from its last checkpoint, and
+  its report says it was restarted.
 
-- Teammates in a shared space see the same journal, todos, jobs and agent activity stream live.
-- Each person's agent sees the shared space's journal and brief; its writes are attributed and
-  visible to everyone in the space in real time.
-- Presence per shared space shows who is online and which agent is working on what.
-- Concurrency: jobs are visible with status; two agents working on the same task are warned by
-  the shared job list rather than by locking rows. A per-space `assignee` on todos is enough to
-  start.
-- Approvals for a shared space: an admin/editor answers; every approval and auto-approved action
-  goes into the shared audit trail (already journal entries).
-- Budgets in a shared space: the space's cap is against the space's combined usage; per-member
-  usage is shown next to it so a team can see who spent what. Keys stay personal unless the team
-  vault feature is added later (team-owned key encrypted to the team, admin-managed).
-- Conflict handling is unchanged; the conflict note names the person/device.
+This is the mechanism for "the clients coordinate and get the work done". It is in M2, not last.
 
-### 7.3 Security model for teams
+### 5.2 Approvals
 
-- Server enforces read/write per space via membership on every request and every subscription.
-- Row-level access checks in one place (`can_read(principal, space)`, `can_write(...)`); the
-  same functions drive snapshot queries and event filtering.
-- Audit log: events are immutable; space-level export and retention controls.
+- An approval belongs to the device running the work, and that device enforces it.
+- If nobody answers there, it is offered to the person's other connected clients.
+- The server accepts the first answer and tells everyone else it is settled.
+- A remote answer can only **allow once** or **deny**. Anything that widens what runs unasked
+  (always allow, auto-approve for the session) can only be granted on the device that runs the
+  work. A stolen phone session must not be able to turn off the gate on the VPS.
+
+### 5.3 Leases
+
+Leases stay per machine: `screen@<device>`. The server takes no part.
+
+## 6. Devices and the VPS as a place to work
+
+- Each install is a **device**: id, name, platform, capabilities (screen, microphone, shell,
+  agent), last seen. Devices are listed in settings and can be revoked.
+- **The VPS is a device too**: a headless Workmate with shell and agent, no screen and no
+  microphone. The core crate has no UI dependency and the app already runs headless for its
+  tests and screenshots, so this is a mode of the existing program (`workmate serve`), not a
+  second codebase.
+- Work that needs a screen or a microphone (computer use, voice, meetings) can only run on a
+  device that has one. The UI says where each job is running.
+- **Keys on the VPS.** Running agents there means it needs model keys. They are entered on the
+  VPS itself (or sent once, to it alone, over the authenticated connection), kept in its own
+  credential store, and never placed in a stream. Other clients see the key's name, not its value.
+- The agent on the VPS works in folders on the VPS. Work on files that exist only on a laptop
+  stays on the laptop.
+- **Mobile**, later: read and write the journal, talk to an agent running elsewhere, watch jobs,
+  answer approvals. Push notifications carry ids only; content is fetched over the connection.
+
+## 7. Teams
+
+- `Person` has a `Membership` (role) in a `Team`; a team has spaces.
+- Roles per space: `owner`, `admin`, `editor`, `viewer`, plus whether a member's agents may start
+  jobs and whether the member may approve.
+- A shared space is one stream (§4.1). Sharing a space gives its members that stream.
+- Every change records the person, and whether an agent of theirs made it.
+- Teammates in a shared space see the same journal, jobs and agent activity live.
+- Two agents do not do the same job, because of claims (§5.1), not because of a warning.
+- The server checks membership on every request and every subscription, in one place
+  (`can_read`, `can_write`), used for snapshots and live changes alike.
+- Keys stay personal at first; a team-held key is a later feature.
 
 ## 8. Security and privacy
 
-- **Transport**: TLS everywhere; certificate pinning optional for mobile.
-- **Auth**: account login (email magic link / passkey / OAuth) issuing short-lived access tokens
-  and rotating refresh tokens per device. Device revocation invalidates refresh tokens and
-  closes live sockets.
-- **Encryption at rest**: server-side encryption of the database and blob store in v1.
-- **End-to-end encryption (later, opt-in per space)**: per-space content keys wrapped to each
-  member's device public keys; the server stores ciphertext and cannot read shared content. This
-  conflicts with server-side search and server-run agents; keep it as a phase after teams, and
-  scope it as "private spaces" first.
-- **Secrets**: API keys, provider tokens, Pi auth and keychain entries never enter the sync log.
-  A space's `key_ref` is just a name, resolved locally.
-- **Blobs**: encrypted in transit; content-addressed at rest; signed URLs expire in minutes;
-  deletion removes the reference and garbage-collects unreferenced blobs.
-- **Agent actions**: the same approval gate runs on the device that executes; remote approvals
-  carry the approver's identity and the device records who allowed what.
+- Every connection is encrypted: by SSH, or by TLS for WebSocket.
+- **Each device has its own identity, revocable alone**; revoking it closes its connection.
+  - Over SSH it is the device's key. The server's entry for that key is pinned to the sync
+    command (`command="workmate sync --device <id>"`, no shell, no forwarding), so the key can
+    do nothing on the VPS but sync as that device. `workmate device add` writes the entry.
+  - Over WebSocket it is a credential issued by an **invitation**: the owner (or a team admin)
+    creates a one-time code naming the person and what they may join; the new device presents it
+    once and receives its own long-lived credential, kept in its credential store. No passwords.
+    Sign-in with passkeys or a provider can replace invitations later without changing anything
+    else.
+- An invited device never gains SSH access, and nothing it can send reaches a shell on the VPS
+  except through a job that passes the approval gate there (§5.2).
+- The server's disk holds everything in plain form in the first version, so it must be a machine
+  the owner trusts. That is the point of self-hosting on a VPS.
+- End-to-end encryption per space is a later option. It conflicts with the server running
+  agents on that space's data, so it would be for spaces the server only stores.
+- The approval gate runs on the device that executes, including the VPS. With no person at the
+  VPS, everything that would ask is forwarded (§5.2), and a job waits rather than proceeding.
 
-## 9. Budgets and metering across devices
+## 9. Budgets across devices
 
-- The `usage` table is append-only and syncs as events. Spend for a scope is computed as the sum
-  over all synced rows plus local unsynced rows (optimistic).
-- Budget authority: each device enforces caps against its current best estimate before sending
-  requests; the server also maintains an aggregate and can reject/flag when a device is behind.
-  Over-spend is bounded by one in-flight model call per device, which is acceptable.
-- Clock skew: day and month boundaries use the account's configured time zone, not each device's
-  local clock, for shared budgets. Personal caps use the device's zone as today.
-- A device that is offline can exhaust a cap alone; on reconnect the ledger merges and the next
-  call is refused.
+- Usage rows are add-only and sync like any other (§3).
+- A cap is coordinated state. The server holds the authoritative total.
+- Online, a device asks before a model call would cross a cap.
+- **Offline allowance.** While connected, each device is granted a slice of what is left under
+  each cap that it may spend without asking. Offline, it spends only from that slice and stops
+  when it is used up. Overspend while apart is therefore bounded by the slices handed out, which
+  the server never lets exceed what is left.
+- Day and month boundaries for a shared cap use the team's time zone, not each device's clock.
 
-## 10. Server architecture
+## 10. Server and delivery
 
-- Small, boring, horizontally scalable:
-  - **API + WebSocket gateway** (Rust, same workspace or its own repo) behind a load balancer;
-    sticky sessions only for WebSocket connections, presence in Redis.
-  - **Postgres** for accounts, spaces, events, materialised rows, memberships and the usage
-    ledger; events partitioned by month and account hash.
-  - **Object storage** (S3-compatible) for blobs and snapshots.
-  - **Job queue** (Postgres or Redis streams) for push delivery and blob GC.
-- Protocol: JSON over WebSocket for events (schema-versioned), binary/compressed frames later if
-  needed. Every envelope has `v`, `type`, `id`, `seq`, `hlc`, `actor`, `origin`.
-- Self-hosting: the server is a single deployable + Postgres + object store, so a team can run it
-  on their own infrastructure. Hosted Workmate is the same binary.
-- Versioning: additive event schemas; clients ignore unknown fields and unknown entity types;
-  `schema_version` in handshake.
+### 10.1 The server
+
+One program on one VPS:
+
+- the sync service and the coordination requests of §5, reached over SSH (a local socket) and
+  over WebSocket (a public port, optional);
+- a headless Workmate that can run jobs (§6);
+- SQLite for storage, files on disk.
+
+Postgres, an object store, Redis and a load balancer are not needed for one person or one team
+and are left out. If a hosted service for many teams is ever wanted, the storage layer is the
+part to swap; the protocol does not change.
+
+Every message carries a schema version; clients ignore fields and kinds they do not know.
+
+### 10.2 Phases
+
+Each phase ends with a test that can be run, and is not done until it passes.
+
+- **M0: Ground work, local only.**
+  Land the budget, jobs, lease and Spaces tab work on `main`. Move conversations into the store
+  as add-only lines. Split machine-local settings from synced ones. Evaluate the CRDT candidates
+  on the real schema and pick one.
+  *Done when:* two copies of a journal, edited apart by a randomised test (adds, edits, deletes,
+  in any order, with duplicated delivery), always merge to the same state, and a deleted row
+  never returns.
+- **M1: One person, the VPS and two desktops.**
+  `workmate serve`, streams, the client engine, and both transports: SSH with pinned keys, and
+  WebSocket with invitations. Both are built here, against one protocol test suite, so that
+  neither becomes the one that works.
+  *Done when:* one desktop is connected by SSH and the other by WebSocket, and a note written
+  on one appears on the other within a second; a desktop used offline for a day (notes, todos,
+  its own agent) merges cleanly on reconnect; a client back after the compaction window
+  recovers by §3.3.
+- **M2: Work on the VPS, and coordination.**
+  Claims, approval forwarding, jobs running on the VPS, live job progress, presence.
+  *Done when:* a job started on a desktop is handed to the VPS, the desktop is closed, the
+  second desktop watches it and answers its approval, and it finishes; and when two devices ask
+  for the same offered job, exactly one runs it, including when the winner is then killed.
+- **M3: Budgets across devices.**
+  Authoritative totals and offline allowances.
+  *Done when:* two devices spending against one cap, one of them offline, never exceed it.
+- **M4: Teams and shared spaces.**
+  People, memberships, roles, shared streams, attribution, audit export. Teammates join by
+  invitation over WebSocket; none of them needs SSH access.
+- **M5: Mobile.**
+  The shared core behind thin iOS and Android apps, with push.
+- **M6: Operations and privacy.**
+  Backup and restore, compaction, monitoring, optional end-to-end encrypted spaces.
 
 ## 11. Failure modes and invariants
 
-- **Duplicate delivery**: idempotent by event id and by entity id + HLC; applying twice is a no-op.
-- **Out-of-order delivery**: per-entity ordering enforced by `seq`; clients buffer briefly.
-- **Offline for longer than compaction**: snapshot + replay outbox; no loss because outbox is
-  durable on disk.
-- **Clock skew**: HLC ordering; wall clock only for display; conflict notes show the stamp.
-- **Device loss**: revoke device; its unsent outbox is lost only if it never reached the server;
-  server remains source of truth for everything acknowledged.
-- **Server outage**: app keeps working offline, outbox retries; live features (presence, push)
-  degrade, journal/agent stay local.
-- **Partial write**: outbox push is transactional per batch with server ack; a retry re-sends
-  unacked events only.
-- **Invariants** to test with property-based sync simulation: convergence (two devices given the
-  same event set end in the same state), no lost acknowledged write, no duplicate visible row,
-  tombstone prevents resurrection, secrets never appear in any event.
+- **Duplicate or reordered delivery:** harmless; merging is idempotent and order-independent.
+- **Offline longer than compaction:** snapshot and replay by §3.3.
+- **Clock skew:** ordering does not use wall clocks.
+- **Device lost:** revoke it; only changes it never sent are lost.
+- **Server down:** clients keep working offline on convergent state; coordinated actions wait.
+- **Device dies holding a claim:** the claim lapses and the job is offered again.
+- **Server restored from an old backup:** clients hold newer history than the server; they push
+  it back. Claims and budget totals are rebuilt from the synced records.
 
-## 12. Delivery phases
+Invariants, each with a test:
 
-Each phase is a separate PR (or small set of PRs) on top of the spaces work.
+1. Two clients that have seen the same changes are in the same state.
+2. No acknowledged write is lost.
+3. A deleted row never returns.
+4. An offered job is run by at most one device at a time.
+5. A cap is never exceeded by more than the allowances outstanding.
+6. No secret appears in any stream.
 
-- **M0 — Schema hardening (local only).** Add `hlc`, `origin`, `seq`, `dirty` to synced tables;
-  field-level stamps for spaces/settings; outbox table; migrations. No server.
-- **M1 — Sync engine + single-user server.** `workmate-sync` crate with outbox/inbox, snapshot,
-  event log, WebSocket gateway, account auth, device registration. Two desktops, one account,
-  live journal/spaces/budgets/jobs. Offline and conflict tests with a simulated network.
-- **M2 — Real-time completeness and mobile.** Presence, live job streaming, approval forwarding
-  and push notifications, mobile client core (Rust FFI) + thin iOS/Android shell, execution
-  location, per-device leases.
-- **M3 — Teams and shared spaces.** Memberships, roles, invitations, shared-space fan-out,
-  attribution, shared budgets/usage, audit export, team key handling.
-- **M4 — Privacy and operations.** Optional E2EE private spaces, self-host packaging, retention
-  and compaction, backup/restore, observability.
-- **M5 — Agent federation.** Agents find each other by capability across devices/spaces,
-  cross-space hand-off with receipts, shared job board for teams.
+## 12. Decisions
 
-## 13. Open decisions
+Decided:
 
-1. Account system: owned auth (passkeys/email) vs Sign in with Apple/Google for mobile from day
-   one?
-2. One server deployment for personal + teams, or personal sync free and teams on a separate
-   hosted tier?
-3. E2EE: needed for v1 private data, or acceptable as phase M4 for "private spaces" only?
-4. Shared space keys: personal keys only at first (agents run on owners' devices), or a team
-   vault for shared billing from day one?
-5. Mobile framework: native shells around the shared Rust core is the assumption; is Flutter or
-   React Native preferred for the UI layer?
-6. Transport fallback: is WebSocket enough, or must we support corporate proxies with HTTP
-   long-poll in M1?
-7. Data residency / self-hosting: is self-host a first-class requirement in M1 or M4?
+- Clients are fully usable offline for hours or days and sync when they reach the VPS.
+- The VPS is the authority for coordination and can run work itself.
+- Convergent state uses a CRDT library, not hand-written merge rules.
+- The first server is a single self-hosted program with SQLite.
+- Two transports from the first server release, one protocol: SSH for machines that can be given
+  access to the VPS, WebSocket over TLS with invitations for those that cannot.
+
+Open:
+
+1. Which CRDT library (M0 decides, by test).
+2. May the VPS agent run with auto-approve for jobs the owner marks as trusted, or does every
+   gated action always wait for a person?
+3. How large an offline allowance a device gets by default, as a share of what is left.
+4. Team keys: personal only at first, or a team-held key from M4?
+5. Mobile: native shells around the Rust core, or a cross-platform UI layer?
