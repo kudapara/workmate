@@ -143,6 +143,8 @@ pub struct Ui {
     bubble_grace: i64,
     /// Feedback from the last Setup or skill action.
     pub setup_note: String,
+    /// What was wrong with the last global cap typed on the Spaces tab, if anything.
+    pub budget_note: String,
     /// The same for the summary and decisions models, which sit in their own section.
     pub models_note: String,
     pub skills_note: String,
@@ -211,6 +213,7 @@ impl Ui {
             bubble_held: false,
             bubble_grace: 0,
             setup_note: String::new(),
+            budget_note: String::new(),
             models_note: String::new(),
             skills_note: String::new(),
             rev: 0,
@@ -859,7 +862,10 @@ fn header(name: &str, status: &str, tint: Color, extra: El) -> El {
 /// pet name and optional custom accent colour.
 fn persona_of(s: &Session) -> (String, String, Option<Color>) {
     let resolved = s.resolved();
-    (resolved.totem, resolved.pet_name, resolved.color.as_deref().and_then(theme::parse_hex))
+    // In the hub the pet answers to its totem's own name.
+    let name = resolved.pet_name_or(totems::totem(&resolved.totem).name).to_owned();
+    let color = resolved.color.as_deref().and_then(theme::parse_hex);
+    (resolved.totem, name, color)
 }
 
 /// The quest bar: header, a scrollable conversation, any approval, and the input line.
@@ -1505,18 +1511,48 @@ fn secret_field(key: &'static str, name: &str, edit: &TextEdit, hint: &str, bind
 
 /// Stores (or, when blank, removes) a key under a user-chosen name for spaces to reference.
 fn save_named_key(ui: &mut Ui) {
-    let name = ui.named_key_name.text.trim().to_owned();
-    if name.is_empty() {
-        ui.setup_note = "Name the key first, e.g. acme-key.".into();
+    let name = ui.named_key_name.text.trim().to_lowercase();
+    // Checked before the secret is taken, so a bad name does not throw away what was pasted.
+    if let Err(why) = hub::named_key_id(&name) {
+        ui.setup_note = why;
         return;
     }
     let secret = std::mem::take(&mut ui.named_key_secret.text);
     ui.named_key_secret.clear();
-    ui.setup_note = match hub::store_key(&name, &secret) {
+    let stored = hub::store_named_key(&name, &secret);
+    let mut note = match &stored {
         Ok(()) if secret.trim().is_empty() => format!("Removed the named key \"{name}\"."),
         Ok(()) => format!("Saved key named \"{name}\" to {}. Use it on a space with: space set <space> key {name}", hub::storage_place()),
         Err(e) => format!("Could not save the key: {e}"),
     };
+    // The agent reads its key when it starts, so the current space picks this one up by a
+    // restart, as saving a provider key does.
+    let (in_use, busy) = {
+        let s = ui.hub.session();
+        (s.resolved().key_ref.is_some_and(|k| k.trim().eq_ignore_ascii_case(&name)), s.is_busy())
+    };
+    if stored.is_ok() && in_use {
+        if busy {
+            note.push_str(" The agent is working; it will use this key from its next restart.");
+        } else {
+            ui.hub.start_agent();
+        }
+    }
+    ui.setup_note = note;
+}
+
+/// Saves a global spend cap from its box on the Spaces tab. What is typed is checked here: a
+/// `budget set` command that does not parse is, like any other text, a request for the agent.
+fn save_global_cap(ui: &mut Ui, monthly: bool) {
+    let typed = if monthly { ui.budget_monthly_input.text.trim().to_owned() } else { ui.budget_daily_input.text.trim().to_owned() };
+    let period = if monthly { "monthly" } else { "daily" };
+    let command = if typed.is_empty() { format!("budget set {period} off") } else { format!("budget set {period} {typed}") };
+    if matches!(command::parse(&command), command::Command::Budget(command::BudgetAction::Set { .. })) {
+        ui.budget_note.clear();
+        ui.hub.submit(&command);
+    } else {
+        ui.budget_note = format!("\"{typed}\" is not an amount. Type a number of dollars such as 5 or 12.50, or leave the box blank for no {period} cap.");
+    }
 }
 
 fn save_key(ui: &mut Ui) {
@@ -1996,15 +2032,10 @@ fn spaces_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     let budgets = section("Budgets", tint)
         .child(row().w_full().gap(8.0).flex_wrap()
             .child(field("budget-daily-global", "Global daily cap", &ui.budget_daily_input, "Global daily cap in USD, blank or off for none", |ui| &mut ui.budget_daily_input, false))
-            .child(button("budget-daily-save", "Save global daily", tint).on_press(|ui: &mut Ui| {
-                let v = ui.budget_daily_input.text.trim().to_owned();
-                ui.hub.submit(&format!("budget set daily {}", if v.is_empty() { "off".to_owned() } else { v }));
-            }))
+            .child(button("budget-daily-save", "Save global daily", tint).on_press(|ui: &mut Ui| save_global_cap(ui, false)))
             .child(field("budget-monthly-global", "Global monthly cap", &ui.budget_monthly_input, "Global monthly cap in USD, blank or off for none", |ui| &mut ui.budget_monthly_input, false))
-            .child(button("budget-monthly-save", "Save global monthly", tint).on_press(|ui: &mut Ui| {
-                let v = ui.budget_monthly_input.text.trim().to_owned();
-                ui.hub.submit(&format!("budget set monthly {}", if v.is_empty() { "off".to_owned() } else { v }));
-            })))
+            .child(button("budget-monthly-save", "Save global monthly", tint).on_press(|ui: &mut Ui| save_global_cap(ui, true))))
+        .child(if ui.budget_note.is_empty() { el() } else { text(ui.budget_note.clone()).font(theme::BODY).color(theme::c(theme::AMBER)).wrap() })
         .child(spend_rows);
 
     // Background jobs.
@@ -2025,7 +2056,7 @@ fn spaces_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 r = r.child(text(detail).font(theme::CODE).color(dim()).wrap().max_lines(2).w(300.0));
             }
             if live {
-                r = r.child(button(format!("job-stop-{}", &j.id[..8.min(j.id.len())]), "Stop", theme::c(theme::AMBER)).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("jobs stop {jid}"))));
+                r = r.child(button(format!("job-stop-{}", j.id), "Stop", theme::c(theme::AMBER)).on_press(move |ui: &mut Ui| ui.hub.submit(&format!("jobs stop {jid}"))));
             }
             job_rows = job_rows.child(r);
         }
