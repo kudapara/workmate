@@ -30,18 +30,26 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   provider, key, budget, monthly-budget, cwd, computer-use, tools, skills, always-allow, totem,
   pet-name, color, greeting, purpose), `space info <name>`, `space archive <name>`. Several spaces
   can be active at once: reads cover every active space and journal writes go to the most recently
-  entered one. The agent process is told which space it runs in (`WORKMATE_SPACE`), and its journal
-  tools act inside that space; workers inherit their parent's space. Entries and spaces carry
+  entered one. The agent process is told which space it runs in (`WORKMATE_SPACE`): its journal
+  tools read every active space and write to that one, and the space's brief is added to its
+  instructions. A `tools` allowlist is enforced for Workmate's own tools and the computer-use tools
+  (the rest are neither offered nor callable); a `skills` allowlist is an instruction to the agent,
+  not a hard limit. A space's `always-allow` list and folder replace the global ones for approvals
+  while it is current. Workers inherit their parent's space. Entries and spaces carry
   sync-friendly ids, versions and tombstones, and existing journals migrate into the Inbox space on
-  first open. Every assistant message's tokens and cost are metered into a usage ledger under
-  the space that spent them; `budget` shows spend and caps for the hub (all spaces) and each
+  first open. The tokens and cost of every message from the main agent and its workers are
+  metered into a usage ledger under the space that spent them (the one-off calls to the summary
+  model and the decisions model's screen calls are not metered yet); `budget` shows spend and caps for the hub (all spaces) and each
   space, and `budget set daily 5` / `budget set monthly 80` / `budget set daily off` set the
-  global caps a space inherits. A space that reaches its cap refuses new requests and stops the
-  agent after the message that crossed it, until the cap is raised. Independent work runs in the
+  global caps a space inherits. A space that reaches its cap refuses new requests until the cap is
+  raised; an agent or worker whose message crossed it may finish that reply, and is stopped if it
+  reaches for another tool. A worker counts against the cap of the space it was delegated in.
+  Independent work runs in the
   background: `work in <space>: <task>` queues a durable job that runs in its own agent session
   for that space, in parallel with the main conversation and other jobs (its own persona file,
   working folder, journal scope and model); `jobs` lists them with status, checkpoint and report,
-  and `jobs stop <id>` cancels one. Queued jobs survive a restart; running ones are marked
+  and `jobs stop <id>` cancels one. As many jobs run at once as workers may
+  (the worker limit); the rest wait in the queue. Archiving a space stops its jobs. Queued jobs survive a restart; running ones are marked
   interrupted with a clean error. Jobs appear in Console → Agents like workers, with their own
   approvals. Shared resources are leased rather than raced: every computer-use call takes the
   expiring `screen` lease in the journal (long operating loops hold it for the whole loop), waits

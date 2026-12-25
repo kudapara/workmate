@@ -108,8 +108,8 @@ pub struct Resolved {
     pub skills: Option<Vec<String>>,
     pub daily_budget_usd: Option<f64>,
     pub monthly_budget_usd: Option<f64>,
-    /// Resolved look: the totem and colour are never empty; the name falls back to the space
-    /// name, then the global pet.
+    /// Resolved look. The name falls back to the space name; in the hub it is empty, which
+    /// means the totem's own name (the totems live in the app, see [`Resolved::pet_name_or`]).
     pub totem: String,
     pub pet_name: String,
     pub color: Option<String>,
@@ -118,6 +118,28 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// What the pet answers to: the persona or space name, or `totem_name` in the hub.
+    pub fn pet_name_or<'a>(&'a self, totem_name: &'a str) -> &'a str {
+        if self.pet_name.trim().is_empty() { totem_name } else { &self.pet_name }
+    }
+
+    /// What a space adds to the agent's system prompt: its brief, and the skills it is limited
+    /// to. Empty in the hub and for a space that sets neither.
+    pub fn prompt_notes(&self) -> String {
+        let mut text = String::new();
+        if self.space_id.is_some() && !self.brief.trim().is_empty() {
+            text.push_str(&format!("\n\nYou are working in the user's \"{}\" space. Its brief:\n{}", self.space_handle.as_deref().unwrap_or(""), self.brief.trim()));
+        }
+        if let Some(skills) = &self.skills {
+            if skills.is_empty() {
+                text.push_str("\n\nIn this space do not use any skills.");
+            } else {
+                text.push_str(&format!("\n\nIn this space use only these skills: {}. Do not load any other skill.", skills.join(", ")));
+            }
+        }
+        text
+    }
+
     /// Whether a tool may run in this resolved scope. `None` scope allows everything.
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.tools.as_ref().is_none_or(|list| list.iter().any(|t| t == tool))
@@ -165,7 +187,7 @@ pub fn resolve(settings: &Settings, space: Option<&Space>) -> Resolved {
     let pet_name = p
         .and_then(|p| p.name.clone())
         .or_else(|| space.map(|s| s.name.clone()))
-        .unwrap_or_else(|| "Mhofu".to_owned());
+        .unwrap_or_default();
     let color = p.and_then(|p| p.color.clone());
     let greeting = p.and_then(|p| p.greeting.clone()).unwrap_or_default();
     Resolved {
@@ -278,6 +300,8 @@ mod tests {
         assert!(hub.computer_use);
         assert!(!hub.space_id.is_some());
         assert!(hub.tools.is_none() && hub.allows_tool("anything"));
+        assert_eq!(hub.pet_name_or("Shumba"), "Shumba", "the hub pet keeps its totem's name");
+        assert_eq!(hub.prompt_notes(), "");
 
         let bare = resolve(&global, Some(&space("Bare", Overrides::default())));
         assert_eq!(bare.provider, "anthropic");
@@ -287,6 +311,8 @@ mod tests {
         assert!(bare.computer_use);
         assert_eq!(bare.pet_name, "Bare", "unnamed pet takes the space name");
         assert_eq!(bare.brief, "Bare brief");
+        assert_eq!(bare.pet_name_or("Shumba"), "Bare");
+        assert!(bare.prompt_notes().contains("Bare brief") && !bare.prompt_notes().contains("skills"), "{}", bare.prompt_notes());
     }
 
     #[test]
@@ -316,6 +342,7 @@ mod tests {
         assert!(r.always_allow.is_empty(), "an explicit empty list overrides the global one");
         assert!(r.allows_tool("journal_search") && !r.allows_tool("pomodoro_start"));
         assert!(r.allows_skill("research") && !r.allows_skill("deploy"));
+        assert!(r.prompt_notes().contains("use only these skills: research"), "{}", r.prompt_notes());
         assert_eq!(r.daily_budget_usd, Some(5.0));
         assert_eq!(r.monthly_budget_usd, None, "unset budget inherits the unbounded global cap");
         let mut capped = global.clone();
