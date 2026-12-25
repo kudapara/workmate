@@ -72,7 +72,7 @@ The consequence for offline use, stated plainly:
 | Spaces: brief, persona, overrides | Yes | Record of independently editable fields | Small, rarely written |
 | Usage ledger (tokens, cost) | Yes | Add-only | Sums across clients |
 | Delegations and background jobs: goal, report, receipt | Yes | Add-once record; status is coordinated (§5) | |
-| Conversations | Yes | Add-only list of lines | Today these are JSON files rewritten whole and cut at 200 lines; they move into the store first (M0) |
+| Conversations | Yes | Lines by id, each with a place; a changed line replaces the old one | In the store since M0. The agent behind a conversation stays on its home device (§6.1) |
 | Read markers (work log last seen, per person) | Yes | Largest value wins | So "since you last looked" is the same on every client |
 | Settings | Split | Field record | Preferences sync; machine-local values (pet position, panel size, open spaces, paths) do not |
 | Meeting transcripts and other files | Yes | Blob by content hash | No audio: Workmate never saves any |
@@ -263,6 +263,33 @@ Leases stay per machine: `screen@<device>`. The server takes no part.
 - **Mobile**, later: read and write the journal, talk to an agent running elsewhere, watch jobs,
   answer approvals. Push notifications carry ids only; content is fetched over the connection.
 
+### 6.1 Continuing a conversation on another device
+
+A conversation started on the VPS can be continued from a desktop, and the other way round.
+The agent does not move: the other device is a window onto it.
+
+- **Every conversation has a home device**: the one whose agent runs it. The agent's working
+  memory (Pi's session file) and the folders it works in stay there. The conversation's synced
+  record names its home device in place of today's path to the session file, which means
+  nothing on another machine.
+- **Every device sees the whole conversation**, since its lines sync like the rest of the
+  journal (§3.1), with live progress while a turn runs.
+- **Typing into it from another device sends the message to the home device**, through the
+  server. The home device's agent answers with everything it knew before, and the reply comes
+  back as new lines. Stopping a turn and answering an approval travel the same way.
+- **This needs a connection to the home device.** Without one the conversation can be read but
+  not continued, and the input says so and says why: this device is offline, or the home device
+  is. A desktop that is asleep is offline; the VPS is the home that is always there, which is
+  the reason to start long work on it.
+- A message is delivered once. It carries an id, and the home device ignores an id it has
+  already taken, so a retry after a dropped connection does not ask twice.
+- The approval gate still runs on the home device (§5.2): a turn driven from elsewhere is
+  gated exactly as one typed there.
+
+Not planned: moving a conversation's agent to another device. A fresh agent given the
+transcript would know what was said but not what its tools returned, and would be working on a
+different machine's files. If that is wanted later it is a separate, explicit action.
+
 ## 7. Teams
 
 - `Person` has a `Membership` (role) in a `Team`; a team has spaces.
@@ -345,10 +372,13 @@ Each phase ends with a test that can be run, and is not done until it passes.
   its own agent) merges cleanly on reconnect; a client back after the compaction window
   recovers by §3.3.
 - **M2: Work on the VPS, and coordination.**
-  Claims, approval forwarding, jobs running on the VPS, live job progress, presence.
+  Claims, approval forwarding, jobs running on the VPS, live job progress, presence, and
+  continuing a conversation from a device other than its home (§6.1).
   *Done when:* a job started on a desktop is handed to the VPS, the desktop is closed, the
-  second desktop watches it and answers its approval, and it finishes; and when two devices ask
-  for the same offered job, exactly one runs it, including when the winner is then killed.
+  second desktop watches it and answers its approval, and it finishes; when two devices ask
+  for the same offered job, exactly one runs it, including when the winner is then killed; and
+  a conversation started on the VPS is continued from a desktop, the agent's answer showing it
+  remembers the earlier turns, with a message resent after a dropped connection asked once.
 - **M3: Budgets across devices.**
   Authoritative totals and offline allowances.
   *Done when:* two devices spending against one cap, one of them offline, never exceed it.
@@ -390,6 +420,8 @@ Decided:
 - The first server is a single self-hosted program with SQLite.
 - Two transports from the first server release, one protocol: SSH for machines that can be given
   access to the VPS, WebSocket over TLS with invitations for those that cannot.
+- A conversation's agent stays on the device that started it. Other devices continue the
+  conversation by sending to that device; the agent is not moved (§6.1).
 
 Open:
 
