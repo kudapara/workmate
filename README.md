@@ -8,6 +8,37 @@ before anything risky.
 Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
 [Pi](https://pi.dev), run as a sidecar process.
 
+![A pixel-art eland stands at the bottom of a desktop. Above it, a small panel shows typed requests and replies, and a focus timer reads 16:00.](media/screenshots/desktop-quest-bar.png)
+
+<p align="center">
+  <img src="media/animations/mhofu-walk.gif" width="128" alt="The eland walking">
+  <img src="media/animations/shumba-walk.gif" width="128" alt="The lion walking">
+  <img src="media/animations/nzou-walk.gif" width="128" alt="The elephant walking">
+  <img src="media/animations/mbizi-walk.gif" width="128" alt="The zebra walking">
+</p>
+
+## What it looks like
+
+Every shot is rendered by the app from its built-in demo scenes, so the names and data are made up.
+The wallpaper and editor window in the picture above are drawn placeholders.
+
+<table>
+  <tr>
+    <td width="50%"><img src="media/screenshots/app-chat.png" alt="The console's Chat tab. A finished turn is expanded to show the four commands it ran, one of them failed in red, with a queued message and command suggestions above the input."><br><b>Chat.</b> Each turn keeps the steps it ran. Messages typed while it works are queued.</td>
+    <td width="50%"><img src="media/screenshots/app-approval.png" alt="The console asking for permission to run rm -rf on two folders, with Allow once, Deny and More buttons, and a note of what it wants to do next."><br><b>Approval.</b> Anything risky waits for you: allow once, deny, or say what to do instead.</td>
+  </tr>
+  <tr>
+    <td><img src="media/screenshots/app-quest-bar.png" alt="The quest bar above the eland while the agent is working, showing the steps it ran, a queued message, command suggestions and a Stop button."><br><b>The quest bar.</b> The same conversation, in a small panel above the pet.</td>
+    <td><img src="media/screenshots/app-meeting-notes.png" alt="The quest bar above the eland showing meeting notes: a summary, decisions, action items and an open question."><br><b>Meeting notes.</b> A summary, decisions and action items when a call ends.</td>
+  </tr>
+  <tr>
+    <td><img src="media/screenshots/app-journal.png" alt="The Journal tab with a search box, filter chips, and a day's notes, todos with tick boxes, a sticky and a question with its reply."><br><b>Journal.</b> Notes, todos, stickies, focus sessions and agent actions, searchable.</td>
+    <td><img src="media/screenshots/app-setup.png" alt="The Setup tab, starting with three numbered steps: choose a provider, add a key, pick a model."><br><b>Setup.</b> Bring your own AI key: provider, key and model in three steps.</td>
+  </tr>
+</table>
+
+![Eight pixel-art animals in a row: eland, lion, elephant, monkey, zebra, fish eagle, buffalo and crocodile.](media/sprites/lineup-dark.png)
+
 ## What it does today
 
 - **The pet.** A pixel-art eland (Mhofu) by default, with seven other Shona totems to choose from:
