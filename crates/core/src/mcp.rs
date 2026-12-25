@@ -169,7 +169,8 @@ fn delegate_task_with(journal: &Journal, args: &Value, now_ms: i64, env: &Delega
             tasks.len()
         ));
     }
-    let space = env_space().unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+    // No space is the hub, which is not the Inbox space.
+    let space = env_space().unwrap_or_default();
     let mut ids = Vec::with_capacity(tasks.len());
     for (goal, context, role) in &tasks {
         ids.push(journal.add_delegation_in(&space, &parent, goal, context, role, worktree, now_ms).map_err(|e| e.to_string())?);
@@ -242,6 +243,41 @@ pub fn env_space() -> Option<String> {
     std::env::var("WORKMATE_SPACE").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// The spaces open in the app when this agent started, set as `WORKMATE_ACTIVE_SPACES` (space
+/// ids, comma-separated). Empty in the hub.
+pub fn env_active_spaces() -> Vec<String> {
+    std::env::var("WORKMATE_ACTIVE_SPACES").ok().map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()).unwrap_or_default()
+}
+
+/// The tools a space allows, set as `WORKMATE_TOOLS` (tool names, comma-separated) when the
+/// space has an allowlist. `None` allows every tool.
+pub fn env_tools() -> Option<Vec<String>> {
+    std::env::var("WORKMATE_TOOLS").ok().map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect())
+}
+
+/// Whether `name` may be offered and called under an allowlist (`None` allows everything).
+pub fn tool_allowed(allowed: Option<&[String]>, name: &str) -> bool {
+    allowed.is_none_or(|list| list.iter().any(|t| t == name))
+}
+
+/// Works out which spaces a reading tool covers; an empty list means every space (the hub). An
+/// explicit `space` argument wins. Without one the call covers every active space, as the user's
+/// own `find` and `todos` do, and falls back to the agent's own space.
+fn read_scope(journal: &Journal, args: &Value, env: Option<&str>, active: &[String]) -> Result<Vec<String>, String> {
+    let explicit = args.get("space").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if explicit.is_none() && !active.is_empty() {
+        let live = journal.spaces(false).map_err(|e| e.to_string())?;
+        let mut ids: Vec<String> = active.iter().filter(|id| live.iter().any(|s| &s.id == *id)).cloned().collect();
+        if let Some(own) = env.filter(|id| !ids.iter().any(|x| x == id) && live.iter().any(|s| s.id == *id)) {
+            ids.push(own.to_owned());
+        }
+        if !ids.is_empty() {
+            return Ok(ids);
+        }
+    }
+    Ok(resolve_scope(journal, args, env)?.into_iter().collect())
+}
+
 /// Works out which space a tool call acts in. `Ok(None)` means every space (the hub). An explicit
 /// `space` argument wins over the agent's own scope; `"all"` widens to the hub.
 fn resolve_scope(journal: &Journal, args: &Value, env: Option<&str>) -> Result<Option<String>, String> {
@@ -267,8 +303,8 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
     match name {
         "journal_search" => {
             let query = text("query").ok_or("query is required")?;
-            let scope = resolve_scope(journal, args, env_space().as_deref())?;
-            Ok(listing(&journal.search_any(&scope.into_iter().collect::<Vec<_>>(), query, limit(args, 10)).map_err(fail)?, "No matching entries."))
+            let scope = read_scope(journal, args, env_space().as_deref(), &env_active_spaces())?;
+            Ok(listing(&journal.search_any(&scope, query, limit(args, 10)).map_err(fail)?, "No matching entries."))
         }
         "journal_recent" => {
             let kind = match text("kind") {
@@ -276,8 +312,8 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
                 None => None,
             };
             let since = args.get("hours").and_then(Value::as_f64).map(|h| now_ms - (h.max(0.0) * 3_600_000.0) as i64);
-            let scope = resolve_scope(journal, args, env_space().as_deref())?;
-            let mut entries = journal.recent_any(&scope.into_iter().collect::<Vec<_>>(), 500).map_err(fail)?;
+            let scope = read_scope(journal, args, env_space().as_deref(), &env_active_spaces())?;
+            let mut entries = journal.recent_any(&scope, 500).map_err(fail)?;
             entries.retain(|e| kind.is_none_or(|k| e.kind == k) && since.is_none_or(|s| e.created_at >= s));
             entries.truncate(limit(args, 30));
             entries.reverse();
@@ -306,7 +342,7 @@ pub fn call_tool(journal: &Journal, name: &str, args: &Value, now_ms: i64) -> Re
             }
         }
         "spaces_list" => {
-            let active: Vec<String> = std::env::var("WORKMATE_ACTIVE_SPACES").ok().map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            let active = env_active_spaces();
             let all = journal.spaces(false).map_err(fail)?;
             if all.is_empty() {
                 Ok("No spaces yet.".into())
@@ -354,11 +390,16 @@ pub fn handle(journal: &Journal, message: &Value, now_ms: i64) -> Option<Value> 
             "instructions": "The user's local work journal and focus timer. Search the journal before answering questions about their work."
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools() }),
+        "tools/list" => {
+            let allowed = env_tools();
+            let offered: Vec<Value> = tools().as_array().cloned().unwrap_or_default().into_iter().filter(|t| tool_allowed(allowed.as_deref(), t["name"].as_str().unwrap_or(""))).collect();
+            json!({ "tools": offered })
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (text, is_error) = match call_tool(journal, name, &args, now_ms) {
+            let outcome = if tool_allowed(env_tools().as_deref(), name) { call_tool(journal, name, &args, now_ms) } else { Err(format!("{name} is not available in this space.")) };
+            let (text, is_error) = match outcome {
                 Ok(text) => (text, false),
                 Err(text) => (text, true),
             };
@@ -556,6 +597,32 @@ mod tests {
         let listed = call(&j, "spaces_list", json!({}));
         let text = listed["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Workmate Dev (@workmate-dev)"), "{text}");
+    }
+
+    #[test]
+    fn reads_cover_every_active_space_and_allowlists_hide_tools() {
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Dev", "", 1).unwrap();
+        let life = j.create_space("Life", "", 2).unwrap();
+        let other = j.create_space("Other", "", 3).unwrap();
+        let none = json!({});
+        // Life is current, dev is also active: a read without `space` covers both.
+        let active = vec![dev.id.clone(), life.id.clone()];
+        assert_eq!(read_scope(&j, &none, Some(&life.id), &active).unwrap(), active);
+        // An explicit space wins, and "all" widens to the hub.
+        assert_eq!(read_scope(&j, &json!({"space": "other"}), Some(&life.id), &active).unwrap(), vec![other.id.clone()]);
+        assert!(read_scope(&j, &json!({"space": "all"}), Some(&life.id), &active).unwrap().is_empty());
+        // Archived spaces drop out; with none left the agent's own space is the scope.
+        j.archive_space(&dev.id, 4).unwrap();
+        assert_eq!(read_scope(&j, &none, Some(&life.id), &[dev.id.clone()]).unwrap(), vec![life.id.clone()]);
+        assert!(read_scope(&j, &none, None, &[]).unwrap().is_empty(), "the hub reads everything");
+        // Writes still go to the one space the agent runs in.
+        assert_eq!(resolve_scope(&j, &none, Some(&life.id)).unwrap(), Some(life.id.clone()));
+
+        let list = vec!["journal_search".to_owned()];
+        assert!(tool_allowed(Some(&list), "journal_search") && !tool_allowed(Some(&list), "journal_add"));
+        assert!(tool_allowed(None, "journal_add"));
+        assert!(!tool_allowed(Some(&[]), "journal_search"), "an empty allowlist allows nothing");
     }
 
 }

@@ -145,6 +145,9 @@ pub struct Session {
     pub parent_id: Option<String>,
     /// The worker's role label, when this is a worker conversation.
     pub role: String,
+    /// The space this conversation was started in; `None` is the hub. It stays with the
+    /// conversation when the user moves between spaces later.
+    pub space_id: Option<String>,
     /// Folder where Workmate installs Agent Skills; Pi loads this folder at start-up.
     pub skills_dir: std::path::PathBuf,
     /// Registry skills (by id) and repositories (by URL) being downloaded right now.
@@ -201,6 +204,7 @@ impl Session {
             pi_session: None,
             parent_id: None,
             role: String::new(),
+            space_id: None,
             skills_dir: crate::paths::skills_dir(),
             skill_downloads: Vec::new(),
             skill_note: String::new(),
@@ -247,6 +251,7 @@ impl Session {
         self.session_created_at = now_ms;
         self.session_updated_at = now_ms;
         self.pi_session = None;
+        self.space_id = self.current_space().map(|s| s.id);
         self.transcript.clear();
         self.streaming.clear();
         self.activity = Activity::Idle;
@@ -280,9 +285,12 @@ impl Session {
         self.turn_error = None;
         self.skill_downloads.clear();
         self.restart_when_idle = false;
-        // Returning to a conversation brings its space back to the front, if it still exists.
+        self.space_id = stored.space_id.clone();
+        // Returning to a conversation makes its space the current one, if it still exists. The
+        // caller saves the settings and restarts the agent (see `open_session`).
         if let Some(id) = &stored.space_id {
-            if !self.settings.active_spaces.iter().any(|s| s == id) && self.journal.space(id).ok().flatten().is_some_and(|s| s.deleted_at.is_none()) {
+            if self.journal.space(id).ok().flatten().is_some_and(|s| s.deleted_at.is_none()) {
+                self.settings.active_spaces.retain(|s| s != id);
                 self.settings.active_spaces.push(id.clone());
             }
         }
@@ -299,7 +307,7 @@ impl Session {
             pi_session: self.pi_session.clone(),
             parent_id: self.parent_id.clone(),
             role: self.role.clone(),
-            space_id: self.current_space().map(|s| s.id),
+            space_id: self.space_id.clone(),
             lines: self.transcript.clone(),
         }
     }
@@ -322,8 +330,10 @@ impl Session {
         }
         match crate::sessions::open(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir(), query) {
             Ok(stored) => {
+                let before = self.settings.active_spaces.clone();
                 self.restore_session(&stored, now_ms);
-                vec![Effect::RestartAgent]
+                // The conversation's space may have come to the front: keep that across restarts.
+                if self.settings.active_spaces != before { vec![Effect::SaveSettings, Effect::RestartAgent] } else { vec![Effect::RestartAgent] }
             }
             Err(e) => {
                 self.say(Role::System, e, now_ms);
@@ -366,6 +376,21 @@ impl Session {
     /// The current space: the most recently entered active space. Journal writes go here.
     pub fn current_space(&self) -> Option<Space> {
         self.active_spaces().pop()
+    }
+
+    /// Called after the active spaces change. A conversation in which the agent has not been
+    /// asked anything yet moves with the user; one under way keeps the space it was started in.
+    fn spaces_changed(&mut self) {
+        let asked = self.transcript.iter().any(|line| line.role == Role::User && matches!(command::parse(&line.text), Command::Ask(_)));
+        if !asked {
+            self.space_id = self.current_space().map(|s| s.id);
+        }
+        self.policy.always_allow = self.resolved().always_allow;
+    }
+
+    /// The current space, when it sets its own value for a setting (`has` says whether it does).
+    fn overriding_space(&self, has: impl Fn(&spaces::Overrides) -> bool) -> Option<Space> {
+        self.current_space().filter(|s| has(&s.overrides))
     }
 
     /// The space id journal writes go to: the current space, or Inbox in the hub.
@@ -490,6 +515,7 @@ impl Session {
                             resolved.greeting.clone()
                         };
                         self.say(Role::Pet, greeting, now_ms);
+                        self.spaces_changed();
                         effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
                     }
                     Ok(None) => self.say(Role::Pet, format!("No space called \"{query}\". Type \"spaces\" to see them."), now_ms),
@@ -507,6 +533,7 @@ impl Session {
                             self.say(Role::Pet, "No space is active; you are already in the hub.", now_ms);
                         } else {
                             self.settings.active_spaces.clear();
+                            self.spaces_changed();
                             self.say(Role::Pet, "Left every space. You are back in the hub: every journal is in view.", now_ms);
                             effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
                         }
@@ -518,6 +545,7 @@ impl Session {
                             if self.settings.active_spaces.len() == before {
                                 self.say(Role::Pet, format!("{} is not active.", space.name), now_ms);
                             } else {
+                                self.spaces_changed();
                                 self.say(Role::Pet, format!("Left {}. Active: {}.", space.name, if self.settings.active_spaces.is_empty() { "hub".to_owned() } else { self.active_spaces().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ") }), now_ms);
                                 effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
                             }
@@ -530,8 +558,16 @@ impl Session {
             SpaceAction::Brief { name, text } => match self.journal.find_space(&name) {
                 Ok(Some(mut space)) => {
                     space.brief = text;
+                    // The brief is part of the agent's instructions, which it reads when it starts.
+                    let current = self.current_space().is_some_and(|s| s.id == space.id);
                     match self.journal.save_space(space.clone(), now_ms) {
-                        Ok(_) => self.say(Role::Pet, format!("Updated the brief for {}.", space.name), now_ms),
+                        Ok(_) if current && self.is_busy() => self.say(Role::Pet, format!("Updated the brief for {}. I'll follow it from my next restart: I'm in the middle of something now.", space.name), now_ms),
+                        Ok(_) => {
+                            self.say(Role::Pet, format!("Updated the brief for {}.", space.name), now_ms);
+                            if current {
+                                effects.push(Effect::RestartAgent);
+                            }
+                        }
                         Err(e) => self.say(Role::System, e.to_string(), now_ms),
                     }
                 }
@@ -542,12 +578,22 @@ impl Session {
                 Ok(Some(space)) => {
                     let id = space.id.clone();
                     let current = self.current_space().is_some_and(|s| s.id == id);
+                    // Only what the running agent was started from needs a restart; the look, the
+                    // purpose and the budgets are read where they are used.
+                    let restarts = current && !matches!(key.to_lowercase().as_str(), "totem" | "pet-name" | "name" | "color" | "colour" | "greeting" | "purpose" | "budget" | "daily-budget" | "monthly-budget" | "summary-model" | "summarizer");
+                    if restarts && self.is_busy() {
+                        self.say(Role::Pet, format!("I'm in the middle of something, and changing {key} for the current space restarts me. Type \"cancel\" first, or wait until I'm done."), now_ms);
+                        return effects;
+                    }
                     match self.configure_space(space, &key, &value) {
                         Ok(updated) => match self.journal.save_space(updated.clone(), now_ms) {
                             Ok(_) => {
                                 self.say(Role::Pet, format!("Set {} for {}.", key, updated.name), now_ms);
                                 if current {
-                                    effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                                    self.policy.always_allow = self.resolved().always_allow;
+                                }
+                                if restarts {
+                                    effects.push(Effect::RestartAgent);
                                 }
                             }
                             Err(e) => self.say(Role::System, e.to_string(), now_ms),
@@ -559,11 +605,19 @@ impl Session {
                 Err(e) => self.say(Role::System, e, now_ms),
             },
             SpaceAction::Archive(query) => match self.journal.find_space(&query) {
+                // Archiving an active space changes what the agent runs in, which restarts it.
+                Ok(Some(space)) if self.is_busy() && self.settings.active_spaces.iter().any(|s| s == &space.id) => {
+                    self.say(Role::Pet, format!("I'm in the middle of something in {}. Type \"cancel\" first, then archive it.", space.name), now_ms);
+                }
                 Ok(Some(space)) => match self.journal.archive_space(&space.id, now_ms) {
                     Ok(true) => {
+                        let was_active = self.settings.active_spaces.iter().any(|s| s == &space.id);
                         self.settings.active_spaces.retain(|s| s != &space.id);
                         self.say(Role::Pet, format!("Archived {}. Its journal entries are still in the hub.", space.name), now_ms);
-                        effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                        if was_active {
+                            self.spaces_changed();
+                            effects.extend([Effect::SaveSettings, Effect::RestartAgent]);
+                        }
                     }
                     Ok(false) => self.say(Role::Pet, format!("{} is already archived.", space.name), now_ms),
                     Err(e) => self.say(Role::System, e.to_string(), now_ms),
@@ -854,34 +908,47 @@ impl Session {
                 }
             }
             Command::Model(None) => {
-                let current = if self.settings.model.is_empty() { "the provider's default" } else { self.settings.model.as_str() };
+                let model = self.resolved().model;
+                let current = if model.is_empty() { "the provider's default" } else { model.as_str() };
+                let from = self.overriding_space(|o| o.model.is_some()).map(|s| format!(" (set by the {} space)", s.name)).unwrap_or_default();
                 let saved = if self.settings.models.is_empty() { String::new() } else { format!("\nSaved: {}", self.settings.models.join(" · ")) };
-                self.say(Role::Pet, format!("Model: {current}.{saved}\nSwitch with: model <name>"), now_ms);
+                self.say(Role::Pet, format!("Model: {current}{from}.{saved}\nSwitch with: model <name>"), now_ms);
             }
             Command::Model(Some(wanted)) => {
                 let chosen = pick(&self.settings.models, wanted);
                 if self.is_busy() {
                     self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then switch.", now_ms);
-                } else if chosen == self.settings.model {
+                } else if chosen == self.resolved().model {
                     self.say(Role::Pet, format!("Already on {chosen}."), now_ms);
+                } else if let Some(space) = self.overriding_space(|o| o.model.is_some()) {
+                    // The space's own model is what is in force here, so that is what changes.
+                    effects.extend(self.set_space_model(space, "model", &chosen, true, now_ms));
                 } else {
                     effects.extend(self.set_model(&chosen, now_ms));
                 }
             }
             Command::Summarizer(None) => {
-                let current = match self.settings.summary_model.trim() {
+                let model = self.resolved().summary_model;
+                let current = match model.trim() {
                     "" => "the chat model".to_owned(),
                     "off" => "off (plain counts)".to_owned(),
                     other => other.to_owned(),
                 };
-                self.say(Role::Pet, format!("Summary model: {current}.\nSwitch with: summarizer <name> · summarizer default · summarizer off"), now_ms);
+                let from = self.overriding_space(|o| o.summary_model.is_some()).map(|s| format!(" (set by the {} space)", s.name)).unwrap_or_default();
+                self.say(Role::Pet, format!("Summary model: {current}{from}.\nSwitch with: summarizer <name> · summarizer default · summarizer off"), now_ms);
             }
             Command::Summarizer(Some(wanted)) => {
                 let chosen = if wanted.is_empty() || wanted == "off" { wanted } else { pick(&self.settings.models, wanted) };
-                effects.extend(self.set_summary_model(&chosen, now_ms));
+                if let Some(space) = self.overriding_space(|o| o.summary_model.is_some()) {
+                    effects.extend(self.set_space_model(space, "summary-model", &chosen, false, now_ms));
+                } else {
+                    effects.extend(self.set_summary_model(&chosen, now_ms));
+                }
             }
             Command::Decider(None) => {
-                let current = if self.settings.decision_model.is_empty() { "none (the chat model reads screenshots itself)" } else { self.settings.decision_model.as_str() };
+                let model = self.resolved().decision_model;
+                let from = self.overriding_space(|o| o.decision_model.is_some()).map(|s| format!(" (set by the {} space)", s.name)).unwrap_or_default();
+                let current = if model.is_empty() { "none (the chat model reads screenshots itself)".to_owned() } else { format!("{model}{from}") };
                 let saved = if self.settings.decision_models.is_empty() { String::new() } else { format!("\nSaved: {}", self.settings.decision_models.join(" · ")) };
                 self.say(Role::Pet, format!("Decisions model: {current}.{saved}\nSwitch with: decider <name> · decider off"), now_ms);
             }
@@ -889,8 +956,10 @@ impl Session {
                 let chosen = if wanted.is_empty() { wanted } else { pick(&self.settings.decision_models, wanted) };
                 if self.is_busy() {
                     self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then switch.", now_ms);
-                } else if chosen == self.settings.decision_model {
+                } else if chosen == self.resolved().decision_model {
                     self.say(Role::Pet, if chosen.is_empty() { "No decisions model is set.".to_owned() } else { format!("Already deciding with {chosen}.") }, now_ms);
+                } else if let Some(space) = self.overriding_space(|o| o.decision_model.is_some()) {
+                    effects.extend(self.set_space_model(space, "decision-model", &chosen, true, now_ms));
                 } else {
                     effects.extend(self.set_decision_model(&chosen, now_ms));
                 }
@@ -1185,11 +1254,21 @@ impl Session {
         let mut effects = Vec::new();
         if allow && always {
             if let Some(command) = gate.input.get("command").and_then(Value::as_str).map(squash).filter(|c| !c.is_empty()) {
-                if !self.settings.always_allow.contains(&command) {
+                // "Always" goes on the list that is in force: the current space's own, when it has
+                // one, so the answer sticks there and does not widen every other space.
+                if let Some(mut space) = self.overriding_space(|o| o.always_allow.is_some()) {
+                    let list = space.overrides.always_allow.get_or_insert_with(Vec::new);
+                    if !list.contains(&command) {
+                        list.push(command);
+                        if let Err(e) = self.journal.save_space(space, now_ms) {
+                            self.say(Role::System, format!("Could not save that to the space: {e}"), now_ms);
+                        }
+                    }
+                } else if !self.settings.always_allow.contains(&command) {
                     self.settings.always_allow.push(command);
-                    self.policy.always_allow = self.settings.always_allow.clone();
                     effects.push(Effect::SaveSettings);
                 }
+                self.policy.always_allow = self.resolved().always_allow;
             }
         }
         let verdict = if allow { "approved" } else { "denied" };
@@ -1430,10 +1509,40 @@ impl Session {
         }
     }
 
-    /// The model that writes summaries, or `None` when they are off.
+    /// The model that writes summaries, or `None` when they are off. The current space's own
+    /// choice wins over the global one, as it does for the chat model.
     fn summary_model(&self) -> Option<String> {
-        let model = self.settings.summary_model.trim();
-        (!model.eq_ignore_ascii_case("off")).then(|| if model.is_empty() { self.settings.model.trim().to_owned() } else { model.to_owned() })
+        let resolved = self.resolved();
+        let model = resolved.summary_model.trim();
+        (!model.eq_ignore_ascii_case("off")).then(|| if model.is_empty() { resolved.model.trim().to_owned() } else { model.to_owned() })
+    }
+
+    /// Changes one of the current space's own models (`key` as in `space set`), for the `model`,
+    /// `summarizer` and `decider` commands typed inside a space that overrides them.
+    fn set_space_model(&mut self, space: Space, key: &str, model: &str, restart: bool, now_ms: i64) -> Vec<Effect> {
+        let (name, handle) = (space.name.clone(), space.handle.clone());
+        // An empty choice is stored as given ("the chat model", "no decisions model"), not as
+        // "inherit": the space keeps its own answer.
+        let updated = match key {
+            "model" => Space { overrides: spaces::Overrides { model: Some(model.to_owned()), ..space.overrides.clone() }, ..space },
+            "summary-model" => Space { overrides: spaces::Overrides { summary_model: Some(model.to_owned()), ..space.overrides.clone() }, ..space },
+            _ => Space { overrides: spaces::Overrides { decision_model: Some(model.to_owned()), ..space.overrides.clone() }, ..space },
+        };
+        match self.journal.save_space(updated, now_ms) {
+            Ok(_) => {
+                let what = match key {
+                    "model" => "the model",
+                    "summary-model" => "the summary model",
+                    _ => "the decisions model",
+                };
+                self.say(Role::Pet, format!("{name} sets its own, so I changed {what} for {name} to {}. Hand it back to the global setting with: space set {} {key} inherit", if model.is_empty() { "none" } else { model }, handle), now_ms);
+                if restart { vec![Effect::RestartAgent] } else { Vec::new() }
+            }
+            Err(e) => {
+                self.say(Role::System, e.to_string(), now_ms);
+                Vec::new()
+            }
+        }
     }
 
     /// The summary model's answer, or `None` when it could not be asked. For a running turn the
@@ -2324,6 +2433,65 @@ mod tests {
         // Archived life entries are still visible from the hub.
         s.submit("todos", T0 + 18);
         assert!(last(&s).contains("fix the bike"), "{}", last(&s));
+    }
+
+    #[test]
+    fn space_changes_respect_work_in_hand_the_policy_and_the_conversation() {
+        let mut s = session();
+        s.settings.always_allow = vec!["git push".into()];
+        s.policy.always_allow = s.settings.always_allow.clone();
+        s.settings.model = "claude".into();
+        s.submit("space new Dev", T0);
+        s.submit("space new Old Project", T0 + 1);
+        // Nothing has been asked yet, so the conversation moves into the space with the user.
+        s.submit("space use dev", T0 + 2);
+        let dev_id = s.current_space().unwrap().id;
+        assert_eq!(s.stored_session(T0 + 2).space_id.as_deref(), Some(dev_id.as_str()));
+
+        // The space's own always-allow list replaces the global one in the approval policy.
+        assert_eq!(s.submit("space set dev always-allow ls", T0 + 3), [Effect::RestartAgent]);
+        assert_eq!(s.policy.always_allow, vec!["ls"]);
+
+        // Mid-turn: the look changes without a restart, the model does not change at all, and
+        // an inactive space can be archived without touching the agent.
+        s.activity = Activity::Thinking;
+        assert_eq!(s.submit("space set dev color #fff", T0 + 4), []);
+        assert_eq!(s.resolved().color.as_deref(), Some("#fff"));
+        assert_eq!(s.submit("space set dev model savant", T0 + 5), []);
+        assert!(last(&s).contains("restarts me"), "{}", last(&s));
+        assert_eq!(s.resolved().model, "claude");
+        assert_eq!(s.submit("space archive old-project", T0 + 6), []);
+        assert!(s.journal.find_space("old-project").unwrap().is_none());
+        assert_eq!(s.submit("space archive dev", T0 + 7), []);
+        assert!(last(&s).contains("in the middle of something"), "{}", last(&s));
+        assert!(s.journal.find_space("dev").unwrap().is_some());
+        s.activity = Activity::Idle;
+
+        // Inside a space that sets its own model, `model` reports and changes that one.
+        assert_eq!(s.submit("space set dev model savant", T0 + 8), [Effect::RestartAgent]);
+        s.submit("model", T0 + 9);
+        assert!(last(&s).contains("savant") && last(&s).contains("set by the Dev space"), "{}", last(&s));
+        assert_eq!(s.submit("model jev", T0 + 10), [Effect::RestartAgent]);
+        assert_eq!((s.resolved().model.as_str(), s.settings.model.as_str()), ("jev", "claude"));
+        s.submit("space set dev summary-model brief", T0 + 11);
+        assert_eq!(s.summary_model().as_deref(), Some("brief"));
+
+        // Once the agent has been asked something, the conversation keeps its space.
+        s.submit("what did I note about the gate?", T0 + 12);
+        s.activity = Activity::Idle;
+        s.submit("space off", T0 + 13);
+        assert_eq!(s.policy.always_allow, vec!["git push"], "the hub is back on the global list");
+        assert_eq!(s.stored_session(T0 + 13).space_id.as_deref(), Some(dev_id.as_str()));
+
+        // Reopening it makes its space current again, even when that space was already active.
+        let stored = s.stored_session(T0 + 14);
+        s.submit("space new Life", T0 + 15);
+        s.submit("space use dev", T0 + 16);
+        s.submit("space use life", T0 + 17);
+        assert_ne!(s.current_space().unwrap().id, dev_id);
+        s.restore_session(&stored, T0 + 18);
+        assert_eq!(s.current_space().unwrap().id, dev_id);
+        assert_eq!(s.settings.active_spaces.len(), 2);
     }
 
     #[test]

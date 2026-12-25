@@ -763,7 +763,12 @@ fn handle(computer: &mut Option<Result<Computer, String>>, message: &Value) -> O
         }),
         "ping" => json!({}),
         "tools/list" => match computer.get_or_insert_with(Computer::start).as_ref().map_err(String::clone).and_then(Computer::tools) {
-            Ok(tools) => json!({ "tools": tools }),
+            Ok(mut tools) => {
+                // A space's tool allowlist hides the rest, as it does in Workmate's own server.
+                let allowed = workmate_core::mcp::env_tools();
+                tools.retain(|t| workmate_core::mcp::tool_allowed(allowed.as_deref(), t["name"].as_str().unwrap_or("")));
+                json!({ "tools": tools })
+            }
             Err(e) => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("computer use is unavailable: {e}")}})),
         },
         "tools/call" => {
@@ -771,6 +776,8 @@ fn handle(computer: &mut Option<Result<Computer, String>>, message: &Value) -> O
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if !offered(name) {
                 failure(format!("unknown tool: {name}"))
+            } else if !workmate_core::mcp::tool_allowed(workmate_core::mcp::env_tools().as_deref(), name) {
+                failure(format!("{name} is not available in this space."))
             } else {
                 match computer.get_or_insert_with(Computer::start) {
                     Ok(computer) => computer.call(name, &args),
