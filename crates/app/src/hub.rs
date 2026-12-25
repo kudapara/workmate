@@ -721,7 +721,7 @@ impl Hub {
         // A decisions model cannot write a sentence; the counts stand.
         let usable = config.filter(|c| !self.headless && pi::model_kind(&c.agent_dir, &c.provider, &model).as_deref() != Some("classifier"));
         let Some(config) = usable else {
-            self.session().summary_answered(&target, None);
+            self.session().summary_answered(&target, None, now_ms());
             return;
         };
         let hub = self.clone();
@@ -733,7 +733,7 @@ impl Hub {
                     eprintln!("workmate: summary: {why}");
                 }
                 // Always answered, even with nothing, so the next question can be asked.
-                if hub.session().summary_answered(&target, reply.as_deref().ok()) {
+                if hub.session().summary_answered(&target, reply.as_deref().ok(), now_ms()) {
                     hub.save_session();
                     hub.nudge();
                 }
@@ -1230,6 +1230,76 @@ impl Hub {
         }
     }
 
+    /// Puts a finished worker's task in the work log, and asks the summary model for a sentence
+    /// to head it. The worker's own journal is thrown away, so this is the lasting record of
+    /// what it was asked, what it ran and what it reported.
+    fn log_worker(self: &Arc<Self>, child: &Arc<Agent>, status: &str, result: &str, error: &str, now: i64) {
+        use workmate_core::worklog::{Outcome, Work};
+        let (steps, took_ms) = {
+            let session = lock(&child.session);
+            // Turns that settled keep their steps on the transcript; one cut short still has them in hand.
+            let mut steps: Vec<_> = session.transcript.iter().flat_map(|l| l.steps.iter().cloned()).collect();
+            steps.extend(session.progress.steps().iter().cloned());
+            (steps, now.saturating_sub(session.session_created_at))
+        };
+        let work = Work {
+            who: child.role.trim().to_owned(),
+            worker: true,
+            request: child.goal.trim().to_owned(),
+            outcome: match status {
+                "done" => Outcome::Done,
+                "cancelled" => Outcome::Stopped,
+                _ => Outcome::Failed,
+            },
+            error: error.trim().to_owned(),
+            took_ms,
+            steps,
+            reply: result.trim().to_owned(),
+            session: child.id.clone(),
+            conversation: self.conversation_of(child),
+            ..Default::default()
+        };
+        let (logged, model) = {
+            let session = self.session();
+            (work.record(&session.journal, now), session.summary_model())
+        };
+        match (logged, model) {
+            (Ok(entry), Some(model)) if work.steps.len() >= 2 => {
+                let prompt = workmate_core::progress::summary_prompt(&work.request, &work.steps);
+                self.summarise(model, workmate_core::progress::SUMMARY_SYSTEM, prompt, workmate_core::session::SummaryFor::Work(entry.id));
+            }
+            (Err(e), _) => eprintln!("workmate: work log: {e}"),
+            _ => {}
+        }
+    }
+
+    /// The user's conversation a worker belongs to: its parent's, or, for a worker started by
+    /// another worker, the one at the top of that chain.
+    fn conversation_of(&self, child: &Agent) -> String {
+        let children = lock(&self.children).clone();
+        let mut id = child.parent_id.clone();
+        // No deeper than delegation can nest, so a broken chain cannot loop.
+        for _ in 0..32 {
+            match children.iter().find(|c| c.id == id) {
+                Some(parent) => id = parent.parent_id.clone(),
+                None => break,
+            }
+        }
+        id
+    }
+
+    /// The work log is on screen: what has ended up to now is no longer new.
+    pub fn worklog_seen(self: &Arc<Self>) {
+        let now = now_ms();
+        let newer = {
+            let session = self.session();
+            workmate_core::worklog::unseen(&session.journal, session.settings.worklog_seen_at) > 0
+        };
+        if newer {
+            self.update_settings(|s| s.worklog_seen_at = now);
+        }
+    }
+
     /// Finishes a worker agent: records the result in the shared journal, tells the parent's
     /// transcript, shuts the worker's Pi down and saves the worker's conversation.
     fn complete_agent(self: &Arc<Self>, child: &Arc<Agent>, status: &str, result: &str, error: &str, receipt: &str) {
@@ -1243,6 +1313,7 @@ impl Hub {
         };
         *lock(&child.outcome) = Some(outcome);
         let now = now_ms();
+        self.log_worker(child, status, result, error, now);
         let primary_id = self.session().session_id.clone();
         let note = format!("Subagent {}: {}", if status == "done" { "finished" } else { status }, child.goal);
         {
@@ -1434,6 +1505,12 @@ mod tests {
             hub.session().transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Subagent finished: Say hi")),
             "the parent conversation says the worker finished"
         );
+        // The worker's task is in the work log, under its role, with what it ran and reported.
+        let logged = workmate_core::worklog::recent(&hub.session().journal, 10);
+        let work = &logged.iter().find(|i| i.headline == "Say hi").expect("the worker's task is logged").work;
+        assert_eq!((work.who.as_str(), work.worker, work.outcome), ("tester", true, workmate_core::worklog::Outcome::Done));
+        assert_eq!((work.reply.as_str(), work.steps.len(), work.steps[0].what.as_str()), ("Worker finished the job.", 1, "bash: echo hi"));
+        assert_eq!((work.session.as_str(), work.conversation.as_str()), (worker.id.as_str(), parent.as_str()), "it belongs to the conversation that started it");
         // 3. Cancelling the main agent stops a worker that is still going, and records it.
         let slow = tmp.join("slow-pi.sh");
         std::fs::write(&slow, "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"prompt\"'*) printf '{\"type\":\"agent_start\"}\\n' ;;\n  esac\ndone\n").unwrap();
@@ -1448,6 +1525,9 @@ mod tests {
         assert!(hub.agent_snapshots().iter().any(|a| a.goal == "Take for ever" && a.finished));
         let stopped = hub.session().journal.get_delegation(&id3).unwrap().unwrap();
         assert_eq!((stopped.status.as_str(), stopped.error.as_str()), ("cancelled", "Stopped by the user."));
+        let logged = workmate_core::worklog::recent(&hub.session().journal, 10);
+        let work = &logged.iter().find(|i| i.headline == "Take for ever").expect("a stopped worker is logged too").work;
+        assert_eq!((work.outcome, work.nature(), work.error.as_str()), (workmate_core::worklog::Outcome::Stopped, workmate_core::worklog::Nature::Problems, "Stopped by the user."));
         // 4. Auto-approval carries over to a worker, follows the main agent when it changes, and
         //    what the worker then runs unasked is on record in the user's journal.
         hub.set_yolo(true);

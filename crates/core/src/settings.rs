@@ -68,6 +68,9 @@ pub struct Settings {
     pub queue_while_busy: bool,
     /// The quest bar's width and its conversation's height, as last dragged.
     pub panel_size: Option<[f32; 2]>,
+    /// When the work log was last looked at, in milliseconds since the epoch: what ended after
+    /// this is shown as new.
+    pub worklog_seen_at: i64,
 }
 
 impl Default for Settings {
@@ -101,6 +104,7 @@ impl Default for Settings {
             child_model: String::new(),
             queue_while_busy: false,
             panel_size: None,
+            worklog_seen_at: 0,
         }
     }
 }

@@ -39,6 +39,8 @@ pub enum Command {
     Sessions,
     /// Start a fresh conversation.
     NewSession,
+    /// List the work the agents finished lately, newest first.
+    Worklog,
     /// Continue a previous conversation by number, id or title.
     OpenSession(String),
     /// Listen to a call and write down what is said, stop, or say how it is going.
@@ -111,6 +113,7 @@ pub fn parse(input: &str) -> Command {
         "break" | "take a break" => return Command::Break { minutes: DEFAULT_BREAK_MIN },
         "sessions" | "session" | "session list" | "history" | "previous sessions" => return Command::Sessions,
         "new session" | "new chat" | "new conversation" => return Command::NewSession,
+        "worklog" | "work log" | "log" | "what did you get done" | "what have you done" => return Command::Worklog,
         "meeting" | "join meeting" | "join the meeting" | "join my meeting" | "start meeting" | "start the meeting" | "listen in" | "take notes" | "take meeting notes" => {
             return Command::Meeting(MeetingAction::Start(String::new()));
         }
@@ -181,6 +184,7 @@ pub const SUGGESTIONS: &[Suggestion] = &[
     Suggestion { fill: "find ", shape: "find <words>", what: "Search the journal" },
     Suggestion { fill: "today", shape: "today", what: "What you did today" },
     Suggestion { fill: "yesterday", shape: "yesterday", what: "What you did yesterday" },
+    Suggestion { fill: "worklog", shape: "worklog", what: "What the agents finished lately" },
     Suggestion { fill: "pomodoro 25 on ", shape: "pomodoro 25 on <topic>", what: "Start a focus timer" },
     Suggestion { fill: "break 5", shape: "break 5", what: "Start a break" },
     Suggestion { fill: "stop", shape: "stop", what: "Stop the timer" },
@@ -216,6 +220,7 @@ pub const HELP: &str = "pomodoro 25 on <topic> · break 5 · stop\n\
 cancel (stop what I am doing; Esc does the same) · restart agent\n\
 note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
+worklog (what I and my workers finished lately; the console's Log tab shows it in full)\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
 skills · skill add <folder|name|GitHub URL> · skill remove <name> (Agent Skills the agent loads when useful)\n\
 sessions · open session <number> · new session (previous conversations are saved)\n\

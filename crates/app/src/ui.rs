@@ -10,6 +10,7 @@ use workmate_core::journal::{Entry, Kind};
 use workmate_core::roam::{Gait, Roam, Wish};
 use workmate_core::progress::Step;
 use workmate_core::session::{AgentStatus, Line, Mood, PendingGate, Role, Session};
+use workmate_core::worklog::{self, Nature, Outcome, Section};
 use workmate_core::{command, format_clock, now_ms, pomodoro, settings};
 
 use crate::hub::{self, Hub};
@@ -57,6 +58,8 @@ pub enum Surface {
 pub enum Tab {
     /// The conversation.
     Link,
+    /// The work log: what the agents finished, newest first.
+    Log,
     Journal,
     Agents,
     Sessions,
@@ -84,7 +87,7 @@ impl Shelf {
             Shelf::Todos => kind == Kind::Todo,
             Shelf::Stickies => kind == Kind::Sticky,
             Shelf::Focus => kind == Kind::Focus,
-            Shelf::Agent => matches!(kind, Kind::Ask | Kind::Reply | Kind::Action),
+            Shelf::Agent => matches!(kind, Kind::Ask | Kind::Reply | Kind::Action | Kind::Work),
         }
     }
 }
@@ -110,6 +113,15 @@ pub struct Ui {
     pub journal_input: TextEdit,
     pub session_input: TextEdit,
     pub shelf: Shelf,
+    /// Which work the Log tab shows: all of it, or one kind.
+    pub log_shelf: Option<Nature>,
+    /// When the work log had last been looked at as the Log tab was opened: what ended after
+    /// this is under "Since you last looked" for as long as the tab stays open.
+    pub log_seen: i64,
+    /// Entries of the work log opened to show the turns that went into them, by thread id; and
+    /// the turns among those opened to show their steps and the reply, by id.
+    pub open_threads: HashSet<String>,
+    pub open_work: HashSet<String>,
     /// Work lines opened to show their steps, by the line's time ([`LIVE_WORK`] for the turn running).
     pub expanded: HashSet<i64>,
     /// Finished workers whose conversation is shown in the Agents tab.
@@ -167,6 +179,10 @@ impl Ui {
             journal_input: TextEdit::new(""),
             session_input: TextEdit::new(""),
             shelf: Shelf::All,
+            log_shelf: None,
+            log_seen: 0,
+            open_threads: HashSet::new(),
+            open_work: HashSet::new(),
             expanded: HashSet::new(),
             open_agents: HashSet::new(),
             gate_more: false,
@@ -376,7 +392,6 @@ fn line(l: &Line, tint: Color) -> El {
 /// The line that stands for a turn's work: what was done in a sentence and in counts, and, when
 /// pressed, every command, file and click behind it, with the ones that failed marked.
 fn work_line(summary: &str, steps: &[Step], key: i64, open: bool) -> El {
-    let red = theme::c(theme::RED);
     let head = row()
         .key(format!("work-{key}"))
         .role("button")
@@ -397,14 +412,20 @@ fn work_line(summary: &str, steps: &[Step], key: i64, open: bool) -> El {
     if !open {
         return head;
     }
-    let mut list = col().w_full().pl(20.0).gap(3.0);
+    col().w_full().gap(5.0).child(head).child(steps_list(steps).pl(20.0))
+}
+
+/// Every step of a piece of work, numbered, with the ones that failed in red and why.
+fn steps_list(steps: &[Step]) -> El {
+    let red = theme::c(theme::RED);
+    let mut list = col().w_full().gap(3.0);
     for (i, step) in steps.iter().enumerate() {
         list = list.child(words(&format!("{}. {}", i + 1, step.what), theme::CODE, if step.failed.is_some() { red } else { theme::quiet() }));
         if let Some(why) = &step.failed {
             list = list.child(el().w_full().pl(18.0).child(words(&format!("failed: {why}"), theme::CODE, red.alpha(0.85))));
         }
     }
-    col().w_full().gap(5.0).child(head).child(list)
+    list
 }
 
 /// A few things to try, shown until the user has said something.
@@ -1054,29 +1075,62 @@ pub fn companion_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
 
 /// Keys in the console that no control took: Cmd+1 to Cmd+6 change tab, Esc stops the agent.
 pub fn console_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
-    let tabs = [Tab::Link, Tab::Journal, Tab::Agents, Tab::Sessions, Tab::Skills, Tab::Setup];
-    if let Some(tab) = ('1'..='6').zip(tabs).find(|(digit, _)| event.is_command(*digit)).map(|(_, tab)| tab) {
-        ui.tab = tab;
+    let tabs = [Tab::Link, Tab::Log, Tab::Journal, Tab::Agents, Tab::Sessions, Tab::Skills, Tab::Setup];
+    if let Some(tab) = ('1'..='7').zip(tabs).find(|(digit, _)| event.is_command(*digit)).map(|(_, tab)| tab) {
+        show_tab(ui, tab);
         return true;
     }
     event.key == Key::Escape && ui.tab == Tab::Link && escape(ui)
 }
 
-fn tab_button(ui: &Ui, tab: Tab, caption: &str, tint: Color) -> El {
+/// Starts or ends a look at the work log. A look starts by remembering what had been seen
+/// before it, so the new work keeps its heading while it is read, and ends by counting
+/// everything up to now as seen.
+fn look_at_log(ui: &mut Ui, looking: bool) {
+    if looking {
+        ui.log_seen = ui.hub.session().settings.worklog_seen_at;
+    }
+    ui.hub.worklog_seen();
+}
+
+/// Switches the console to `tab`.
+fn show_tab(ui: &mut Ui, tab: Tab) {
+    if (ui.tab == Tab::Log) != (tab == Tab::Log) {
+        look_at_log(ui, tab == Tab::Log);
+    }
+    ui.tab = tab;
+}
+
+/// The console window came to the front or went behind. With the Log tab showing, that is where
+/// a look at the work log starts and ends.
+pub fn console_focus(ui: &mut Ui, focused: bool) {
+    ui.hub.console_is_focused(focused);
+    if ui.tab == Tab::Log {
+        look_at_log(ui, focused);
+    }
+}
+
+/// A tab's button. `news` is how many things under it are new, shown beside its name.
+fn tab_button(ui: &Ui, tab: Tab, caption: &str, news: usize, tint: Color) -> El {
     let active = ui.tab == tab;
+    let mut face = row().gap(6.0).items_center().child(label(caption, if active { tint } else { dim() }));
+    if news > 0 {
+        face = face.child(el().h(14.0).min_w(14.0).px(4.0).center().radius(7.0).fill(tint.alpha(0.22)).child(text(news.to_string()).font(theme::LABEL).color(tint)));
+    }
     el().key(format!("tab-{caption}"))
         .role("tab")
-        .label(caption.to_owned())
+        .label(if news > 0 { format!("{caption}, {news} new") } else { caption.to_owned() })
         .focusable(true)
         .h(28.0)
-        .px(14.0)
+        // Narrow enough that all seven, and the count on Log, stay on one row at the default width.
+        .px(11.0)
         .center()
         .fill(if active { tint.alpha(0.16) } else { tint.alpha(0.0) })
         .hover_fill(tint.alpha(0.1))
         .border(1.0, if active { tint.alpha(0.7) } else { tint.alpha(0.18) })
         .radius(2.0)
-        .child(label(caption, if active { tint } else { dim() }))
-        .on_press(move |ui: &mut Ui| ui.tab = tab)
+        .child(face)
+        .on_press(move |ui: &mut Ui| show_tab(ui, tab))
 }
 
 fn kind_color(kind: Kind) -> Color {
@@ -1086,6 +1140,7 @@ fn kind_color(kind: Kind) -> Color {
         Kind::Todo => theme::GREEN,
         Kind::Ask | Kind::Reply => theme::VIOLET,
         Kind::Action => theme::RED,
+        Kind::Work => theme::SLATE,
     })
 }
 
@@ -1161,6 +1216,201 @@ fn journal_tab(ui: &Ui, s: &Session, tint: Color) -> El {
         list = list.child(text(nothing).font(theme::BODY).color(dim()));
     }
     col().w_full().grow(1.0).min_h(0.0).gap(8.0).child(top).child(col().key("journal").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+}
+
+fn nature_color(nature: Nature) -> Color {
+    theme::c(match nature {
+        Nature::Changes => theme::CYAN,
+        Nature::Lookups => theme::SLATE,
+        Nature::Problems => theme::RED,
+    })
+}
+
+/// Who did a piece of work, as a picture: the pet for the main agent, a lettered tile for a worker.
+fn work_face(s: &Session, worker: Option<&str>, color: Color) -> El {
+    let Some(role) = worker else {
+        return sprite(&s.settings.pet, Pose::Stand, 0, false, 1.0);
+    };
+    let initial = role.chars().find(|c| c.is_alphanumeric()).unwrap_or('W').to_uppercase().to_string();
+    el().size(PET_BOX[0] / SPRITE_SCALE, PET_BOX[1] / SPRITE_SCALE)
+        .center()
+        .child(el().size(36.0, 36.0).center().radius(2.0).fill(color.alpha(0.1)).border(1.0, color.alpha(0.55)).child(text(initial).font(theme::CLOCK).color(color)))
+}
+
+/// A line that opens and closes what is under it.
+fn fold(key: String, caption: String, what: &str, open: bool, toggle: impl Fn(&mut Ui) + 'static) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{} {what}", if open { "Hide" } else { "Show" }))
+        .focusable(true)
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .radius(2.0)
+        .hover_fill(dim().alpha(0.08))
+        .child(text(if open { "▾" } else { "▸" }).font(theme::CODE).color(dim()).w(12.0))
+        .child(text(caption).font(theme::CODE).color(dim()).wrap().grow(1.0).shrink())
+        .on_press(toggle)
+}
+
+/// One turn or worker's task inside a piece of work: when, who, one line on it, and, when
+/// pressed, its steps and what the agent said at the end.
+fn work_part(ui: &Ui, s: &Session, item: &worklog::Item, pet_name: &str, tint: Color) -> El {
+    let work = &item.work;
+    let red = theme::c(theme::RED);
+    let open = ui.open_work.contains(&item.id);
+    let mut part = col().w_full().gap(4.0).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_start()
+            .child(text(format_clock(item.at, s.utc_offset_secs)).font(theme::CODE).color(dim()))
+            .child(el().pt(2.0).child(label(item.who(pet_name), if work.worker { theme::c(theme::VIOLET) } else { tint })))
+            .child(words(&item.headline, theme::BODY, theme::quiet())),
+    );
+    match work.outcome {
+        Outcome::Done => {}
+        Outcome::Stopped => part = part.child(words(if work.error.is_empty() { "Stopped before it was finished." } else { &work.error }, theme::BODY, red)),
+        Outcome::Failed => part = part.child(words(&format!("Failed: {}", if work.error.is_empty() { "it did not finish." } else { &work.error }), theme::BODY, red)),
+    }
+    let id = item.id.clone();
+    part = part.child(fold(format!("work-fold-{}", item.id), work.counts(), "the steps and the reply", open, move |ui: &mut Ui| {
+        if !ui.open_work.remove(&id) {
+            ui.open_work.insert(id.clone());
+        }
+    }));
+    if open {
+        let mut more = col().w_full().pl(20.0).gap(8.0);
+        if work.summarised {
+            more = more.child(text(format!("Asked: {}", work.request.lines().next().unwrap_or("").trim())).font(theme::BODY).color(dim()).wrap());
+        }
+        if !work.steps.is_empty() {
+            more = more.child(steps_list(&work.steps));
+        }
+        if !work.reply.trim().is_empty() {
+            more = more.child(col().w_full().gap(4.0).child(label(if work.worker { "Its report" } else { "The reply" }, dim())).child(rich(&work.reply, theme::quiet())));
+        }
+        part = part.child(more);
+    }
+    part
+}
+
+/// One entry of the work log: a piece of work summed up in a sentence, with who worked on it
+/// and when. Pressed, it opens into the turns and workers' tasks that went into it, the files
+/// they changed, and a way to the conversation.
+fn work_card(ui: &Ui, s: &Session, thread: &worklog::Thread, pet_name: &str, tint: Color) -> El {
+    let nature = thread.nature();
+    let color = nature_color(nature);
+    let violet = theme::c(theme::VIOLET);
+    let open = ui.open_threads.contains(&thread.id);
+    let offset = s.utc_offset_secs;
+    let people = thread.people(pet_name);
+    let (from, to) = (format_clock(thread.began(), offset), format_clock(thread.ended(), offset));
+    let mut top = row().w_full().gap(10.0).items_center();
+    for (i, who) in people.iter().enumerate() {
+        let main = who == pet_name && thread.items.iter().any(|item| !item.work.worker);
+        top = top.child(label(if i + 1 < people.len() { format!("{who} +") } else { who.clone() }, if main { tint } else { violet }));
+    }
+    top = top
+        .child(text(if from == to { to } else { format!("{from} to {to}") }).font(theme::CODE).color(dim()))
+        .child(el().grow(1.0))
+        .child(label(nature.caption(), color));
+    let mut body = col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(top).child(words(&thread.headline(), theme::HEADLINE, ink()));
+    // How it ended, when it ended badly, without having to open it.
+    let last = thread.last();
+    if last.work.outcome != Outcome::Done {
+        let why = match (last.work.outcome, last.work.error.trim()) {
+            (Outcome::Stopped, "") => "Stopped before it was finished.".to_owned(),
+            (_, "") => "Failed: it did not finish.".to_owned(),
+            (Outcome::Stopped, why) => why.to_owned(),
+            (_, why) => format!("Failed: {why}"),
+        };
+        body = body.child(words(&why, theme::BODY, theme::c(theme::RED)));
+    }
+    let id = thread.id.clone();
+    body = body.child(fold(format!("thread-fold-{}", thread.id), thread.counts(), "what went into it", open, move |ui: &mut Ui| {
+        if !ui.open_threads.remove(&id) {
+            ui.open_threads.insert(id.clone());
+        }
+    }));
+    if open {
+        let mut more = col().w_full().pl(20.0).gap(10.0);
+        for item in &thread.items {
+            more = more.child(work_part(ui, s, item, pet_name, tint));
+        }
+        let files = thread.files();
+        if !files.is_empty() {
+            more = more.child(col().w_full().gap(3.0).child(label("Files changed", dim())).children(files.iter().map(|file| words(file, theme::CODE, theme::quiet()))));
+        }
+        // The whole conversation is a press away, unless it is the one already open.
+        let conversation = thread.first().work.conversation.clone();
+        if !conversation.is_empty() && conversation != s.session_id {
+            more = more.child(row().child(button(format!("thread-session-{}", thread.id), "Open the conversation", tint).on_press(move |ui: &mut Ui| {
+                ui.hub.open_session(&conversation);
+                show_tab(ui, Tab::Link);
+            })));
+        }
+        body = body.child(more);
+    }
+    // The face is the main agent's when it took part, and the first worker's otherwise.
+    let face = thread.items.iter().all(|i| i.work.worker).then(|| thread.first().who(pet_name));
+    row().key(format!("thread-{}", thread.id)).w_full().gap(14.0).py(12.0).items_start().child(work_face(s, face, violet)).child(body)
+}
+
+/// The work log: a summary of the journal. One entry is one piece of work, whatever number of
+/// requests, workers and steps it took, summed up in a sentence; newest first, with what ended
+/// since the last look at the top. The journal keeps every entry; this says what came of them.
+fn log_tab(ui: &Ui, s: &Session, pet_name: &str, tint: Color, now: i64) -> El {
+    let log = worklog::log(&s.journal, 400);
+    let count = |nature: Option<Nature>| log.iter().filter(|t| nature.is_none_or(|n| t.nature() == n)).count();
+    let shelves = std::iter::once((None, "All")).chain(Nature::ALL.into_iter().map(|n| (Some(n), n.caption())));
+    let chips = row().w_full().gap(6.0).flex_wrap().children(shelves.map(|(shelf, caption)| {
+        let (active, color) = (ui.log_shelf == shelf, shelf.map_or(tint, nature_color));
+        el().key(format!("log-shelf-{caption}"))
+            .role("button")
+            .label(format!("{caption}, {}", count(shelf)))
+            .focusable(true)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(13.0)
+            .fill(if active { color.alpha(0.16) } else { color.alpha(0.0) })
+            .hover_fill(color.alpha(0.08))
+            .border(1.0, if active { color.alpha(0.7) } else { tint.alpha(0.18) })
+            .child(row().gap(6.0).items_center().child(label(caption, if active { color } else { dim() })).child(text(count(shelf).to_string()).font(theme::LABEL).color(dim())))
+            .on_press(move |ui: &mut Ui| ui.log_shelf = shelf)
+    }));
+    let mut list = col().w_full();
+    let mut under: Option<Section> = None;
+    for thread in log.iter().filter(|t| ui.log_shelf.is_none_or(|n| t.nature() == n)) {
+        let section = worklog::section(thread.ended(), now, ui.log_seen, s.utc_offset_secs);
+        if under.as_ref() != Some(&section) {
+            let (title, aside) = match &section {
+                // Before the first look there is no "last looked" to count from.
+                Section::New if ui.log_seen <= 0 => ("New".to_owned(), String::new()),
+                Section::New => ("Since you last looked".to_owned(), format!(", {}", worklog::ago(now - ui.log_seen))),
+                Section::Today => ("Today".to_owned(), String::new()),
+                Section::Yesterday => ("Yesterday".to_owned(), String::new()),
+                Section::Day(day) => (day.clone(), String::new()),
+            };
+            let first = under.is_none();
+            list = list.child(row().w_full().pt(if first { 4.0 } else { 22.0 }).pb(2.0).items_end().child(text(title).font(theme::HEADING).color(ink())).child(text(aside).font(theme::HEADING).color(dim())));
+            under = Some(section);
+        } else {
+            list = list.child(el().w_full().h(1.0).fill(tint.alpha(0.12)));
+        }
+        list = list.child(work_card(ui, s, thread, pet_name, tint));
+    }
+    if under.is_none() {
+        let nothing = if log.is_empty() {
+            "No work logged yet. When the agent and its workers finish a piece of work, it is summed up here in a sentence: what came of it, who worked on it, and, when you open it, the turns that went into it."
+        } else {
+            "No work of that kind yet."
+        };
+        list = list.child(text(nothing).font(theme::BODY).color(dim()).wrap());
+    }
+    col().w_full().grow(1.0).min_h(0.0).gap(8.0).child(chips).child(col().key("worklog").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
 
 /// Delegated worker agents: what each was asked, what it is doing, its approvals, and its
@@ -1815,16 +2065,19 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let agents = ui.hub.agent_snapshots();
     let active_agents = agents.iter().filter(|a| !a.finished).count();
     let waiting_gates = agents.iter().filter(|a| !a.finished && a.gate.is_some()).count();
+    // Work that ended since the log was last looked at is counted on its tab, until it is opened.
+    let unseen_work = if ui.tab == Tab::Log { 0 } else { worklog::unseen(&s.journal, s.settings.worklog_seen_at) };
     let tabs = row()
         .w_full()
         .gap(6.0)
         .flex_wrap()
-        .child(tab_button(ui, Tab::Link, "Chat", tint))
-        .child(tab_button(ui, Tab::Journal, "Journal", tint))
-        .child(tab_button(ui, Tab::Agents, "Agents", if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint }))
-        .child(tab_button(ui, Tab::Sessions, "Sessions", tint))
-        .child(tab_button(ui, Tab::Skills, "Skills", tint))
-        .child(tab_button(ui, Tab::Setup, "Setup", tint));
+        .child(tab_button(ui, Tab::Link, "Chat", 0, tint))
+        .child(tab_button(ui, Tab::Log, "Log", unseen_work, tint))
+        .child(tab_button(ui, Tab::Journal, "Journal", 0, tint))
+        .child(tab_button(ui, Tab::Agents, "Agents", 0, if waiting_gates > 0 { theme::c(theme::AMBER) } else { tint }))
+        .child(tab_button(ui, Tab::Sessions, "Sessions", 0, tint))
+        .child(tab_button(ui, Tab::Skills, "Skills", 0, tint))
+        .child(tab_button(ui, Tab::Setup, "Setup", 0, tint));
     let body = match ui.tab {
         Tab::Link => {
             let mut link = col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(transcript(ui, &s, tint));
@@ -1844,6 +2097,7 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             }
             link.children(gate_cards(ui, &s, totem.name, usize::MAX)).child(composer(ui, &s, tint))
         }
+        Tab::Log => log_tab(ui, &s, totem.name, tint, now),
         Tab::Journal => journal_tab(ui, &s, tint),
         Tab::Agents => agents_tab(ui, &s, tint),
         Tab::Sessions => sessions_tab(ui, &s, tint),
@@ -1851,7 +2105,7 @@ pub fn console(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Tab::Setup => setup_tab(ui, &s, tint),
     };
     let main = panel(tint).grow(1.0).min_w(0.0).h_full().child(
-        // The six tabs have a row to themselves: beside the name they pushed the status, and the last of them, off the edge.
+        // The seven tabs have a row to themselves: beside the name they pushed the status, and the last of them, off the edge.
         col().w_full().h_full().min_h(0.0).padding(18.0).gap(12.0).child(header("Workmate", &s.status(now), tint, el())).child(tabs).child(rule(tint)).child(body),
     );
     row()
@@ -1935,6 +2189,126 @@ pub fn demo_work(ui: &mut Ui) {
     drop(s);
     ui.expanded.extend(work);
     ui.input = TextEdit::new("to");
+}
+
+/// A day and a half of finished work for the Log tab: five pieces of work, two of them made of
+/// several turns and workers, some new since the last look, and the newest opened.
+pub fn demo_worklog(ui: &mut Ui) {
+    use workmate_core::worklog::Work;
+    demo(ui);
+    const MIN: i64 = 60_000;
+    let now = now_ms();
+    let step = |what: &str, failed: Option<&str>| Step { what: what.into(), failed: failed.map(str::to_owned) };
+    let mut s = ui.hub.session();
+    // The log was last looked at three hours ago.
+    s.settings.worklog_seen_at = now - 3 * 60 * MIN;
+    let s = s;
+    let here = s.session_id.clone();
+    let log = |ago_min: i64, sentence: Option<&str>, work: Work| {
+        let entry = work.record(&s.journal, now - ago_min * MIN).expect("in-memory journal");
+        if let Some(sentence) = sentence {
+            worklog::summarise(&s.journal, &entry.id, sentence, now - ago_min * MIN);
+        }
+        entry.id
+    };
+    // Yesterday: one request that a worker did most of.
+    let invoices = log(31 * 60, Some("Compared three invoicing tools on price, bank feeds and multi-currency, and wrote the comparison to invoices.md."), Work {
+        who: "Researcher".into(),
+        worker: true,
+        request: "Compare the three invoicing tools Tariro shortlisted and write up which fits a two-person shop".into(),
+        took_ms: 6 * MIN + 12_000,
+        steps: vec![step("read: ~/notes/shortlist.md", None), step("bash: curl -s https://example.com/pricing", None), step("write: ~/notes/invoices.md", None)],
+        reply: "The comparison is in ~/notes/invoices.md. The second tool is the cheapest that has bank feeds; none of the three does multi-currency on its lowest plan.".into(),
+        session: "demo-researcher".into(),
+        conversation: "demo-yesterday".into(),
+        ..Default::default()
+    });
+    log(31 * 60 - 4, Some("Added a todo to try the second invoicing tool, with a link to the comparison."), Work {
+        request: "which invoicing tool should we use? get someone to compare the three on Tariro's shortlist".into(),
+        took_ms: 9 * MIN,
+        steps: vec![step("workmate delegate task", None), step("workmate journal add", None)],
+        reply: "The second one: it is the cheapest with bank feeds. The comparison is in ~/notes/invoices.md and I added a todo to try it.".into(),
+        session: "demo-yesterday".into(),
+        ..Default::default()
+    });
+    worklog::sum_up(&s.journal, &invoices, 2, "Compared the three invoicing tools on Tariro's shortlist and picked the second, the cheapest with bank feeds; the comparison is in invoices.md.", now);
+    log(28 * 60, Some("Renamed 38 screenshots on the Desktop by date and moved them into Pictures/Screenshots."), Work {
+        request: "sort out the screenshots on my desktop".into(),
+        took_ms: 48_000,
+        steps: vec![step("ls: ~/Desktop", None), step("bash: mkdir -p ~/Pictures/Screenshots", None), step("bash: mv ~/Desktop/Screenshot*.png ~/Pictures/Screenshots/", None)],
+        reply: "Done: 38 screenshots are now in Pictures/Screenshots, named by the date they were taken.".into(),
+        session: "demo-screenshots".into(),
+        ..Default::default()
+    });
+    // Earlier today.
+    log(5 * 60 + 2, Some("Wrote the launch checklist from this morning's notes to launch-checklist.md."), Work {
+        request: "turn this morning's notes into a launch checklist for Tariro".into(),
+        took_ms: 2 * MIN + 4_000,
+        steps: vec![step("workmate journal search", None), step("write: ~/notes/launch-checklist.md", None)],
+        reply: "The checklist is in ~/notes/launch-checklist.md: eleven items, three of them yours.".into(),
+        session: "demo-morning".into(),
+        ..Default::default()
+    });
+    // Since the last look: the shop project tidied over two requests...
+    let shop = log(102, Some("Found three projects with a dist folder; the largest is shop at 412 MB."), Work {
+        request: "which of my projects have a dist folder, and how big are they?".into(),
+        took_ms: 9_000,
+        steps: vec![step("bash: find ~/code -maxdepth 2 -name dist", None), step("bash: du -sh ~/code/shop/dist ~/code/blog/dist ~/code/api/dist", None)],
+        reply: "Three: shop (412 MB), blog (38 MB) and api (6 MB).".into(),
+        session: "demo-shop".into(),
+        ..Default::default()
+    });
+    log(96, Some("Removed the old dist folder from the shop project; one lock file in .cache would not delete."), Work {
+        request: "tidy the old build folders in my shop project".into(),
+        took_ms: 65_000,
+        steps: vec![
+            step("ls: ~/code/shop", None),
+            step("bash: du -sh ~/code/shop/dist ~/code/shop/.cache", None),
+            step("bash: rm -rf ~/code/shop/.cache", Some("rm: ~/code/shop/.cache/lock: Permission denied")),
+            step("bash: rm -rf ~/code/shop/dist", None),
+        ],
+        reply: "The dist folder is gone and 412 MB is free. One lock file in .cache would not delete; to finish it by hand, remove ~/code/shop/.cache with sudo.".into(),
+        session: "demo-shop".into(),
+        ..Default::default()
+    });
+    worklog::sum_up(&s.journal, &shop, 2, "Cleared the old build folder out of the shop project, freeing 412 MB; one lock file in .cache is still there.", now);
+    // ...and the auth pull request, by the pet and two workers.
+    let auth = log(68, Some("Reviewed the auth pull request and found two things to fix before merging: the session token is logged, and the expiry check is off by one."), Work {
+        who: "Reviewer".into(),
+        worker: true,
+        request: "Review the auth pull request and list anything that must change before it merges".into(),
+        took_ms: 3 * MIN + 40_000,
+        steps: vec![step("bash: git diff main...auth-refresh", None), step("read: src/auth/session.rs", None), step("read: src/auth/expiry.rs", None), step("grep: token", None)],
+        reply: "Two things must change:\n- `session.rs` writes the session token to the log on every refresh.\n- `expiry.rs` treats a token as valid for one second after it expires.\n\nThe rest reads well and the tests cover the refresh path.".into(),
+        session: "demo-reviewer".into(),
+        conversation: here.clone(),
+        ..Default::default()
+    });
+    log(66, None, Work {
+        who: "Tester".into(),
+        worker: true,
+        request: "Run the checkout tests against the auth-refresh branch".into(),
+        outcome: Outcome::Failed,
+        error: "429: the model provider is rate limiting requests.".into(),
+        took_ms: 71_000,
+        steps: vec![step("bash: git status", None), step("bash: npm test -- checkout", None)],
+        session: "demo-tester".into(),
+        conversation: here.clone(),
+        ..Default::default()
+    });
+    log(41, Some("Stopped the session token being logged and fixed the expiry check, with a test for each."), Work {
+        request: "fix the two things the review found".into(),
+        took_ms: 4 * MIN + 10_000,
+        steps: vec![step("edit: src/auth/session.rs", None), step("edit: src/auth/expiry.rs", None), step("write: tests/auth_expiry.rs", None), step("bash: cargo test auth", None)],
+        reply: "Both are fixed and the auth tests pass. The checkout tests have still not run: the tester was rate limited.".into(),
+        session: here.clone(),
+        ..Default::default()
+    });
+    worklog::sum_up(&s.journal, &auth, 3, "Reviewed the auth pull request and fixed the two problems the review found; the checkout tests have not run, because the tester was rate limited.", now);
+    drop(s);
+    ui.tab = Tab::Log;
+    ui.log_seen = now - 3 * 60 * MIN;
+    ui.open_threads.insert(auth);
 }
 
 /// A first launch: nothing said yet, and no agent set up.
