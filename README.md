@@ -51,7 +51,13 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   and `jobs stop <id>` cancels one. As many jobs run at once as workers may
   (the worker limit); the rest wait in the queue. Archiving a space stops its jobs. Queued jobs survive a restart; running ones are marked
   interrupted with a clean error. Jobs appear in Console → Agents like workers, with their own
-  approvals.
+  approvals. Shared resources are leased rather than raced: every computer-use call takes the
+  `screen` lease in the journal, waits up to 20 seconds for the current holder (or until the call
+  is cancelled), and otherwise tells the agent which space has the screen so it can do other work
+  first. The lease lasts 15 seconds and is renewed by a heartbeat while the call runs, so a long
+  operating loop keeps it and an agent that dies frees the screen within seconds; after a call
+  the same agent keeps it for a 10-second grace period, so its next step is not interleaved with
+  another agent's.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.

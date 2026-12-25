@@ -492,7 +492,7 @@ fn mcp_servers(workmate_exe: &Path, data_dir: &Path, computer_use: bool, decisio
         }
     });
     if computer_use {
-        let mut env = json!({});
+        let mut env = json!({ "WORKMATE_HOME": data_dir.to_string_lossy() });
         // The driver reads native Wayland windows only when asked to; without this it sees just
         // the X11 apps running under XWayland.
         if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.eq_ignore_ascii_case("wayland")) {
