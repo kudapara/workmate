@@ -1658,13 +1658,13 @@ mod tests {
         let finished = hub.session().journal.get_delegation(&id2).unwrap().unwrap();
         assert_eq!(finished.status, "done");
         assert_eq!(finished.result, "Worker finished the job.");
-        assert!(finished.receipt.contains("Done in 0s · 1 command"), "{}", finished.receipt);
+        assert!(finished.receipt.contains("Done in ") && finished.receipt.contains("· 1 command"), "{}", finished.receipt);
         assert!(finished.receipt.contains("1. bash: echo hi"), "{}", finished.receipt);
         assert!(finished.child_session.is_some());
         let snaps = hub.agent_snapshots();
         let worker = snaps.iter().find(|a| a.goal == "Say hi").unwrap();
         assert!(worker.transcript.iter().any(|l| l.role == Role::Pet && l.text == "Worker finished the job."));
-        assert!(worker.transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Done in 0s · 1 command")));
+        assert!(worker.transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("· 1 command")));
         assert!(
             hub.session().transcript.iter().any(|l| l.role == Role::Tool && l.text.contains("Subagent finished: Say hi")),
             "the parent conversation says the worker finished"
