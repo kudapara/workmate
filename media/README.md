@@ -16,6 +16,7 @@ editor window behind them are drawn placeholders. All names and data shown are m
 | `animations/` | Looping transparent GIFs: `{pet}-walk.gif`, `{pet}-stand.gif`, `{pet}-sleep.gif`. |
 | `screenshots/console-*.png` | The console window: chat (`link`), journal, an approval prompt (`gate`), and the bare panel (`sheet`). |
 | `screenshots/desktop-*.png` | The pet on a desktop: idle, quest bar open, asking for approval, auto-approve on, and the three meeting moments below. 2560x1600. |
+| `screenshots/app-*.png` | The interface as it is now (25 December 2026), used in the project README: `app-chat`, `app-approval`, `app-journal` and `app-setup` are the console (1800x1440); `app-quest-bar` and `app-meeting-notes` are the quest bar above the pet, cropped. |
 | `screenshots/closeup-*.png` | Tight crops of the same, for feature sections. |
 | `screenshots/*-meeting-offer.png` | **New.** A meeting on the calendar is starting; the pet's card offers "Join and take notes", "Take notes" or "Not this one". `desktop-` and `closeup-`. |
 | `screenshots/*-meeting-live.png` | **New.** Twelve minutes into a meeting: the pet says it is listening, and its tag reads "MEETING 12:04 · 37 LINES". `desktop-` and `closeup-`. |
