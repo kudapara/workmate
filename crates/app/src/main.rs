@@ -165,6 +165,7 @@ fn main() -> std::process::ExitCode {
                 ui::demo(ui);
                 ui.tab = Tab::Journal;
             }),
+            ("worklog", ui::demo_worklog),
             ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Sessions; }),
             ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Agents; }),
             ("setup", |ui| ui.tab = Tab::Setup),
@@ -244,7 +245,7 @@ fn main() -> std::process::ExitCode {
         .keep_running()
         .window_options(rune::WindowOptions::default().resizable(true).min_size(ui::CONSOLE_MIN_SIZE))
         // While the console is in front, the end of a piece of work needs no notification.
-        .on_focus(|ui: &mut Ui, focused: bool, _: &mut Tx| ui.hub.console_is_focused(focused))
+        .on_focus(|ui: &mut Ui, focused: bool, _: &mut Tx| ui::console_focus(ui, focused))
         .on_quit(on_quit);
     if !headless {
         app = app.windowless().accessory().global_shortcut_named(&hotkey, "workmate.quest-bar", "Open the Workmate quest bar", on_hotkey);

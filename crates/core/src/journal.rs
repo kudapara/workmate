@@ -26,10 +26,13 @@ pub enum Kind {
     Reply,
     /// A tool the agent ran on the machine; `meta` holds the tool name and verdict.
     Action,
+    /// A piece of work an agent finished: a turn that used tools, or a delegated worker's task.
+    /// `body` is one line on what was done; `meta` holds the rest (see [`crate::worklog`]).
+    Work,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Kind::Note, Kind::Sticky, Kind::Todo, Kind::Focus, Kind::Ask, Kind::Reply, Kind::Action];
+    pub const ALL: [Kind; 8] = [Kind::Note, Kind::Sticky, Kind::Todo, Kind::Focus, Kind::Ask, Kind::Reply, Kind::Action, Kind::Work];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Ask => "ask",
             Kind::Reply => "reply",
             Kind::Action => "action",
+            Kind::Work => "work",
         }
     }
 
@@ -330,6 +334,25 @@ impl Journal {
             "UPDATE entries SET done = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL",
             params![id, done as i64, now_ms],
         )? > 0)
+    }
+
+    /// Replaces an entry's words and details, keeping its place in the timeline. Returns whether
+    /// it existed.
+    pub fn rewrite(&self, id: &str, body: &str, meta: serde_json::Value, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE entries SET body = ?2, meta = ?3, updated_at = ?4 WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, body.trim(), meta.to_string(), now_ms],
+        )? > 0)
+    }
+
+    /// How many entries of one kind were created after `after_ms`.
+    pub fn count_since(&self, kind: Kind, after_ms: i64) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE deleted_at IS NULL AND kind = ?1 AND created_at > ?2",
+            params![kind.as_str(), after_ms],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
     }
 
     /// Soft-deletes an entry. Returns whether it existed.
@@ -692,7 +715,7 @@ pub fn digest(entries: &[Entry]) -> String {
     if count(Kind::Focus) > 0 {
         parts.push(format!("{} focus session(s), {} min", count(Kind::Focus), focus_minutes));
     }
-    for (kind, label) in [(Kind::Note, "note(s)"), (Kind::Todo, "todo(s)"), (Kind::Sticky, "sticky(ies)"), (Kind::Ask, "question(s)"), (Kind::Action, "agent action(s)")] {
+    for (kind, label) in [(Kind::Note, "note(s)"), (Kind::Todo, "todo(s)"), (Kind::Sticky, "sticky(ies)"), (Kind::Ask, "question(s)"), (Kind::Action, "agent action(s)"), (Kind::Work, "piece(s) of work")] {
         if count(kind) > 0 {
             parts.push(format!("{} {label}", count(kind)));
         }

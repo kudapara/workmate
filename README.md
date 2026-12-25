@@ -32,6 +32,9 @@ The wallpaper and editor window in the picture above are drawn placeholders.
     <td><img src="media/screenshots/app-meeting-notes.png" alt="The quest bar above the eland showing meeting notes: a summary, decisions, action items and an open question."><br><b>Meeting notes.</b> A summary, decisions and action items when a call ends.</td>
   </tr>
   <tr>
+    <td colspan="2"><img src="media/screenshots/app-worklog.png" alt="The Log tab. Under the heading Since you last looked, about 3 hours ago, an entry by the pet and two workers reads: Reviewed the auth pull request and fixed the two problems the review found; the checkout tests have not run, because the tester was rate limited. It is opened to show the three turns that went into it, one of them failed in red, and the files changed. A second entry sums up two requests about a shop project."><br><b>The work log.</b> A summary of the journal: one entry for each piece of work, whatever number of requests and workers it took, with what is new since you last looked at the top.</td>
+  </tr>
+  <tr>
     <td><img src="media/screenshots/app-journal.png" alt="The Journal tab with a search box, filter chips, and a day's notes, todos with tick boxes, a sticky and a question with its reply."><br><b>Journal.</b> Notes, todos, stickies, focus sessions and agent actions, searchable.</td>
     <td><img src="media/screenshots/app-setup.png" alt="The Setup tab, starting with three numbered steps: choose a provider, add a key, pick a model."><br><b>Setup.</b> Bring your own AI key: provider, key and model in three steps.</td>
   </tr>
@@ -47,7 +50,7 @@ The wallpaper and editor window in the picture above are drawn placeholders.
   anywhere; it stays at the level you put it down at and remembers the spot. Press it to open
   the quest bar. Walking can be turned off in Setup.
 - **Quests without AI.** `pomodoro 25 on the auth bug`, `break 5`, `stop`, `note: ...`,
-  `todo: ...`, `done ...`, `sticky: ...`, `find ...`, `today`, `yesterday`, `todos`, `help`.
+  `todo: ...`, `done ...`, `sticky: ...`, `find ...`, `today`, `yesterday`, `todos`, `worklog`, `help`.
   These need no key and no network.
 - **The journal.** Every note, todo, sticky, focus session, question, answer and agent action is one
   timestamped entry in a local SQLite file with full-text search.
@@ -85,6 +88,21 @@ The wallpaper and editor window in the picture above are drawn placeholders.
   `Esc`); "More" holds the answers that widen what runs unasked: always allowing that command,
   and not asking again this session. Typing a reply instead declines what is waiting and tells
   the agent what to do instead.
+- **The work log.** The journal keeps every entry; Console → Log is the summary of it. One
+  entry is one piece of work, whatever number of requests, workers and commands it took: the
+  turns of a conversation that followed each other within half an hour, with the workers they
+  started, summed up in one sentence on what came of them ("Reviewed the auth pull request and
+  fixed the two problems the review found; the checkout tests have not run"). It shows who
+  worked on it, from when to when, and whether it changed something, only looked, or ended in a
+  problem (worked out from the steps themselves, not by a model). Press an entry for what went
+  into it: each turn and worker's task with its own line, the files changed, and a button that
+  opens the conversation; press a turn for its steps and the reply. The sentence is written by
+  the summary model once the work has been quiet for ten minutes; until then, and with
+  summaries off, an entry reads as its first request and how many followed. What ended since
+  you last opened the tab is under "Since you last looked", and counted on the tab until you
+  do. `worklog` lists the latest in the quest bar. Underneath, each turn that used tools and
+  each worker's task is a journal entry of kind `work`, so `find` and the agent's journal tools
+  reach them, and the log outlasts a restart, which the Agents tab does not.
 - **Seeing the work.** A turn's tool calls fold into one line (a sentence and counts). Press it
   to see every command, file and click behind it, with the ones that failed marked; the steps
   are saved with the conversation.
@@ -330,6 +348,7 @@ folder as Pi's `docs/models.md` describes, then set `provider` and `model` in `s
 ```
 crates/core   Everything that is not pixels. No UI dependency; builds and tests anywhere.
   journal     SQLite timeline with full-text search
+  worklog     The log above the journal: turns and workers' tasks grouped into pieces of work and summed up
   command     Rule-based quest parser
   pomodoro    Focus timer state machine
   roam        Where the pet is on the desktop: wandering, napping, being carried
@@ -380,6 +399,7 @@ cargo run -p workmate -- --list-scenes
 cargo run -p workmate -- --scene companion-gate --snap gate.png
 ```
 
+`worklog` shows the Log tab with a day and a half of work: five entries, two of them made of several turns and workers.
 `link-work` and `companion-work` show an opened work line, a queued request and the command
 suggestions; `link-first` and `companion-first` a first launch with no agent set up; `link-draft`
 an input of several lines.

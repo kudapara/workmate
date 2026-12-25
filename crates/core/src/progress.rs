@@ -139,7 +139,7 @@ fn tool_label(tool: &str) -> String {
     }
 }
 
-fn elapsed(ms: i64) -> String {
+pub(crate) fn elapsed(ms: i64) -> String {
     let secs = ms.max(0) / 1000;
     if secs < 60 {
         format!("{secs}s")

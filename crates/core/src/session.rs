@@ -17,6 +17,7 @@ use crate::pomodoro::{self, Pomodoro};
 use crate::progress::Progress;
 use crate::settings::Settings;
 use crate::skills;
+use crate::worklog::Outcome;
 use crate::spaces::{self, Space};
 
 /// Who a transcript line is from.
@@ -119,6 +120,11 @@ pub enum SummaryFor {
     Live(u64),
     /// A finished turn: put in front of this counts line in the transcript.
     Line(String),
+    /// A finished worker's entry in the work log, by its id: becomes the entry's headline.
+    Work(String),
+    /// A piece of work in the log, by its thread's id and how many entries it had when asked
+    /// about: becomes the sentence that sums the whole thread up.
+    Thread { id: String, covers: usize },
 }
 
 const MAX_LINES: usize = 200;
@@ -129,6 +135,8 @@ const HAPPY_FOR_MS: i64 = 6_000;
 const NOTIFY_AFTER_MS: i64 = 10_000;
 /// The most of a reply that goes in a notification.
 const NOTIFY_CHARS: usize = 160;
+/// How often the work log is checked for a piece of work to sum up.
+const THREADS_EVERY_MS: i64 = 60_000;
 
 pub struct Session {
     pub journal: Journal,
@@ -174,6 +182,13 @@ pub struct Session {
     progress_anchor: usize,
     /// What the user asked for in the current turn, for the summary model.
     progress_request: String,
+    /// Finished turns whose sentence has been asked for and not yet answered: the counts line
+    /// it will go in front of, and the work-log entry it will head.
+    work_awaiting: Vec<(String, String)>,
+    /// When the work log was last checked for a thread to sum up, and the threads already asked
+    /// about (by id and size), so one that cannot be summed up is not asked about for ever.
+    threads_checked_at: i64,
+    threads_asked: Vec<(String, usize)>,
     pub gates: VecDeque<PendingGate>,
     /// Requests typed while the agent was working, waiting their turn (see `queue_while_busy`).
     pub queue: VecDeque<String>,
@@ -219,6 +234,9 @@ impl Session {
             progress: Progress::new(),
             progress_anchor: 0,
             progress_request: String::new(),
+            work_awaiting: Vec::new(),
+            threads_checked_at: now_ms,
+            threads_asked: Vec::new(),
             gates: VecDeque::new(),
             queue: VecDeque::new(),
             turn_error: None,
@@ -922,6 +940,16 @@ impl Session {
                     effects.extend(self.set_yolo(on, now_ms));
                 }
             }
+            Command::Worklog => {
+                let mut log = crate::worklog::log(&self.journal, 120);
+                log.truncate(8);
+                self.say(Role::Pet, crate::worklog::digest(&log, "me", now_ms, self.settings.worklog_seen_at, self.utc_offset_secs), now_ms);
+                // Listing the work is looking at it.
+                if log.first().is_some_and(|newest| newest.ended() > self.settings.worklog_seen_at) {
+                    self.settings.worklog_seen_at = now_ms;
+                    effects.push(Effect::SaveSettings);
+                }
+            }
             Command::Sessions => {
                 let all = crate::sessions::summaries(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir());
                 if all.is_empty() {
@@ -1273,7 +1301,26 @@ impl Session {
                 let long = self.progress.has_steps() || self.progress.elapsed_ms(now_ms) >= NOTIFY_AFTER_MS;
                 let steps = self.progress.steps().to_vec();
                 let summary = self.progress.finish(now_ms, aborted);
+                let error = self.turn_error.take();
                 if let Some(text) = summary {
+                    // A turn that used tools is a piece of work, and goes in the work log. A
+                    // worker's own journal is thrown away, so the app logs its work when it ends.
+                    let logged = if self.parent_id.is_none() {
+                        let reply = self.transcript.iter().rev().take_while(|l| l.role != Role::User).find(|l| l.role == Role::Pet).map(|l| l.text.clone()).unwrap_or_default();
+                        let work = crate::worklog::Work {
+                            request: self.progress_request.trim().to_owned(),
+                            outcome: if aborted { Outcome::Stopped } else if error.is_some() { Outcome::Failed } else { Outcome::Done },
+                            error: error.clone().unwrap_or_default(),
+                            took_ms: self.progress.elapsed_ms(now_ms),
+                            steps: steps.clone(),
+                            reply,
+                            session: self.session_id.clone(),
+                            ..Default::default()
+                        };
+                        work.record_in(&self.journal, &self.write_space(), now_ms).ok()
+                    } else {
+                        None
+                    };
                     // The counts go in at once. A sentence from the summary model replaces them
                     // when it arrives, if it does: one call is its own summary, and "off" means off.
                     if let Some(model) = self.summary_model().filter(|_| self.progress.steps().len() >= 2) {
@@ -1283,10 +1330,11 @@ impl Session {
                             prompt: crate::progress::summary_prompt(&self.progress_request, self.progress.steps()),
                             target: SummaryFor::Line(text.clone()),
                         });
+                        // The same sentence heads the entry in the work log.
+                        self.work_awaiting.extend(logged.map(|entry| (text.clone(), entry.id)));
                     }
                     self.say_at(self.progress_anchor, Role::Tool, text, steps, now_ms);
                 }
-                let error = self.turn_error.take();
                 self.progress.reset();
                 self.progress_request.clear();
                 self.activity = Activity::Idle;
@@ -1439,7 +1487,7 @@ impl Session {
 
     /// The model that writes summaries, or `None` when they are off. The current space's own
     /// choice wins over the global one, as it does for the chat model.
-    fn summary_model(&self) -> Option<String> {
+    pub fn summary_model(&self) -> Option<String> {
         let resolved = self.resolved();
         let model = resolved.summary_model.trim();
         (!model.eq_ignore_ascii_case("off")).then(|| if model.is_empty() { resolved.model.trim().to_owned() } else { model.to_owned() })
@@ -1476,16 +1524,21 @@ impl Session {
     /// The summary model's answer, or `None` when it could not be asked. For a running turn the
     /// sentence is shown above the live counts; for a finished one it goes in front of its
     /// counts line. Returns whether anything on screen changed.
-    pub fn summary_answered(&mut self, target: &SummaryFor, reply: Option<&str>) -> bool {
+    pub fn summary_answered(&mut self, target: &SummaryFor, reply: Option<&str>, now_ms: i64) -> bool {
         let sentence = reply.and_then(crate::progress::clean_summary);
         match target {
             SummaryFor::Live(turn) => self.progress.answered(*turn, sentence),
             SummaryFor::Line(line) => {
+                // Answered or not, this turn is no longer waiting for its sentence.
+                let entry = self.work_awaiting.iter().position(|(awaited, _)| awaited == line).map(|at| self.work_awaiting.remove(at).1);
                 let Some(summary) = sentence else { return false };
-                let Some(found) = self.transcript.iter_mut().rev().find(|l| l.role == Role::Tool && l.text == *line) else { return false };
+                let logged = entry.is_some_and(|id| crate::worklog::summarise(&self.journal, &id, &summary, now_ms));
+                let Some(found) = self.transcript.iter_mut().rev().find(|l| l.role == Role::Tool && l.text == *line) else { return logged };
                 found.text = format!("{summary}\n{line}");
                 true
             }
+            SummaryFor::Work(id) => sentence.is_some_and(|summary| crate::worklog::summarise(&self.journal, id, &summary, now_ms)),
+            SummaryFor::Thread { id, covers } => sentence.is_some_and(|summary| crate::worklog::sum_up(&self.journal, id, *covers, &summary, now_ms)),
         }
     }
 
@@ -1532,6 +1585,22 @@ impl Session {
                     prompt: crate::progress::live_prompt(&self.progress_request, self.progress.steps()),
                     target: SummaryFor::Live(self.progress.turn()),
                 });
+            }
+        }
+        // A piece of work of several turns that has gone quiet is summed up in one sentence for
+        // the work log. Looked for once a minute, and never while the agent is busy.
+        if now_ms - self.threads_checked_at >= THREADS_EVERY_MS && !self.is_busy() && self.parent_id.is_none() {
+            self.threads_checked_at = now_ms;
+            if let Some(model) = self.summary_model() {
+                if let Some(thread) = crate::worklog::due(&self.journal, now_ms, &self.threads_asked) {
+                    self.threads_asked.push((thread.id.clone(), thread.items.len()));
+                    effects.push(Effect::Summarise {
+                        model,
+                        system: crate::worklog::THREAD_SYSTEM,
+                        prompt: thread.prompt(),
+                        target: SummaryFor::Thread { id: thread.id.clone(), covers: thread.items.len() },
+                    });
+                }
             }
         }
         match self.pomodoro.tick(now_ms) {
@@ -2129,11 +2198,11 @@ mod tests {
         assert!(prompt.contains("The person asked: fix the build") && prompt.contains("3. bash: cargo test --step 2"));
         assert!(s.transcript.iter().any(|l| l.text == *line));
         // The sentence goes in front of the counts; a second answer finds nothing left to change.
-        assert!(s.summary_answered(target, Some(" \"Ran the tests three times until they passed.\" ")));
+        assert!(s.summary_answered(target, Some(" \"Ran the tests three times until they passed.\" "), T0 + 900));
         assert!(s.transcript.iter().any(|l| l.role == Role::Tool && l.text == "Ran the tests three times until they passed.\nDone in 0s · 3 commands"));
-        assert!(!s.summary_answered(target, Some("Again.")));
-        assert!(!s.summary_answered(target, None));
-        assert!(!s.summary_answered(&SummaryFor::Line("Done in 9s · 1 command".into()), Some("For a line that never was.")));
+        assert!(!s.summary_answered(target, Some("Again."), T0 + 900));
+        assert!(!s.summary_answered(target, None, T0 + 900));
+        assert!(!s.summary_answered(&SummaryFor::Line("Done in 9s · 1 command".into()), Some("For a line that never was."), T0 + 900));
         // One step is its own summary.
         assert!(!turn(&mut s, 1).iter().any(|e| matches!(e, Effect::Summarise { .. })));
         // Its own model, by part of a saved name; then off.
@@ -2149,6 +2218,83 @@ mod tests {
         s.settings.decision_models = vec!["typesafe/jev-1.14".into()];
         assert_eq!(s.submit("summarizer typesafe/jev-1.14", T0), vec![]);
         assert_eq!(s.settings.summary_model, "");
+    }
+
+    #[test]
+    fn a_turn_that_used_tools_goes_in_the_work_log() {
+        use crate::worklog::{self, Nature, Outcome};
+        let mut s = session();
+        s.agent = AgentStatus::Ready;
+        s.settings.model = "deepseek/chat".into();
+        // An answer with no tool calls is conversation, not work.
+        s.submit("what is two plus two?", T0);
+        s.on_agent(PiEvent::MessageEnd { text: "Four.".into(), error: None }, T0 + 10);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 20);
+        assert!(worklog::recent(&s.journal, 10).is_empty());
+
+        let turn = |s: &mut Session, ask: &str, calls: &[(&str, Value)], at: i64, aborted: bool| -> Vec<Effect> {
+            s.submit(ask, at);
+            s.on_agent(PiEvent::AgentStart, at);
+            for (i, (tool, args)) in calls.iter().enumerate() {
+                s.on_agent(PiEvent::ToolStart { id: format!("t{i}"), tool: (*tool).into(), args: args.clone() }, at + 1_000);
+                s.on_agent(PiEvent::ToolEnd { id: format!("t{i}"), tool: (*tool).into(), is_error: false, output: String::new() }, at + 2_000);
+            }
+            s.on_agent(PiEvent::MessageEnd { text: "All done.".into(), error: None }, at + 3_000);
+            s.on_agent(PiEvent::Settled { aborted }, at + 4_000)
+        };
+        let effects = turn(&mut s, "tidy the shop project", &[("ls", json!({"path": "shop"})), ("bash", json!({"command": "rm -rf shop/dist"}))], T0 + 1_000, false);
+        let item = worklog::recent(&s.journal, 10).remove(0);
+        assert_eq!((item.headline.as_str(), item.at, item.work.took_ms), ("tidy the shop project", T0 + 5_000, 4_000));
+        assert_eq!((item.work.outcome, item.work.nature(), item.work.reply.as_str(), item.work.worker), (Outcome::Done, Nature::Changes, "All done.", false));
+        assert_eq!(item.work.steps.iter().map(|s| s.what.as_str()).collect::<Vec<_>>(), ["ls: shop", "bash: rm -rf shop/dist"]);
+        assert_eq!(item.work.session, s.session_id);
+        // The sentence written for the conversation heads the entry too.
+        let Some(Effect::Summarise { target, .. }) = effects.iter().find(|e| matches!(e, Effect::Summarise { .. })) else { panic!("{effects:?}") };
+        assert!(s.summary_answered(target, Some("Removed the old build folder."), T0 + 6_000));
+        let item = worklog::recent(&s.journal, 10).remove(0);
+        assert_eq!((item.headline.as_str(), item.work.summarised, item.work.request.as_str()), ("Removed the old build folder.", true, "tidy the shop project"));
+
+        // Looking only, then stopped by the user, then a model error: each is told apart.
+        turn(&mut s, "how big is it?", &[("bash", json!({"command": "du -sh shop"}))], T0 + 10_000, false);
+        turn(&mut s, "rebuild it", &[("bash", json!({"command": "make"}))], T0 + 20_000, true);
+        s.submit("deploy it", T0 + 30_000);
+        s.on_agent(PiEvent::ToolStart { id: "t".into(), tool: "bash".into(), args: json!({"command": "make deploy"}) }, T0 + 31_000);
+        s.on_agent(PiEvent::ToolEnd { id: "t".into(), tool: "bash".into(), is_error: false, output: String::new() }, T0 + 32_000);
+        s.on_agent(PiEvent::MessageEnd { text: String::new(), error: Some("429 rate limited".into()) }, T0 + 33_000);
+        s.on_agent(PiEvent::Settled { aborted: false }, T0 + 34_000);
+        let items = worklog::recent(&s.journal, 10);
+        assert_eq!(items.iter().map(|i| i.work.nature()).collect::<Vec<_>>(), [Nature::Problems, Nature::Problems, Nature::Lookups, Nature::Changes]);
+        assert_eq!((items[0].work.outcome, items[0].work.error.as_str()), (Outcome::Failed, "429 rate limited"));
+        assert_eq!(items[1].work.outcome, Outcome::Stopped);
+
+        // `worklog` lists it in the quest bar, and listing it is looking at it.
+        assert_eq!(s.settings.worklog_seen_at, 0);
+        assert_eq!(s.submit("worklog", T0 + 40_000), vec![Effect::SaveSettings]);
+        // The four turns came one after another in one conversation: one piece of work, which
+        // ended with the failure.
+        assert_eq!(last(&s), "Work log: 1 new since you last looked.\n09:00 Removed the old build folder, and 3 more pieces of work after it (failed)");
+        assert_eq!(s.settings.worklog_seen_at, T0 + 40_000);
+        assert_eq!(s.submit("work log", T0 + 41_000), vec![]);
+        assert!(last(&s).starts_with("Work log: nothing new since you last looked."));
+        // Once that work has been quiet for a while, the model is asked to sum the whole of it
+        // up, once; its sentence then heads the entry.
+        assert!(s.tick(T0 + 41_000).0.is_empty(), "not straight away");
+        let effects = s.tick(T0 + 34_000 + worklog::QUIET_MS).0;
+        let [Effect::Summarise { system, prompt, target, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        assert!(*system == worklog::THREAD_SYSTEM && prompt.contains("1. The assistant was asked: tidy the shop project\n   What came of it: Removed the old build folder.") && prompt.contains("4. The assistant was asked: deploy it\n   It FAILED: 429 rate limited"), "{prompt}");
+        assert!(s.tick(T0 + 34_000 + worklog::QUIET_MS + 120_000).0.is_empty(), "asked once");
+        assert!(s.summary_answered(target, Some("Tidied and measured the shop project; the rebuild was stopped and the deploy failed on a rate limit."), T0 + 900_000));
+        assert_eq!(worklog::log(&s.journal, 60)[0].headline(), "Tidied and measured the shop project; the rebuild was stopped and the deploy failed on a rate limit.");
+
+        // A worker's own session logs nothing: the app records its work when it ends.
+        let mut worker = session();
+        worker.agent = AgentStatus::Ready;
+        worker.parent_id = Some("parent".into());
+        worker.begin_delegation("Goal: review".into(), T0);
+        worker.on_agent(PiEvent::ToolStart { id: "t".into(), tool: "read".into(), args: json!({"path": "a.rs"}) }, T0 + 1);
+        worker.on_agent(PiEvent::ToolEnd { id: "t".into(), tool: "read".into(), is_error: false, output: String::new() }, T0 + 2);
+        worker.on_agent(PiEvent::Settled { aborted: false }, T0 + 3);
+        assert!(worklog::recent(&worker.journal, 10).is_empty());
     }
 
     #[test]
@@ -2171,12 +2317,12 @@ mod tests {
         assert!(matches!(target, SummaryFor::Live(_)));
         assert!(!s.tick(T0 + LIVE_EVERY_MS + 1_000).0.iter().any(|e| matches!(e, Effect::Summarise { .. })), "one question at a time");
         // The sentence shows while the turn runs, and goes when it ends.
-        assert!(s.summary_answered(target, Some("Preparing the export.")));
+        assert!(s.summary_answered(target, Some("Preparing the export."), T0 + 900));
         assert_eq!(s.progress.live_note(), Some("Preparing the export."));
         s.on_agent(PiEvent::MessageEnd { text: "Exported.".into(), error: None }, T0 + 30_000);
         s.on_agent(PiEvent::Settled { aborted: false }, T0 + 30_100);
         assert_eq!(s.progress.live_note(), None);
-        assert!(!s.summary_answered(target, Some("Late.")), "a late answer does not touch the next turn");
+        assert!(!s.summary_answered(target, Some("Late."), T0 + 900), "a late answer does not touch the next turn");
         // Off means no questions at all.
         s.settings.summary_model = "off".into();
         s.submit("again", T0 + 40_000);

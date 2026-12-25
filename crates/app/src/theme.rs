@@ -57,6 +57,9 @@ pub const READOUT: TextStyle = mono(11.0, 500.0).tracking(0.6);
 pub const BODY: TextStyle = TextStyle::new(13.0, 400.0);
 /// Headings inside a reply.
 pub const STRONG: TextStyle = TextStyle::new(13.0, 650.0);
+/// The sentence that heads an entry of the work log, and the headings between its days.
+pub const HEADLINE: TextStyle = TextStyle::new(14.0, 500.0);
+pub const HEADING: TextStyle = TextStyle::new(16.0, 650.0);
 pub const CODE: TextStyle = mono(12.0, 400.0);
 pub const CLOCK: TextStyle = mono(22.0, 500.0).tracking(1.0);
 pub const TITLE: TextStyle = mono(13.0, 600.0).tracking(2.4);

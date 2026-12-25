@@ -8,6 +8,7 @@
 //! - [`approval`]: the policy deciding which agent tool calls run, ask first, or never run.
 //! - [`pi`]: the client for the Pi agent sidecar (`pi --mode rpc`, JSON lines over stdio).
 //! - [`mcp`]: a small MCP server exposing the journal to the agent.
+//! - [`worklog`]: one entry for each piece of work an agent finished, kept in the journal.
 //! - [`meeting`]: listening to a call: noticing it, cutting it into utterances, the transcript.
 //! - [`spaces`]: project-scoped slices of Workmate that inherit from the global settings.
 //! - [`settings`] and [`paths`]: where things live on each platform.
@@ -30,6 +31,7 @@ pub mod settings;
 pub mod skills;
 pub mod spaces;
 pub mod voice;
+pub mod worklog;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {

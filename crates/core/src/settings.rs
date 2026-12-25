@@ -68,6 +68,9 @@ pub struct Settings {
     pub queue_while_busy: bool,
     /// The quest bar's width and its conversation's height, as last dragged.
     pub panel_size: Option<[f32; 2]>,
+    /// When the work log was last looked at, in milliseconds since the epoch: what ended after
+    /// this is shown as new.
+    pub worklog_seen_at: i64,
     /// Spaces open on this machine, oldest first. The last one is the current space: journal
     /// writes go there, and reads cover every open space. Empty is the main hub (all spaces).
     /// Machine-local, so it is not synced with the spaces themselves.
@@ -105,6 +108,7 @@ impl Default for Settings {
             child_model: String::new(),
             queue_while_busy: false,
             panel_size: None,
+            worklog_seen_at: 0,
             active_spaces: Vec::new(),
         }
     }
