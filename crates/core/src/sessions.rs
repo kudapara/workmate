@@ -38,6 +38,10 @@ pub struct StoredSession {
     /// The space the conversation was started in; `None` is the main hub.
     #[serde(default)]
     pub space_id: Option<String>,
+    /// The device whose agent runs this conversation. `None` until the conversation has been
+    /// shared, which means it was made here.
+    #[serde(default)]
+    pub home: Option<String>,
     #[serde(default)]
     pub lines: Vec<Line>,
 }
@@ -109,9 +113,9 @@ pub fn save(journal: &Journal, stored: &StoredSession) -> Result<(), String> {
     let failed = |e: rusqlite::Error| format!("could not save session: {e}");
     let tx = conn.unchecked_transaction().map_err(failed)?;
     tx.execute(
-        "INSERT INTO conversations (id, title, created_at, updated_at, pi_session, parent_id, role, space_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO conversations (id, title, created_at, updated_at, pi_session, parent_id, role, space_id, home) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET title = ?2, created_at = ?3, updated_at = ?4, pi_session = ?5, parent_id = ?6, role = ?7, space_id = ?8",
-        rusqlite::params![stored.id, stored.title, stored.created_at, stored.updated_at, stored.pi_session, stored.parent_id, stored.role, stored.space_id],
+        rusqlite::params![stored.id, stored.title, stored.created_at, stored.updated_at, stored.pi_session, stored.parent_id, stored.role, stored.space_id, stored.home],
     )
     .map_err(failed)?;
 
@@ -168,11 +172,12 @@ fn head(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
         parent_id: row.get(5)?,
         role: row.get(6)?,
         space_id: row.get(7)?,
+        home: row.get(8)?,
         lines: Vec::new(),
     })
 }
 
-const HEAD: &str = "id, title, created_at, updated_at, pi_session, parent_id, role, space_id";
+const HEAD: &str = "id, title, created_at, updated_at, pi_session, parent_id, role, space_id, home";
 
 /// Loads one saved session by id, with its most recent lines.
 pub fn load(journal: &Journal, id: &str) -> Option<StoredSession> {
@@ -196,7 +201,7 @@ pub fn list(journal: &Journal) -> Vec<(StoredSession, usize)> {
         "SELECT {HEAD}, (SELECT COUNT(*) FROM conversation_lines l WHERE l.conversation_id = c.id) FROM conversations c ORDER BY updated_at DESC, created_at DESC, id DESC"
     );
     let Ok(mut read) = journal.conn().prepare(&sql) else { return Vec::new() };
-    let Ok(rows) = read.query_map([], |r| Ok((head(r)?, r.get::<_, i64>(8)? as usize))) else { return Vec::new() };
+    let Ok(rows) = read.query_map([], |r| Ok((head(r)?, r.get::<_, i64>(9)? as usize))) else { return Vec::new() };
     rows.filter_map(Result::ok).collect()
 }
 
@@ -409,6 +414,7 @@ pub fn read_pi_session(path: &Path) -> Result<(PiSessionInfo, StoredSession), St
         parent_id: None,
         role: String::new(),
         space_id: None,
+        home: None,
         lines,
     };
     Ok((pi, stored))
@@ -540,7 +546,7 @@ mod tests {
     }
 
     fn talk(id: &str, at: i64, lines: Vec<Line>) -> StoredSession {
-        StoredSession { id: id.into(), title: String::new(), created_at: at, updated_at: at, pi_session: None, parent_id: None, role: String::new(), space_id: None, lines }
+        StoredSession { id: id.into(), title: String::new(), created_at: at, updated_at: at, pi_session: None, parent_id: None, role: String::new(), space_id: None, home: None, lines }
     }
 
     fn texts(journal: &Journal, id: &str) -> Vec<String> {
@@ -580,21 +586,22 @@ mod tests {
         let journal = Journal::in_memory().unwrap();
         let mut c = talk("c1", 1_000, vec![Line::new(Role::User, "tidy the repo", 1_000), Line::new(Role::Pet, "Done.", 1_300)]);
         save(&journal, &c).unwrap();
-        let writes = |j: &Journal| j.conn().query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0)).unwrap();
+        // The store notes every line written, for sending to other devices: count those.
+        let written = |j: &Journal, save: &dyn Fn()| {
+            j.conn().execute("DELETE FROM sync_outbox", []).unwrap();
+            save();
+            j.conn().query_row("SELECT COUNT(*) FROM sync_outbox WHERE kind = 'conversation_lines'", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
 
-        // Saving again with nothing new touches no line: only the conversation's own row.
-        let before = writes(&journal);
-        save(&journal, &c).unwrap();
-        assert_eq!(writes(&journal) - before, 1);
+        // Saving again with nothing new writes no line.
+        assert_eq!(written(&journal, &|| save(&journal, &c).unwrap()), 0);
 
         // A line put between two others (the sentence summing up the work goes before the
         // reply), a line whose text changed, and a line added at the end: three lines written.
         c.lines.insert(1, Line::new(Role::Tool, "Done in 4s · 2 commands", 1_400));
         c.lines[2].text = "Done. Two files changed.".into();
         c.lines.push(Line::new(Role::User, "thanks", 1_500));
-        let before = writes(&journal);
-        save(&journal, &c).unwrap();
-        assert_eq!(writes(&journal) - before, 4);
+        assert_eq!(written(&journal, &|| save(&journal, &c).unwrap()), 3);
         assert_eq!(texts(&journal, "c1"), ["tidy the repo", "Done in 4s · 2 commands", "Done. Two files changed.", "thanks"]);
         assert_eq!(load(&journal, "c1").unwrap().lines, c.lines);
 

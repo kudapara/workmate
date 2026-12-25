@@ -117,7 +117,42 @@ pub enum Effect {
     FetchRepo(String),
     /// Stop a background job: the app aborts its agent and marks the job cancelled.
     CancelJob(String),
+    /// Send this to the device the conversation is at home on.
+    Remote { home: String, conversation: String, ask: RemoteAsk },
 }
+
+/// What the device running a conversation says about it right now. Sent to the other devices
+/// as it changes; never stored.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteStatus {
+    pub conversation: String,
+    pub busy: bool,
+    /// The status line as the home device shows it.
+    pub status: String,
+    /// What is waiting to be approved, if anything is.
+    #[serde(default)]
+    pub gate: Option<String>,
+    /// The reply as far as it has been written.
+    #[serde(default)]
+    pub streaming: String,
+}
+
+/// Something asked of the device a conversation is at home on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "lowercase")]
+pub enum RemoteAsk {
+    /// Something typed into the conversation. `id` names the message, so one sent twice is
+    /// taken once. `fresh` asks the home device to start the conversation if it has none by
+    /// this name.
+    Say { id: String, text: String, #[serde(default)] fresh: bool },
+    /// Stop the turn under way.
+    Stop,
+    /// Answer the approval that is waiting.
+    Gate { allow: bool },
+}
+
+/// The request id of the stand-in for an approval that waits on another device.
+pub const REMOTE_GATE: &str = "remote";
 
 /// What a sentence from the summary model is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +196,15 @@ pub struct Session {
     /// The space this conversation was started in; `None` is the hub. It stays with the
     /// conversation when the user moves between spaces later.
     pub space_id: Option<String>,
+    /// The device whose agent runs this conversation; `None` for one made here and not yet shared.
+    pub home: Option<String>,
+    /// This device's id.
+    pub device: String,
+    /// What the home device last said about this conversation, when it is at home elsewhere.
+    pub remote: Option<RemoteStatus>,
+    /// Messages sent to the home device and not yet seen in the conversation: id, text, and
+    /// whether the home device has said it took the message.
+    pub remote_sent: Vec<(String, String, bool)>,
     /// Folder where Workmate installs Agent Skills; Pi loads this folder at start-up.
     pub skills_dir: std::path::PathBuf,
     /// Registry skills (by id) and repositories (by URL) being downloaded right now.
@@ -217,6 +261,7 @@ fn squash(command: &str) -> String {
 impl Session {
     pub fn new(journal: Journal, settings: Settings, workspace: std::path::PathBuf, utc_offset_secs: i64, now_ms: i64) -> Session {
         let policy = Policy { always_allow: settings.always_allow.clone(), workspace, yolo: false };
+        let device = crate::mirror::device_id(&journal).unwrap_or_default();
         Session {
             journal,
             settings,
@@ -228,6 +273,10 @@ impl Session {
             parent_id: None,
             role: String::new(),
             space_id: None,
+            home: None,
+            device,
+            remote: None,
+            remote_sent: Vec::new(),
             skills_dir: crate::paths::skills_dir(),
             skill_downloads: Vec::new(),
             skill_note: String::new(),
@@ -279,6 +328,9 @@ impl Session {
         self.session_updated_at = now_ms;
         self.pi_session = None;
         self.space_id = self.current_space().map(|s| s.id);
+        self.home = None;
+        self.remote = None;
+        self.remote_sent.clear();
         self.transcript.clear();
         self.streaming.clear();
         self.activity = Activity::Idle;
@@ -315,6 +367,9 @@ impl Session {
         self.skill_downloads.clear();
         self.restart_when_idle = false;
         self.space_id = stored.space_id.clone();
+        self.home = stored.home.clone();
+        self.remote = None;
+        self.remote_sent.clear();
         // Returning to a conversation makes its space the current one, if it still exists. The
         // caller saves the settings and restarts the agent (see `open_session`).
         if let Some(id) = &stored.space_id {
@@ -337,6 +392,7 @@ impl Session {
             parent_id: self.parent_id.clone(),
             role: self.role.clone(),
             space_id: self.space_id.clone(),
+            home: self.home.clone(),
             lines: self.transcript.clone(),
         }
     }
@@ -825,10 +881,98 @@ impl Session {
         self.activity != Activity::Idle
     }
 
+    /// The device this conversation is at home on, when that is not this one.
+    pub fn remote_home(&self) -> Option<String> {
+        self.home.clone().filter(|home| !self.device.is_empty() && *home != self.device)
+    }
+
+    /// Whether the agent on the conversation's home device is at work on it, or about to be.
+    pub fn remote_busy(&self) -> bool {
+        self.remote_home().is_some() && (self.remote.as_ref().is_some_and(|r| r.busy) || !self.remote_sent.is_empty())
+    }
+
+    /// The name another device goes by, or a short form of its id until its name has arrived.
+    pub fn device_name(&self, id: &str) -> String {
+        let name: Option<String> = self.journal.conn().query_row("SELECT name FROM devices WHERE id = ?1 AND name <> ''", [id], |r| r.get(0)).ok();
+        name.unwrap_or_else(|| format!("device {}", &id[..id.len().min(6)]))
+    }
+
+    /// What this device would tell the others about the conversation it has open.
+    pub fn remote_status_now(&self, now_ms: i64) -> RemoteStatus {
+        RemoteStatus {
+            conversation: self.session_id.clone(),
+            busy: self.is_busy(),
+            status: self.status(now_ms),
+            gate: self.gates.front().map(|g| g.summary.clone()),
+            streaming: self.streaming.clone(),
+        }
+    }
+
+    /// The home device said how the open conversation is going. Its live reply and its waiting
+    /// approval are shown as this device's own would be.
+    pub fn remote_status(&mut self, status: RemoteStatus) -> bool {
+        if self.remote_home().is_none() || status.conversation != self.session_id || self.remote.as_ref() == Some(&status) {
+            return false;
+        }
+        self.streaming = status.streaming.clone();
+        self.gates.clear();
+        if let Some(summary) = &status.gate {
+            self.gates.push_back(PendingGate { request_id: REMOTE_GATE.into(), tool: String::new(), input: Value::Null, summary: summary.clone() });
+        }
+        self.remote = Some(status);
+        true
+    }
+
+    /// The home device answered a message sent to it: taken, or not and why.
+    pub fn remote_said(&mut self, id: &str, refused: Option<&str>, now_ms: i64) {
+        let Some(at) = self.remote_sent.iter().position(|(sent, _, _)| sent == id) else { return };
+        match refused {
+            None => self.remote_sent[at].2 = true,
+            Some(why) => {
+                let (_, text, _) = self.remote_sent.remove(at);
+                self.say(Role::System, format!("Not sent: {why}\nYou wrote: {text}"), now_ms);
+            }
+        }
+    }
+
+    /// The open conversation changed in the store, because its home device wrote to it. Shows
+    /// it as it now stands, keeping lines said on this device only (built-in commands' answers).
+    pub fn refresh_remote(&mut self) -> bool {
+        if self.remote_home().is_none() {
+            return false;
+        }
+        let Some(stored) = crate::sessions::load(&self.journal, &self.session_id) else { return false };
+        let mut lines = stored.lines;
+        let known: std::collections::HashSet<&str> = lines.iter().map(|l| l.id.as_str()).collect();
+        let here: Vec<Line> = self.transcript.iter().filter(|l| !known.contains(l.id.as_str())).cloned().collect();
+        lines.extend(here);
+        lines.sort_by_key(|l| l.at);
+        // Messages the home device has taken are in the conversation now, or about to be.
+        self.remote_sent.retain(|(_, _, taken)| !taken);
+        self.session_updated_at = stored.updated_at;
+        self.space_id = stored.space_id;
+        let changed = lines != self.transcript;
+        self.transcript = lines;
+        changed
+    }
+
+    /// Makes the open conversation one that lives on another device: nothing in it yet, and
+    /// whatever is typed goes to that device's agent.
+    pub fn start_remote_session(&mut self, home: &str, now_ms: i64) {
+        self.start_new_session(now_ms);
+        self.home = Some(home.to_owned());
+    }
+
+    /// Starts a conversation another device asked this one to run, under the name it gave.
+    pub fn start_session_named(&mut self, id: &str, now_ms: i64) {
+        self.start_new_session(now_ms);
+        self.session_id = id.to_owned();
+    }
+
     pub fn mood(&self, now_ms: i64) -> Mood {
         if !self.gates.is_empty() {
             Mood::Alert
-        } else if self.is_busy() {
+        } else if self.is_busy() || self.remote_busy() {
             Mood::Thinking
         } else if now_ms < self.happy_until {
             Mood::Happy
@@ -843,6 +987,14 @@ impl Session {
 
     /// A few words on what is happening, for the status line.
     pub fn status(&self, now_ms: i64) -> String {
+        if let Some(home) = self.remote_home() {
+            let name = self.device_name(&home).to_uppercase();
+            match &self.remote {
+                Some(remote) if remote.busy => return format!("{name}: {}", remote.status),
+                _ if !self.remote_sent.is_empty() => return format!("SENT TO {name}"),
+                _ => {}
+            }
+        }
         match (&self.activity, &self.pomodoro.phase) {
             (Activity::Asking, _) => "AWAITING APPROVAL".into(),
             (Activity::Working(what), _) => format!("RUNNING {}", what.to_uppercase()),
@@ -938,6 +1090,14 @@ impl Session {
                 self.queue.push_back(text.clone());
                 return effects;
             }
+        }
+        // A conversation at home on another device is continued there: its agent has the
+        // context, this device only shows it. Built-in commands still run here.
+        if let (Command::Ask(text), Some(home)) = (&parsed, self.remote_home()) {
+            let id = crate::sessions::new_line_id();
+            self.remote_sent.push((id.clone(), text.clone(), false));
+            effects.push(Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Say { id, text: text.clone(), fresh: self.transcript.is_empty() } });
+            return effects;
         }
         self.say(Role::User, input.trim(), now_ms);
         match parsed {
@@ -1305,6 +1465,9 @@ impl Session {
     /// queued stays queued for the user to send or drop.
     pub fn cancel(&mut self, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
+        if let Some(home) = self.remote_home() {
+            return if self.remote_busy() { vec![Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Stop }] } else { Vec::new() };
+        }
         if !self.is_busy() {
             return Vec::new();
         }
@@ -1424,6 +1587,14 @@ impl Session {
     /// command on the always-allow list.
     pub fn resolve_gate(&mut self, allow: bool, always: bool, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
+        // An approval waiting on another device is answered there. "Always" is that device's
+        // list to keep, so from here the answer is for this once.
+        if let Some(home) = self.remote_home() {
+            if self.gates.front().is_some_and(|g| g.request_id == REMOTE_GATE) {
+                self.gates.clear();
+                return vec![Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Gate { allow } }];
+            }
+        }
         let Some(gate) = self.gates.pop_front() else { return Vec::new() };
         let mut effects = Vec::new();
         if allow && always {
