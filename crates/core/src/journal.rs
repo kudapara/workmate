@@ -541,7 +541,10 @@ impl Journal {
     /// the same holder, or expired; fails while another live holder owns it. Space is recorded
     /// so a waiting agent can be told who has it.
     pub fn acquire_lease(&self, name: &str, holder: &str, space_id: Option<&str>, note: &str, ttl_ms: i64, now_ms: i64) -> Result<bool> {
-        self.conn.execute("DELETE FROM leases WHERE name = ?1 AND expires_at <= ?2", params![name, now_ms])?;
+        // Expired, or dated further ahead than any holder using this TTL could have written:
+        // the clock was set back since, and the lease would otherwise outlive its holder by as
+        // much. A live holder's heartbeat takes it again.
+        self.conn.execute("DELETE FROM leases WHERE name = ?1 AND (expires_at <= ?2 OR expires_at > ?2 + ?3)", params![name, now_ms, ttl_ms.max(1).saturating_mul(4)])?;
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO leases (name, holder, space_id, note, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![name, holder, space_id, note, now_ms, now_ms + ttl_ms.max(1)],
@@ -1271,6 +1274,11 @@ mod tests {
         assert_eq!(j.lease("screen", 2_000).unwrap().unwrap().expires_at, 2_500);
         assert!(j.release_lease("screen", "b").unwrap());
         assert!(j.lease("screen", 2_000).unwrap().is_none());
+        // A lease dated far past its TTL (the clock was set back) does not lock the screen.
+        assert!(j.acquire_lease("screen", "a", None, "", 500, 1_000_000).unwrap());
+        assert!(!j.acquire_lease("screen", "b", None, "", 500, 1_000_100).unwrap());
+        assert!(j.acquire_lease("screen", "b", None, "", 500, 900_000).unwrap(), "30 minutes earlier by the clock");
+        assert!(j.release_lease("screen", "b").unwrap());
         // Different resources have independent leases.
         assert!(j.acquire_lease("browser", "c", None, "", 500, 2_000).unwrap());
         assert!(j.acquire_lease("screen", "d", None, "", 500, 2_000).unwrap());
