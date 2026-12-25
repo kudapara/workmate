@@ -264,6 +264,19 @@ CREATE TABLE IF NOT EXISTS sync_doc (
     seq   INTEGER PRIMARY KEY AUTOINCREMENT,
     bytes BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_invites (
+    hash       TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_tokens (
+    hash       TEXT PRIMARY KEY,
+    device     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_said (
+    id TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sync_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

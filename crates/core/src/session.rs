@@ -311,6 +311,14 @@ impl Session {
         self.say(Role::Pet, text, now_ms);
     }
 
+    /// Says something unless it is what was last said: for a notice that would otherwise repeat.
+    pub fn note_once(&mut self, role: Role, text: impl Into<String>, now_ms: i64) {
+        let text = text.into();
+        if self.transcript.last().is_none_or(|last| last.text != text) {
+            self.say(role, text, now_ms);
+        }
+    }
+
     /// Begins a delegated worker's turn: the briefing is the user's ask, and tool progress is
     /// tracked under it.
     pub fn begin_delegation(&mut self, prompt: String, now_ms: i64) {
@@ -417,6 +425,11 @@ impl Session {
             Ok(stored) => {
                 let before = self.settings.active_spaces.clone();
                 self.restore_session(&stored, now_ms);
+                // A conversation at home on another device has its agent there: this device's
+                // agent is left as it is.
+                if self.remote_home().is_some() {
+                    return if self.settings.active_spaces != before { vec![Effect::SaveSettings] } else { Vec::new() };
+                }
                 // The conversation's space may have come to the front: keep that across restarts.
                 if self.settings.active_spaces != before { vec![Effect::SaveSettings, Effect::RestartAgent] } else { vec![Effect::RestartAgent] }
             }

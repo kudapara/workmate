@@ -58,6 +58,9 @@ pub struct Settings {
     /// Low by default: the pet answers in a sentence or two and works in short steps, and every
     /// step waits on this. Empty leaves it to Pi (medium).
     pub thinking: String,
+    /// The server this device shares its journal with and can hand conversations to:
+    /// `ssh://you@host` or `wss://host/path`. Empty for none.
+    pub sync_server: String,
     /// How many delegated worker agents may run at the same time. At least 1.
     pub max_children: u32,
     /// How deep delegation may nest: 1 means children cannot delegate further.
@@ -109,6 +112,7 @@ impl Default for Settings {
             roam: true,
             pet_at: None,
             thinking: "low".to_owned(),
+            sync_server: String::new(),
             max_children: 3,
             max_depth: 1,
             child_model: String::new(),
@@ -130,7 +134,7 @@ impl Default for Settings {
 /// machine must never allow it on another.
 pub const MACHINE_LOCAL: &[&str] = &[
     "pet_at", "panel_size", "active_spaces", "pi_path", "agent_cwd", "hotkey", "talk_hotkey", "always_allow", "computer_use",
-    "meeting_detect", "meeting_auto", "meeting_calendar", "max_children",
+    "meeting_detect", "meeting_auto", "meeting_calendar", "max_children", "sync_server",
 ];
 
 /// The file holding this machine's own settings, beside the settings file at `path`.

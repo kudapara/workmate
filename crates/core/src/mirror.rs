@@ -105,6 +105,13 @@ pub fn device_id(journal: &Journal) -> Result<String, String> {
     Ok(id.to_string())
 }
 
+/// Every device this one knows of: id, name and kind.
+pub fn devices(journal: &Journal) -> Vec<(String, String, String)> {
+    let Ok(mut read) = journal.conn().prepare("SELECT id, name, kind FROM devices ORDER BY created_at, id") else { return Vec::new() };
+    let Ok(rows) = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else { return Vec::new() };
+    rows.filter_map(Result::ok).collect()
+}
+
 pub struct Mirror {
     replica: Replica,
     device: String,
@@ -438,7 +445,8 @@ mod tests {
         let journal = Journal::open(&path).unwrap();
         let mut laptop = Device { mirror: Mirror::open(&journal).unwrap(), journal };
         assert_eq!(laptop.mirror.device(), device);
-        assert_eq!(laptop.mirror.replica().version(), version);
+        assert!(!laptop.mirror.replica().ahead_of(&version) && laptop.mirror.replica().updates_since(&version).is_ok());
+        assert_eq!(bodies(&laptop).len(), COMPACT_AFTER as usize + 11);
         meet(&mut laptop, &mut desk);
         assert_eq!(bodies(&desk).len(), COMPACT_AFTER as usize + 11);
         assert_eq!(bodies(&desk), bodies(&laptop));

@@ -59,6 +59,8 @@ pub struct SessionSummary {
     pub parent_id: Option<String>,
     /// The space the conversation belongs to; `None` is the main hub.
     pub space_id: Option<String>,
+    /// The device whose agent runs it, once it has been shared.
+    pub home: Option<String>,
     /// True when this row only exists in Pi's session folder and is imported when opened.
     pub imported: bool,
 }
@@ -251,6 +253,7 @@ pub fn summary_of(stored: &StoredSession) -> SessionSummary {
         pi_session: stored.pi_session.clone(),
         parent_id: stored.parent_id.clone(),
         space_id: stored.space_id.clone(),
+        home: stored.home.clone(),
         imported: false,
     }
 }
@@ -477,6 +480,7 @@ pub fn summaries(journal: &Journal, agent_dir: &Path) -> Vec<SessionSummary> {
             pi_session: Some(path),
             parent_id: None,
             space_id: None,
+            home: None,
             imported: true,
         });
     }
