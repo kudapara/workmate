@@ -41,6 +41,8 @@ pub struct Agent {
     pub delegation_id: String,
     /// The space the delegation was requested in; usage and budget count against it.
     pub space_id: String,
+    /// Set when this agent runs a background job in its space rather than a delegated worker.
+    pub job_id: Option<String>,
     pub worktree: Option<PathBuf>,
     session: Mutex<Session>,
     pi: Mutex<Option<Arc<Pi>>>,
@@ -171,6 +173,9 @@ pub fn install(headless: bool) -> Arc<Hub> {
     // No worker outlives the app, so anything still open in the journal is from an earlier run.
     if !headless {
         let _ = hub.session().journal.abandon_delegations("Workmate was restarted before this worker finished.", now);
+        // Background jobs: queued ones stay queued and run when the clock starts; running ones
+        // report cleanly as interrupted instead of being lost.
+        let _ = hub.session().journal.interrupt_jobs("Workmate was restarted before this job finished.", now);
     }
     HUB.set(hub.clone()).ok();
     hub
@@ -678,7 +683,8 @@ impl Hub {
                     self.to_agent(|pi| pi.abort());
                     // Cancelling the main agent cancels the workers it is waiting on: otherwise
                     // they would carry on, and keep asking for approvals, with nobody to report to.
-                    let running: Vec<String> = lock(&self.children).iter().filter(|c| !c.is_finished()).map(|c| c.id.clone()).collect();
+                    // Background space jobs are independent of this conversation and keep going.
+                    let running: Vec<String> = lock(&self.children).iter().filter(|c| !c.is_finished() && c.job_id.is_none()).map(|c| c.id.clone()).collect();
                     for id in running {
                         self.stop_agent(&id);
                     }
@@ -700,6 +706,17 @@ impl Hub {
                 Effect::FetchSkill(id) => self.fetch_skill(id),
                 Effect::FetchRepo(url) => self.fetch_repo(url),
                 Effect::Summarise { model, system, prompt, target } => self.summarise(model, system, prompt, target),
+                Effect::CancelJob(id) => {
+                    let now = now_ms();
+                    let _ = self.session().journal.cancel_job(&id, "Stopped by the user.", now);
+                    let target = lock(&self.children).iter().find(|c| c.job_id.as_deref() == Some(id.as_str()) && !c.is_finished()).cloned();
+                    if let Some(child) = target {
+                        if let Some(pi) = lock(&child.pi).clone() {
+                            pi.abort().ok();
+                        }
+                        self.complete_agent(&child, "cancelled", "", "Stopped by the user.", "");
+                    }
+                }
             }
         }
     }
@@ -887,7 +904,8 @@ impl Hub {
         let gate = agent_dir.join("workmate-gate.ts");
         let screens = agent_dir.join("workmate-screens.ts");
         let totem = totems::totem(&resolved.totem);
-        let persona_file = agent_dir.join("workmate-persona.md");
+        // One persona file per space, so parallel space agents never overwrite each other's.
+        let persona_file = agent_dir.join(format!("workmate-persona-{}.md", space_id.as_deref().unwrap_or("hub")));
         let prepared = std::fs::create_dir_all(&agent_dir)
             .and_then(|_| std::fs::write(&gate, GATE_EXTENSION))
             .and_then(|_| std::fs::write(&screens, SCREENS_EXTENSION))
@@ -948,6 +966,103 @@ impl Hub {
     }
 
     /// Starts a worker agent for a delegation request left in the journal by an MCP tool.
+    /// Starts one background job in its own space: a fresh agent session (separate from the main
+    /// conversation and from every other job), the space's settings, persona and journal scope.
+    fn dispatch_job(self: &Arc<Self>, job: workmate_core::journal::Job) {
+        let now = now_ms();
+        let space_id = job.space_id.clone();
+        let primary_id = self.session().session_id.clone();
+        match self.session().journal.claim_job(&job.id, now) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                eprintln!("workmate: could not claim job {}: {e}", job.id);
+                return;
+            }
+        }
+        let (settings, resolved) = self.effective_settings(Some(&space_id));
+        let space = self.session().journal.space(&space_id).ok().flatten();
+        let space_name = space.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Inbox".to_owned());
+        {
+            let s = self.session();
+            let day_start = workmate_core::day_start_ms(now, utc_offset_secs());
+            let month_start = workmate_core::budget::month_start_ms(now, utc_offset_secs());
+            let scope = vec![space_id.clone()];
+            let daily = s.journal.spend_any(&scope, day_start, now + 1).unwrap_or(0.0);
+            let monthly = s.journal.spend_any(&scope, month_start, now + 1).unwrap_or(0.0);
+            let status = workmate_core::budget::BudgetStatus { daily_cap: resolved.daily_budget_usd, daily_spent: daily, monthly_cap: resolved.monthly_budget_usd, monthly_spent: monthly };
+            if let Some(why) = status.reason() {
+                drop(s);
+                let err = format!("Budget reached: {why}. Raise the cap before starting more work.");
+                let _ = self.session().journal.finish_job(&job.id, "failed", "", &err, "", None, now);
+                return;
+            }
+        }
+        let cwd = if resolved.agent_cwd.trim().is_empty() { paths::workspace_dir() } else { PathBuf::from(resolved.agent_cwd.trim()) };
+        let mut child_settings = settings.clone();
+        child_settings.speak = false;
+        child_settings.summary_model = "off".to_owned();
+        // Each job gets its own in-memory journal, so it never mixes its transcript with the main
+        // journal; its tools still reach the shared journal in its space.
+        let journal = Journal::in_memory().expect("in-memory journal");
+        let mut child_session = Session::new(journal, child_settings.clone(), cwd.clone(), utc_offset_secs(), now);
+        child_session.start_new_session(now);
+        child_session.parent_id = Some(primary_id.clone());
+        child_session.policy.yolo = self.session().policy.yolo;
+        let role = format!("Space · {space_name}");
+        child_session.role = role.clone();
+        let context = format!("Space: {space_name}\nSpace brief: {}\n\nYou are the background agent for this space. Work on the task and report back; the user is not watching this conversation.", resolved.brief.trim());
+        let prompt = delegation::worker_prompt(&role, &job.title, &context);
+        child_session.begin_delegation(prompt.clone(), now);
+        let child_id = child_session.session_id.clone();
+        let config = match self.child_config(&child_settings, &resolved, Some(&space_id), cwd, &child_id, 0) {
+            Ok(config) => config,
+            Err(e) => {
+                let _ = self.session().journal.finish_job(&job.id, "failed", "", &e, "", None, now);
+                return;
+            }
+        };
+        let child = Arc::new(Agent {
+            id: child_id.clone(),
+            parent_id: primary_id,
+            depth: 0,
+            role,
+            goal: job.title.clone(),
+            delegation_id: String::new(),
+            space_id,
+            job_id: Some(job.id.clone()),
+            worktree: None,
+            session: Mutex::new(child_session),
+            pi: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            outcome: Mutex::new(None),
+            model_error: Mutex::new(None),
+            finished: AtomicBool::new(false),
+        });
+        let generation = child.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.children).push(child.clone());
+        self.nudge();
+        let hub = self.clone();
+        let child_for_events = child.clone();
+        match Pi::spawn(&config, move |event| hub.on_child_agent(child_for_events.clone(), generation, event)) {
+            Ok(pi) => {
+                pi.get_state().ok();
+                match pi.prompt(&prompt) {
+                    Ok(()) => {
+                        *lock(&child.pi) = Some(pi);
+                        lock(&child.session).agent = AgentStatus::Ready;
+                    }
+                    Err(e) => {
+                        *lock(&child.pi) = Some(pi);
+                        self.complete_agent(&child, "failed", "", &format!("Could not send the job to its agent: {e}"), "");
+                    }
+                }
+            }
+            Err(e) => self.complete_agent(&child, "failed", "", &format!("Could not start the job's agent: {e}"), ""),
+        }
+        self.nudge();
+    }
+
     fn dispatch_delegation(self: &Arc<Self>, d: Delegation) {
         let now = now_ms();
         let primary_id = self.session().session_id.clone();
@@ -1035,6 +1150,7 @@ impl Hub {
             goal: d.goal.clone(),
             delegation_id: d.id.clone(),
             space_id: d.space_id.clone(),
+            job_id: None,
             worktree: d.worktree.as_deref().filter(|w| *w != "requested").map(PathBuf::from),
             session: Mutex::new(child_session),
             pi: Mutex::new(None),
@@ -1123,7 +1239,7 @@ impl Hub {
         let gate = agent_dir.join("workmate-gate.ts");
         let screens = agent_dir.join("workmate-screens.ts");
         let totem = totems::totem(&resolved.totem);
-        let persona_file = agent_dir.join("workmate-persona.md");
+        let persona_file = agent_dir.join(format!("workmate-persona-{}.md", space_id.unwrap_or("hub")));
         let prepare = || -> std::io::Result<()> {
             std::fs::create_dir_all(&agent_dir)?;
             std::fs::write(&gate, GATE_EXTENSION)?;
@@ -1215,13 +1331,21 @@ impl Hub {
         }
         // A worker's own journal is in memory, so its spend is written to the shared journal here,
         // under the space the delegation was requested in.
+        let mut budget_hit: Option<String> = None;
         if let PiEvent::MessageEnd { usage: Some(usage), .. } = &event {
             if usage.cost_usd > 0.0 || usage.input > 0 || usage.output > 0 {
                 let _ = self.session().journal.record_usage(&child.space_id, Some(&child.id), usage, now);
+                let s = self.session();
+                if let Ok(Some(space)) = s.journal.space(&child.space_id) {
+                    if let Ok(status) = workmate_core::budget::status(&s.journal, &s.settings, Some(&space), now, utc_offset_secs()) {
+                        budget_hit = status.reason();
+                    }
+                }
             }
         }
         let settled = matches!(event, PiEvent::Settled { .. });
         let aborted = matches!(event, PiEvent::Settled { aborted: true });
+        let tool_event = matches!(event, PiEvent::ToolStart { .. } | PiEvent::ToolEnd { .. });
         // The worker's own journal is thrown away, so what it runs unasked is recorded in the user's.
         let unasked = match &event {
             PiEvent::Gate { tool, input, .. } if lock(&child.session).policy.allowed_by_yolo(tool, input) => Some((tool.clone(), workmate_core::approval::describe(tool, input))),
@@ -1244,6 +1368,28 @@ impl Hub {
             (effects, snapshot)
         };
         self.run_for(&child, effects);
+        // Keep a background job's checkpoint current so an interruption is easy to pick up.
+        if tool_event {
+            if let Some(job_id) = &child.job_id {
+                let line = lock(&child.session).progress.live_line().unwrap_or_default().to_owned();
+                if !line.is_empty() {
+                    let _ = self.session().journal.progress_job(job_id, &line, now);
+                }
+            }
+        }
+        if let Some(why) = budget_hit {
+            if !child.is_finished() {
+                let (reply, receipt) = {
+                    let session = lock(&child.session);
+                    let reply = session.transcript.iter().rev().find(|l| l.role == Role::Pet).map(|l| l.text.clone()).unwrap_or_default();
+                    let steps = session.progress.steps().to_vec();
+                    let summary_line = session.transcript.iter().rev().find(|l| l.role == Role::Tool).map(|l| l.text.clone());
+                    (reply, delegation::receipt(&steps, summary_line.as_deref()))
+                };
+                self.complete_agent(&child, "failed", &reply, &format!("Budget reached: {why}. Raise the cap before starting more work."), &receipt);
+            }
+            return;
+        }
         if let Some((steps, final_reply, summary_line)) = snapshot {
             let receipt = delegation::receipt(&steps, summary_line.as_deref());
             let model_error = lock(&child.model_error).clone();
@@ -1287,7 +1433,7 @@ impl Hub {
                 Effect::Notify { title, body } => notify(&format!("Subagent: {title}"), &body),
                 // Workers never speak aloud, save settings, summarise, manage skills or sit in meetings.
                 // Nor call the user back themselves: the main agent reports what they did.
-                Effect::Attention { .. } | Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } => {}
+                Effect::Attention { .. } | Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } | Effect::CancelJob(_) => {}
             }
         }
     }
@@ -1306,10 +1452,21 @@ impl Hub {
         *lock(&child.outcome) = Some(outcome);
         let now = now_ms();
         let primary_id = self.session().session_id.clone();
-        let note = format!("Subagent {}: {}", if status == "done" { "finished" } else { status }, child.goal);
+        let note = match &child.job_id {
+            Some(job_id) => {
+                let job = self.session().journal.get_job(job_id).ok().flatten();
+                let label = job.as_ref().map(|j| j.title.clone()).unwrap_or_else(|| child.goal.clone());
+                let _ = self.session().journal.finish_job(job_id, status, result, error, receipt, Some(&child.id), now);
+                format!("{} {}: {}", child.role, if status == "done" { "finished" } else { status }, label)
+            }
+            None => {
+                let note = format!("Subagent {}: {}", if status == "done" { "finished" } else { status }, child.goal);
+                let _ = self.session().journal.finish_delegation(&child.delegation_id, status, result, error, receipt, Some(&child.id), now);
+                note
+            }
+        };
         {
             let mut primary = self.session();
-            let _ = primary.journal.finish_delegation(&child.delegation_id, status, result, error, receipt, Some(&child.id), now);
             if child.parent_id == primary_id {
                 primary.transcript.push(Line::new(Role::Tool, note.clone(), now));
             }
@@ -1330,9 +1487,16 @@ impl Hub {
                 let mut stored = s.stored_session(now);
                 let role = if child.role.trim().is_empty() { "Subagent".to_owned() } else { child.role.trim().to_owned() };
                 stored.title = format!("{role} · {}", child.goal);
+                if child.job_id.is_some() {
+                    stored.space_id = Some(child.space_id.clone());
+                }
                 stored
             };
             let _ = sessions::save(&paths::sessions_dir(), &stored);
+        }
+        if child.job_id.is_some() && !self.watching() {
+            let title = if status == "done" { "Background job finished" } else { "Background job stopped" };
+            notify(title, &format!("{}: {}", child.role, child.goal));
         }
         if child.parent_id == primary_id {
             self.save_session();
@@ -1407,6 +1571,15 @@ impl Hub {
                     let mut redraw = changed;
                     for d in requested {
                         hub.dispatch_delegation(d);
+                        redraw = true;
+                    }
+                    // Pick up background space jobs queued from this conversation or a previous run.
+                    let jobs = {
+                        let session = hub.session();
+                        session.journal.requested_jobs().unwrap_or_default()
+                    };
+                    for job in jobs {
+                        hub.dispatch_job(job);
                         redraw = true;
                     }
                     let children = lock(&hub.children).clone();

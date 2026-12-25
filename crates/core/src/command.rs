@@ -47,6 +47,8 @@ pub enum Command {
     Space(SpaceAction),
     /// Show or set spend caps: `budget`, `budget <space>`, `budget set daily|monthly <amount|off>`.
     Budget(BudgetAction),
+    /// Background jobs: queue one in a space, list them, or stop one.
+    Job(JobAction),
     /// Free-form request for the agent.
     Ask(String),
     Empty,
@@ -65,6 +67,16 @@ pub enum SpaceAction {
     Set { name: String, key: String, value: String },
     Archive(String),
     Show(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobAction {
+    /// List jobs, optionally only one space's.
+    List(Option<String>),
+    /// Queue a task to run in the background in a space.
+    Start { space: String, goal: String },
+    /// Stop a job by id prefix.
+    Stop(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +242,24 @@ pub fn parse(input: &str) -> Command {
                 _ => Command::Ask(input.to_owned()),
             }
         }
+        "jobs" | "job" => {
+            let (sub, rest) = head_tail(tail);
+            match sub.as_str() {
+                "" | "list" | "ls" => Command::Job(JobAction::List(None)),
+                "stop" | "cancel" | "kill" if !rest.is_empty() => Command::Job(JobAction::Stop(rest.to_owned())),
+                _ if sub == "stop" || sub == "cancel" => Command::Ask(input.to_owned()),
+                _ => Command::Job(JobAction::List(Some(tail.to_owned()))),
+            }
+        }
+        // `work in <space>: <task>` or `work <space>: <task>` queues a background job. A sentence
+        // without that shape goes to the agent.
+        "work" => {
+            let rest = strip_word(tail, &["in"]);
+            match rest.split_once(':') {
+                Some((space, goal)) if !space.trim().is_empty() && !goal.trim().is_empty() => Command::Job(JobAction::Start { space: space.trim().to_owned(), goal: goal.trim().to_owned() }),
+                _ => Command::Ask(input.to_owned()),
+            }
+        }
         "budget" | "budgets" | "spend" => {
             let (sub, rest) = head_tail(tail);
             match sub.as_str() {
@@ -297,6 +327,8 @@ pub const SUGGESTIONS: &[Suggestion] = &[
     Suggestion { fill: "space off ", shape: "space off <name>", what: "Leave a space" },
     Suggestion { fill: "budget", shape: "budget", what: "Spend and caps for every space" },
     Suggestion { fill: "budget set daily 5", shape: "budget set daily <amount|off>", what: "Set the global daily spend cap" },
+    Suggestion { fill: "jobs", shape: "jobs", what: "Background jobs and how they are going" },
+    Suggestion { fill: "work in dev: ", shape: "work in <space>: <task>", what: "Run a task in a space, in the background" },
     Suggestion { fill: "sessions", shape: "sessions", what: "List previous conversations" },
     Suggestion { fill: "new session", shape: "new session", what: "Start a fresh conversation" },
     Suggestion { fill: "open session ", shape: "open session <number>", what: "Continue a previous conversation" },
@@ -326,6 +358,7 @@ note: <text> · todo: <text> · done <text> · sticky: <text>\n\
 find <words> · today · yesterday · todos\n\
 yolo · yolo off (approve agent actions without asking, until restart)\n\
 skills · skill add <folder|name|GitHub URL> · skill remove <name> (Agent Skills the agent loads when useful)\n\
+work in <space>: <task> · jobs [space] · jobs stop <id> (background jobs run in their own space, in parallel)\n\
 budget · budget <space> · budget set daily <amount|off> · budget set monthly <amount|off> (spend and caps per space and in the hub)\n\
 spaces · space new <name> [for <purpose>] · space use <name> · space off [name] · space brief <name>: <text> · space set <name> <key> <value> · space archive <name> (spaces keep their own journal, persona and settings; several can be active at once)\n\
 sessions · open session <number> · new session (previous conversations are saved)\n\
@@ -470,6 +503,18 @@ mod tests {
         assert!(matches!(parse("budget set weekly 5"), Command::Ask(_)));
         assert!(matches!(parse("budget set daily lots"), Command::Ask(_)));
         assert!(matches!(parse("budget my time this week"), Command::Budget(BudgetAction::Show(_))));
+    }
+
+    #[test]
+    fn background_job_commands_parse_but_plain_work_goes_to_the_agent() {
+        assert_eq!(parse("jobs"), Command::Job(JobAction::List(None)));
+        assert_eq!(parse("jobs workmate-dev"), Command::Job(JobAction::List(Some("workmate-dev".into()))));
+        assert_eq!(parse("jobs stop 8932"), Command::Job(JobAction::Stop("8932".into())));
+        assert_eq!(parse("work in workmate-dev: fix the failing test"), Command::Job(JobAction::Start { space: "workmate-dev".into(), goal: "fix the failing test".into() }));
+        assert_eq!(parse("work Life: book the flights"), Command::Job(JobAction::Start { space: "Life".into(), goal: "book the flights".into() }));
+        assert!(matches!(parse("work on the spaces PR"), Command::Ask(_)));
+        assert!(matches!(parse("work in dev:"), Command::Ask(_)));
+        assert!(matches!(parse("jobs stop"), Command::Ask(_)));
     }
 
 }

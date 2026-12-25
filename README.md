@@ -37,7 +37,13 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune). The agent is
   the space that spent them; `budget` shows spend and caps for the hub (all spaces) and each
   space, and `budget set daily 5` / `budget set monthly 80` / `budget set daily off` set the
   global caps a space inherits. A space that reaches its cap refuses new requests and stops the
-  agent after the message that crossed it, until the cap is raised.
+  agent after the message that crossed it, until the cap is raised. Independent work runs in the
+  background: `work in <space>: <task>` queues a durable job that runs in its own agent session
+  for that space, in parallel with the main conversation and other jobs (its own persona file,
+  working folder, journal scope and model); `jobs` lists them with status, checkpoint and report,
+  and `jobs stop <id>` cancels one. Queued jobs survive a restart; running ones are marked
+  interrupted with a clean error. Jobs appear in Console → Agents like workers, with their own
+  approvals.
 - **Saved sessions.** Every conversation is saved and reopened on the next launch. Console → Sessions
   lists previous conversations to open and continue; `sessions`, `open session <number>` and
   `new session` work from the quest bar too.

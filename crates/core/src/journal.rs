@@ -96,6 +96,27 @@ pub struct Delegation {
     pub updated_at: i64,
 }
 
+/// A durable background job: a task run in a space by its own agent session, independent of the
+/// main conversation. Stored in the journal so queued work survives a restart and running work
+/// is marked interrupted rather than silently lost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub id: String,
+    pub space_id: String,
+    pub title: String,
+    pub prompt: String,
+    /// `queued`, `running`, `done`, `failed`, `cancelled` or `interrupted`.
+    pub status: String,
+    pub result: String,
+    pub error: String,
+    pub receipt: String,
+    pub session_id: Option<String>,
+    /// Last progress line, for picking the work back up or showing it in the list.
+    pub checkpoint: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug)]
 pub struct JournalError(pub String);
 
@@ -189,6 +210,21 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_space ON usage(space_id, created_at);
+CREATE TABLE IF NOT EXISTS jobs (
+    id         TEXT PRIMARY KEY,
+    space_id   TEXT NOT NULL DEFAULT 'inbox',
+    title      TEXT NOT NULL,
+    prompt     TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'queued',
+    result     TEXT NOT NULL DEFAULT '',
+    error      TEXT NOT NULL DEFAULT '',
+    receipt    TEXT NOT NULL DEFAULT '',
+    session_id TEXT,
+    checkpoint TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_space ON jobs(space_id, status, created_at);
 ";
 
 /// A time-sortable unique id: 12 hex digits of milliseconds, then 16 of per-process randomness.
@@ -473,6 +509,113 @@ impl Journal {
     pub fn usage_count(&self, space_id: &str) -> Result<usize> {
         let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM usage WHERE space_id = ?1", [space_id], |row| row.get(0))?;
         Ok(n as usize)
+    }
+
+    // ----- Background jobs -----
+
+    fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+        Ok(Job {
+            id: row.get(0)?,
+            space_id: row.get(1)?,
+            title: row.get(2)?,
+            prompt: row.get(3)?,
+            status: row.get(4)?,
+            result: row.get(5)?,
+            error: row.get(6)?,
+            receipt: row.get(7)?,
+            session_id: row.get(8)?,
+            checkpoint: row.get(9)?,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    }
+
+    const JOB_COLUMNS: &'static str = "id, space_id, title, prompt, status, result, error, receipt, session_id, checkpoint, created_at, updated_at";
+
+    /// Queues a background job in a space. Unknown spaces fall back to Inbox. Returns its id.
+    pub fn add_job(&self, space_id: &str, prompt: &str, now_ms: i64) -> Result<String> {
+        let space_id = self.live_space_id(space_id).unwrap_or_else(|| crate::spaces::INBOX_ID.to_owned());
+        let prompt = prompt.trim();
+        let title: String = prompt.chars().take(64).collect();
+        let id = new_id(now_ms);
+        self.conn.execute(
+            "INSERT INTO jobs (id, space_id, title, prompt, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5)",
+            params![id, space_id, title, prompt, now_ms],
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<Option<Job>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM jobs WHERE id = ?1", Self::JOB_COLUMNS), [id], Self::row_to_job)
+            .optional()?)
+    }
+
+    /// Every job, newest first; optionally only one space's. `finished` false keeps only queued,
+    /// running and interrupted jobs.
+    pub fn jobs(&self, space_id: Option<&str>, include_finished: bool) -> Result<Vec<Job>> {
+        let mut sql = format!("SELECT {} FROM jobs WHERE 1 = 1", Self::JOB_COLUMNS);
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(space) = space_id {
+            sql.push_str(" AND space_id = ?");
+            params.push(space.to_owned().into());
+        }
+        if !include_finished {
+            sql.push_str(" AND status IN ('queued', 'running', 'interrupted')");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), Self::row_to_job)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Jobs waiting for the app to start them, oldest first.
+    pub fn requested_jobs(&self) -> Result<Vec<Job>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {} FROM jobs WHERE status = 'queued' ORDER BY created_at, id", Self::JOB_COLUMNS))?;
+        let rows = stmt.query_map([], Self::row_to_job)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Claims a queued job so only one runner starts it. False if it was already taken or cancelled.
+    pub fn claim_job(&self, id: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE jobs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'queued'", params![id, now_ms])? > 0)
+    }
+
+    /// Records where a running job has got to, for recovery and the job list.
+    pub fn progress_job(&self, id: &str, checkpoint: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET checkpoint = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'", params![id, checkpoint, now_ms])?;
+        Ok(())
+    }
+
+    /// Finishes a job with its report or failure. A finished job is not changed again unless the
+    /// same terminal status is written (idempotent for racing aborts).
+    pub fn finish_job(&self, id: &str, status: &str, result: &str, error: &str, receipt: &str, session_id: Option<&str>, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = ?2, result = ?3, error = ?4, receipt = ?5, session_id = COALESCE(?6, session_id), updated_at = ?7 WHERE id = ?1 AND status IN ('queued', 'running', 'interrupted')",
+            params![id, status, result, error, receipt, session_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Cancels a job that has not finished. Returns whether it changed.
+    pub fn cancel_job(&self, id: &str, why: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET status = 'cancelled', error = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('queued', 'running', 'interrupted')",
+            params![id, why, now_ms],
+        )? > 0)
+    }
+
+    /// Marks every running job as interrupted, with `why`. Called at start-up: queued jobs stay
+    /// queued and run once the app is back; a job that was mid-flight reports cleanly.
+    pub fn interrupt_jobs(&self, why: &str, now_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE jobs SET status = 'interrupted', error = ?1, updated_at = ?2 WHERE status = 'running'", params![why, now_ms])?)
+    }
+
+    /// How many jobs are queued or running right now.
+    pub fn active_jobs(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')", [], |row| row.get(0))?;
+        Ok(count as usize)
     }
 
     // ----- Spaces -----
@@ -976,6 +1119,44 @@ mod tests {
         // Usage for an unknown or archived space falls back to Inbox rather than being lost.
         assert_eq!(j.record_usage("nope", None, &u(0.01), 300).unwrap().len(), 28);
         assert!((j.spend_any(&[crate::spaces::INBOX_ID.to_owned()], 0, 1_000).unwrap() - 0.11).abs() < 1e-9);
+    }
+
+    #[test]
+    fn jobs_queue_run_checkpoint_finish_cancel_and_interrupt() {
+        let j = Journal::in_memory().unwrap();
+        let dev = j.create_space("Workmate Dev", "", 1).unwrap();
+        let a = j.add_job(&dev.id, "  fix the failing gate test and open a PR  ", 100).unwrap();
+        let b = j.add_job("inbox", "tidy the notes", 110).unwrap();
+        assert_eq!(j.active_jobs().unwrap(), 2);
+        let requested = j.requested_jobs().unwrap();
+        assert_eq!(requested.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec![a.as_str(), b.as_str()]);
+        assert_eq!(requested[0].space_id, dev.id);
+        assert_eq!(requested[0].title, "fix the failing gate test and open a PR");
+        assert_eq!(requested[0].status, "queued");
+        assert!(j.claim_job(&a, 120).unwrap());
+        assert!(!j.claim_job(&a, 121).unwrap(), "claimed once");
+        assert_eq!(j.requested_jobs().unwrap().len(), 1);
+        j.progress_job(&a, "bash: cargo test", 130).unwrap();
+        assert_eq!(j.get_job(&a).unwrap().unwrap().checkpoint, "bash: cargo test");
+        assert_eq!(j.jobs(Some(&dev.id), true).unwrap().len(), 1);
+        assert_eq!(j.jobs(None, true).unwrap().len(), 2);
+        // A running job interrupted by a restart reports cleanly; queued work survives.
+        assert_eq!(j.interrupt_jobs("Workmate restarted before the job finished.", 140).unwrap(), 1);
+        let got = j.get_job(&a).unwrap().unwrap();
+        assert_eq!((got.status.as_str(), got.error.as_str()), ("interrupted", "Workmate restarted before the job finished."));
+        assert_eq!(j.jobs(None, false).unwrap().iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec![b.as_str(), a.as_str()], "newest first");
+        // An interrupted job can be queued again by hand? No: finish_job closes it.
+        j.finish_job(&a, "done", "Tests pass; PR opened.", "", "Receipt: 3 commands", Some("child-9"), 150).unwrap();
+        let got = j.get_job(&a).unwrap().unwrap();
+        assert_eq!((got.status.as_str(), got.result.as_str(), got.session_id.as_deref()), ("done", "Tests pass; PR opened.", Some("child-9")));
+        j.finish_job(&a, "failed", "changed?", "late error", "", None, 151).unwrap();
+        assert_eq!(j.get_job(&a).unwrap().unwrap().status, "done", "a finished job is not rewritten");
+        assert!(j.cancel_job(&b, "Stopped by the user.", 160).unwrap());
+        assert!(!j.cancel_job(&b, "again", 161).unwrap());
+        assert_eq!(j.get_job(&b).unwrap().unwrap().status, "cancelled");
+        assert_eq!(j.active_jobs().unwrap(), 0);
+        // A job for a missing or archived space lands in Inbox.
+        assert_eq!(j.add_job("missing", "x", 170).map(|id| j.get_job(&id).unwrap().unwrap().space_id).unwrap(), "inbox");
     }
 
 }
