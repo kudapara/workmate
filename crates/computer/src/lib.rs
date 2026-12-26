@@ -18,6 +18,7 @@ use cua_driver_sdk::CuaDriver;
 use serde_json::{Value, json};
 use workmate_core::approval::{COMPUTER_ACT, COMPUTER_OBSERVE};
 use workmate_core::decisions::{self, Judged, Shot};
+use workmate_core::presence;
 
 mod decide;
 pub use decide::Decider;
@@ -70,8 +71,142 @@ struct Stops {
 static STOPS: std::sync::Mutex<Stops> = std::sync::Mutex::new(Stops { running: String::new(), cancelled: Vec::new(), closed: false });
 
 fn stop_requested() -> bool {
-    let stops = STOPS.lock().unwrap_or_else(|p| p.into_inner());
-    stops.closed || stops.cancelled.contains(&stops.running)
+    let cancelled = {
+        let stops = STOPS.lock().unwrap_or_else(|p| p.into_inner());
+        stops.closed || stops.cancelled.contains(&stops.running)
+    };
+    cancelled || stopped_by_user()
+}
+
+/// What a call that was stopped answers with: the user's Esc, or the client's cancellation.
+fn why_stopped() -> String {
+    if stopped_by_user() { STOPPED.to_owned() } else { "Stopped: the user cancelled.".to_owned() }
+}
+
+const STOPPED: &str = "[user_interrupted] The user pressed Esc to stop the screen work. Nothing more was done. Make no further tool calls of any kind: say in one sentence where things stand and wait for the user. The screen tools refuse to act until they write to you again.";
+const USER_BUSY: &str = "[user_busy] The user is using that window themselves and did not pause, so nothing was done. Do other work, or tell them you are waiting for the window; do not retry at once.";
+/// Input from the user this recent means they are in the middle of something.
+const BUSY_WITHIN: f64 = 1.0;
+/// A pause this long is an opening.
+const QUIET_FOR: f64 = 1.5;
+/// How long an action waits for that opening before it gives up.
+const GIVE_WAY_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+/// After a screen call the agent is still at the screen, thinking about the next one, and Esc
+/// still means stop. Later than this, Esc is the user's own business.
+const AT_THE_SCREEN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long after a step is handed over the user's input stops being taken for a reaction to
+/// the notification, and how long they must then be still for the step to count as done.
+const HANDED_OVER_QUIET: f64 = 4.0;
+
+/// What this server knows about its own part in what happens at the screen, so that the
+/// user's input and the user's Esc can be told from the agent's.
+#[derive(Default)]
+struct AtScreen {
+    /// A tool call is running.
+    running: bool,
+    /// When the last call ended.
+    left: Option<std::time::Instant>,
+    /// Esc is not the user's brake now: the call presses it itself, or the user is doing a
+    /// step of their own and may need the key.
+    escape_is_not_a_stop: bool,
+    escape_counts_again: Option<std::time::Instant>,
+    /// When this server last delivered input, which the desktop may count as the user's.
+    acted: Option<std::time::Instant>,
+    /// The stop could not be written to disk, so it is kept here for this server's lifetime.
+    stopped_here: bool,
+}
+
+static AT_SCREEN: std::sync::Mutex<AtScreen> = std::sync::Mutex::new(AtScreen { running: false, left: None, escape_is_not_a_stop: false, escape_counts_again: None, acted: None, stopped_here: false });
+
+fn at_screen() -> std::sync::MutexGuard<'static, AtScreen> {
+    AT_SCREEN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AtScreen {
+    /// Whether an Esc pressed at `now` is the user stopping the agent.
+    fn escape_stops(&self, now: std::time::Instant) -> bool {
+        let own = self.escape_is_not_a_stop || self.escape_counts_again.is_some_and(|until| now < until);
+        let here = self.running || self.left.is_some_and(|left| now.duration_since(left) < AT_THE_SCREEN_FOR);
+        here && !own
+    }
+}
+
+/// Marks one tool call as running, for as long as it is held.
+struct Call;
+
+impl Call {
+    fn begin(name: &str, args: &Value) -> Call {
+        let mut screen = at_screen();
+        screen.running = true;
+        screen.escape_is_not_a_stop = name == "wait_for_user" || presses_escape(name, args);
+        Call
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let mut screen = at_screen();
+        let now = std::time::Instant::now();
+        screen.running = false;
+        screen.left = Some(now);
+        if std::mem::take(&mut screen.escape_is_not_a_stop) {
+            screen.escape_counts_again = Some(now + std::time::Duration::from_millis(500));
+        }
+    }
+}
+
+/// Whether the call may press Esc itself, which must not be read as the user's.
+fn presses_escape(name: &str, args: &Value) -> bool {
+    matches!(name, "press_key" | "hotkey" | "operate") && args.to_string().to_lowercase().contains("esc")
+}
+
+/// Whether the user has stopped the screen work (Esc) and not written since.
+fn stopped_by_user() -> bool {
+    // Tests never read the stop of whoever is running them.
+    at_screen().stopped_here || (!cfg!(test) && presence::stopped(&workmate_core::paths::data_dir()))
+}
+
+/// Watches for the user's Esc for as long as this server lives. Esc is the brake: it stops the
+/// call that is running and keeps every agent's screen tools from acting until the user writes
+/// again. Started once, with the driver; does nothing on a desktop that cannot report the key.
+fn watch_for_escape() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if presence::escape_down().is_none() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let mut was_down = false;
+            loop {
+                // Short enough to catch a tap of the key, which holds it for some 50 ms or more.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let down = presence::escape_down().unwrap_or(false);
+                if down && !was_down && at_screen().escape_stops(std::time::Instant::now()) && presence::stop(&workmate_core::paths::data_dir()).is_err() {
+                    at_screen().stopped_here = true;
+                }
+                was_down = down;
+            }
+        });
+    });
+}
+
+/// How long ago the user last used the keyboard or pointer, leaving out input this server
+/// delivered itself. `None` where the desktop cannot say.
+fn user_idle() -> Option<f64> {
+    let idle = presence::idle_secs()?;
+    // Input taken over in the foreground is counted by the desktop as the user's. If the last
+    // input was no later than just after this server's own, it says nothing about the user.
+    let since_own = at_screen().acted.map(|at| at.elapsed().as_secs_f64());
+    Some(if since_own.is_some_and(|since| idle + 0.3 >= since) { f64::INFINITY } else { idle })
+}
+
+/// The process whose window is in front, from what `list_windows` reports: the highest
+/// z-order among normal windows on screen.
+fn frontmost(structured: &str) -> Option<u64> {
+    let listed: Value = serde_json::from_str(structured).ok()?;
+    let windows = listed.get("windows")?.as_array()?;
+    let front = windows.iter().filter(|w| w["is_on_screen"].as_bool() != Some(false) && w["layer"].as_i64().unwrap_or(0) == 0).filter_map(|w| Some((w["z_index"].as_i64()?, w["pid"].as_u64()?))).max_by_key(|(z, _)| *z)?;
+    Some(front.1)
 }
 
 /// How long an app is given to react before the window is looked at again.
@@ -98,6 +233,7 @@ impl Computer {
             let _entered = runtime.enter();
             CuaDriver::create(None).map_err(|e| e.to_string())?
         };
+        watch_for_escape();
         Ok(Computer { runtime, driver, decider: Decider::from_env() })
     }
 
@@ -115,7 +251,109 @@ impl Computer {
             tools.push(decide::operate_declaration());
             tools.push(decide::adjust_declaration());
         }
+        tools.push(handover_declaration());
         Ok(tools)
+    }
+
+    /// Whether the user is working in the window an action is about to go to: its app is in
+    /// front, or the action takes over the pointer and keyboard wherever they are.
+    fn in_the_users_way(&self, args: &Value) -> bool {
+        if args["delivery_mode"].as_str() == Some("foreground") {
+            return true;
+        }
+        let listed = self.runtime.block_on(self.driver.call_tool("list_windows".to_owned(), json!({"on_screen_only": true}).to_string())).ok();
+        let front = listed.and_then(|l| l.structured_json).and_then(|structured| frontmost(&structured));
+        front.is_some() && front == args["pid"].as_u64()
+    }
+
+    /// Before an action: if the user is typing or pointing in that very window, waits for
+    /// them to pause instead of fighting over it, and gives up if they do not.
+    fn give_way(&self, args: &Value) -> Result<(), String> {
+        if args.get("pid").is_none() || user_idle().is_none_or(|idle| idle >= BUSY_WITHIN) || !self.in_the_users_way(args) {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let mut looks = 0u32;
+        loop {
+            if stop_requested() {
+                return Err(why_stopped());
+            }
+            if user_idle().is_none_or(|idle| idle >= QUIET_FOR) {
+                return Ok(());
+            }
+            if started.elapsed() >= GIVE_WAY_FOR {
+                return Err(USER_BUSY.to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            looks += 1;
+            // They may have moved on to another window, which leaves this one free.
+            if looks % 10 == 0 && !self.in_the_users_way(args) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Sends one call to the driver. An action gives way to the user first.
+    fn send(&self, name: &str, args: &Value) -> Result<cua_driver_sdk::ToolResult, String> {
+        let acts = COMPUTER_ACT.contains(&name);
+        if acts {
+            self.give_way(args)?;
+        }
+        let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter(name, in_session(args))).map_err(|e| e.to_string());
+        if acts {
+            at_screen().acted = Some(std::time::Instant::now());
+        }
+        result
+    }
+
+    /// Hands one step to the user (a password, a sign-in code, a permission prompt, a payment)
+    /// and waits until they have done it. The app shows them the instruction when the call
+    /// starts. Nothing is typed, clicked or read here, and no picture is taken while they type.
+    fn wait_for_user(&self, args: &Value) -> Value {
+        if args["instruction"].as_str().is_none_or(|text| text.trim().is_empty()) {
+            return failure("\"instruction\" is required: what the user should do, in one short sentence they will read as a notification".into());
+        }
+        let done_when = args["done_when"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let checked = done_when.as_ref().zip(self.decider.as_ref()).filter(|_| args.get("pid").is_some() && args.get("window_id").is_some());
+        if presence::idle_secs().is_none() && checked.is_none() {
+            return failure("This desktop does not report when the user is at the keyboard, so there is no telling when they have finished. Ask them in your reply to do the step and to tell you when it is done, then end your turn. (With a decisions model set, pass pid, window_id and done_when, a sentence that is visibly true once they have finished, and the wait works here too.)".into());
+        }
+        let limit = std::time::Duration::from_secs(args["timeout_seconds"].as_u64().unwrap_or(180).clamp(10, 900));
+        let started = std::time::Instant::now();
+        let mut looked: Option<std::time::Instant> = None;
+        let mut begun = false;
+        let said = loop {
+            if stop_requested() {
+                return failure(why_stopped());
+            }
+            let waited = started.elapsed();
+            let idle = presence::idle_secs();
+            // Input since the wait began is the user at work on the step.
+            begun |= idle.is_some_and(|idle| idle + 0.5 < waited.as_secs_f64());
+            // Still for a while after working: they have finished, or stopped to look. Where
+            // the desktop cannot say, the window is simply looked at now and then.
+            let paused = match idle {
+                Some(idle) => begun && idle >= if checked.is_some() { QUIET_FOR } else { HANDED_OVER_QUIET },
+                None => true,
+            };
+            match checked {
+                None if paused => break format!("The user did something and has been still for {:.0} s, after {:.0} s in all. Read the window to see where things stand before going on, and do not ask what they entered.", idle.unwrap_or(0.0), waited.as_secs_f32()),
+                Some((statement, decider)) if paused && looked.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(3)) => {
+                    looked = Some(std::time::Instant::now());
+                    match self.shot(args).and_then(|shot| decide::check(decider, std::slice::from_ref(statement), &shot)) {
+                        Ok(checked) if checked[0].1.is_some_and(|p| p >= decide::YES) => break format!("The user has done it, after {:.0} s. {}", waited.as_secs_f32(), decide::verdict(statement, checked[0].1)),
+                        Ok(_) => {}
+                        Err(why) => return failure(format!("The window could not be checked while waiting for the user ({why}).")),
+                    }
+                }
+                _ => {}
+            }
+            if waited >= limit {
+                break format!("The user has not done it after {:.0} s{}. Say in your reply what you are waiting for and end your turn; do not do the step for them.", waited.as_secs_f32(), if begun { "" } else { " and has not touched the computer" });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
+        json!({"content": [{"type": "text", "text": said}], "isError": false})
     }
 
     /// Looks closely at the part of the window around `at` and finds `targets` there, in the
@@ -157,7 +395,7 @@ impl Computer {
                 return Ok(format!("{} After {:.0} s.", decide::verdict(&statement, likelihood), started.elapsed().as_secs_f32()));
             }
             if stop_requested() {
-                return Err("Stopped: the user cancelled.".into());
+                return Err(why_stopped());
             }
             if started.elapsed() >= limit {
                 return Ok(format!("Still not so after {:.0} s. {}", started.elapsed().as_secs_f32(), decide::verdict(&statement, likelihood)));
@@ -245,12 +483,14 @@ impl Computer {
             if let Some(mode) = args["delivery_mode"].as_str() {
                 drag["delivery_mode"] = json!(mode);
             }
-            match self.runtime.block_on(self.driver.call_tool_from_trusted_adapter("drag", in_session(&drag))) {
+            match self.send("drag", &drag) {
                 Ok(result) if !result.is_error => {
                     std::thread::sleep(LOOP_SETTLE);
                     Ok(())
                 }
                 Ok(result) => Err(format!("Stopped: the drag was refused ({}).", result.text.lines().next().unwrap_or(""))),
+                // The user is in the window, or pressed Esc: said as it is.
+                Err(e) if e.starts_with("[user_") => Err(e),
                 Err(e) => Err(format!("Stopped: the drag failed ({e}).")),
             }
         };
@@ -271,7 +511,7 @@ impl Computer {
         let (mut heading, mut other_way_tried, mut flat, mut undone) = (0usize, false, 0u32, false);
         let ended = loop {
             if stop_requested() {
-                break "Stopped: the user cancelled.".to_owned();
+                break why_stopped();
             }
             if started.elapsed() > OPERATE_FOR {
                 break format!("Handed back after {} s.", OPERATE_FOR.as_secs());
@@ -480,7 +720,7 @@ impl Computer {
         let targets = decide::targets(&moves);
         let ended = loop {
             if stop_requested() {
-                break "Stopped: the user cancelled.".to_owned();
+                break why_stopped();
             }
             if started.elapsed() > OPERATE_FOR {
                 break format!("Handed back after {} s without reaching the goal.", OPERATE_FOR.as_secs());
@@ -519,10 +759,15 @@ impl Computer {
                 if decide::is_nudge(&step.tool, &call) {
                     return Err(USE_ADJUST.to_owned());
                 }
-                let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter(&step.tool, in_session(&call))).map_err(|e| e.to_string())?;
+                let result = self.send(&step.tool, &call)?;
                 if result.is_error { Err(result.text) } else { Ok(()) }
             });
             if let Err(why) = sent {
+                // The user is in the window, or pressed Esc: that ends the loop, it is not a
+                // move that missed.
+                if why.starts_with("[user_") {
+                    break why;
+                }
                 // A move that cannot be aimed is a bad option, not the end of the loop: say so
                 // in the history the decisions model reads, so it picks another, and hand back
                 // only when that keeps happening.
@@ -620,6 +865,14 @@ impl Computer {
 
     /// Runs one tool and returns an MCP `CallToolResult`.
     fn call(&self, name: &str, args: &Value) -> Value {
+        // Stopped with Esc: looking is still allowed, acting is not, until the user writes again.
+        if (COMPUTER_ACT.contains(&name) || name == "wait_for_user") && stopped_by_user() {
+            return failure(STOPPED.into());
+        }
+        let _call = Call::begin(name, args);
+        if name == "wait_for_user" {
+            return self.wait_for_user(args);
+        }
         if !WORKS_WITHOUT_ACCESSIBILITY.contains(&name) {
             if let Some(why) = self.missing_permission() {
                 return failure(why);
@@ -641,7 +894,7 @@ impl Computer {
             Ok(prepared) => prepared,
             Err(why) => return failure(why),
         };
-        match self.runtime.block_on(self.driver.call_tool_from_trusted_adapter(name, in_session(&args))) {
+        match self.send(name, &args) {
             Ok(result) => {
                 let (seen, shot) = if result.is_error { (String::new(), None) } else { self.after(name, &args, expect.as_deref()) };
                 let mut content = vec![json!({"type": "text", "text": format!("{}{note}{seen}", result.text)})];
@@ -649,9 +902,25 @@ impl Computer {
                 content.extend(shot.map(|shot| json!({"type": "image", "data": shot.base64, "mimeType": shot.mime})));
                 json!({"content": content, "isError": result.is_error})
             }
-            Err(e) => failure(e.to_string()),
+            Err(e) => failure(e),
         }
     }
+}
+
+/// `wait_for_user`, offered with or without a decisions model.
+fn handover_declaration() -> Value {
+    json!({
+        "name": "wait_for_user",
+        "description": "Hands one step to the user and waits until they have done it. Use it for everything that is theirs to do: typing a password or other secret, a sign-in or 2FA code, a permission prompt, a payment, a captcha. The user is shown your instruction as a notification and in the conversation, so make it one short sentence that says exactly what to do and where. It returns when they have done something and then paused (or, with done_when, when that has become true), or when the time is up. Nothing is typed, clicked or captured while they work. Afterwards read the window to see where things stand; never ask what they entered.",
+        "inputSchema": {"type": "object", "properties": {
+            "instruction": {"type": "string", "description": "What the user should do, for example: Enter your password in the Safari sign-in page, then press Sign In."},
+            "pid": {"type": "integer", "description": "The app's process id, from list_windows. Needed for done_when."},
+            "window_id": {"type": "integer", "description": "The window, from list_windows. Needed for done_when."},
+            "done_when": {"type": "string", "description": "Optional, and used only when a decisions model is set: one sentence that is visibly true of the window once the user has finished, for example: The inbox is showing. It is checked on a screenshot only after the user has paused."},
+            "timeout_seconds": {"type": "integer", "description": "How long to wait, 10 to 900. Default 180."}
+        }, "required": ["instruction"]},
+        "annotations": {"readOnlyHint": true}
+    })
 }
 
 /// Opens System Settings at the Accessibility list, once per run of this server, so the user is
@@ -801,6 +1070,43 @@ mod tests {
         let sent = in_session(&json!({"pid": 7, "session": "k3", "_session_id": "other", "_input_origin": "user"}));
         assert_eq!(sent, json!({"pid": 7, "session": "workmate", "_session_id": "workmate", "_transport_session_id": "workmate"}));
         assert_eq!(in_session(&Value::Null)["_session_id"], "workmate");
+    }
+
+    #[test]
+    fn the_window_in_front_is_the_highest_one_on_screen() {
+        let listed = json!({"windows": [
+            {"pid": 10, "z_index": 3, "layer": 0, "is_on_screen": true},
+            {"pid": 20, "z_index": 7, "layer": 0, "is_on_screen": true},
+            {"pid": 30, "z_index": 9, "layer": 0, "is_on_screen": false},
+            {"pid": 40, "z_index": 12, "layer": 8, "is_on_screen": true},
+            {"pid": 50, "z_index": null, "layer": 0, "is_on_screen": true}
+        ]});
+        assert_eq!(frontmost(&listed.to_string()), Some(20));
+        // A driver that reports no stacking order gives no answer, and nobody is waited for.
+        assert_eq!(frontmost(&json!({"windows": [{"pid": 10, "z_index": null}]}).to_string()), None);
+        assert_eq!(frontmost("not json"), None);
+    }
+
+    #[test]
+    fn escape_stops_the_agent_only_while_it_is_at_the_screen_and_not_pressing_it_itself() {
+        let now = std::time::Instant::now();
+        let ago = |secs| now.checked_sub(std::time::Duration::from_secs(secs));
+        assert!(!AtScreen::default().escape_stops(now), "an agent that never touched the screen is not stopped by the user's own Esc");
+        assert!(AtScreen { running: true, ..Default::default() }.escape_stops(now));
+        assert!(AtScreen { left: ago(5), ..Default::default() }.escape_stops(now), "between two calls it is still at the screen");
+        assert!(!AtScreen { left: ago(300), ..Default::default() }.escape_stops(now));
+        assert!(!AtScreen { running: true, escape_is_not_a_stop: true, ..Default::default() }.escape_stops(now));
+        assert!(!AtScreen { left: ago(0), escape_counts_again: Some(now + std::time::Duration::from_millis(400)), ..Default::default() }.escape_stops(now));
+        assert!(presses_escape("press_key", &json!({"key": "Escape"})) && presses_escape("hotkey", &json!({"keys": ["cmd", "esc"]})));
+        assert!(presses_escape("operate", &json!({"moves": [{"tool": "press_key", "args": {"key": "escape"}}]})));
+        assert!(!presses_escape("press_key", &json!({"key": "Return"})) && !presses_escape("type_text", &json!({"text": "escape"})));
+    }
+
+    #[test]
+    fn the_hand_over_is_offered_and_asks_for_an_instruction() {
+        assert!(offered("wait_for_user"));
+        let declared = handover_declaration();
+        assert_eq!((declared["name"].as_str(), declared["inputSchema"]["required"][0].as_str()), (Some("wait_for_user"), Some("instruction")));
     }
 
     #[test]

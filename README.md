@@ -300,6 +300,28 @@ server, `workmate computer`, with the driver's window tools.
   work the driver says so, and taking over the mouse and keyboard (`foreground`) is a separate
   request that is labelled in the approval prompt.
 
+- **Esc stops it.** While the agent is working on the screen (a screen call is running, or one
+  ended in the last minute), pressing Esc stops the call that is running and keeps every agent's
+  screen tools from acting, in every space, until you write to Workmate again. Looking is still
+  allowed. The agent is told `[user_interrupted]` and to say where things stand. An Esc the agent
+  presses itself does not count, nor one you press while doing a step it handed to you.
+- **It gives way to you.** If you typed or pointed within the last second in the app an action is
+  meant for (or anywhere, for a `foreground` action), the action waits for you to pause for a
+  second and a half, or to switch to another app. After 20 seconds of you still at it, nothing
+  is done and the agent is told `[user_busy]`.
+- **Your steps stay yours.** For a password, a sign-in code, a permission prompt or a payment the
+  agent calls `wait_for_user` with one sentence saying what to do. You get it as a notification
+  and in the conversation (and aloud, when replies are spoken). The call returns when you have
+  done something and then been still for four seconds, or after its time limit (three minutes
+  unless it asks for another). Nothing is typed, clicked or captured while you work. With a
+  decisions model the agent can give `done_when`, a sentence checked on a screenshot only once
+  you have paused.
+- **Where these work.** Esc and giving way ask the system when you last used the keyboard and
+  whether Esc is down: on macOS and Windows, with no extra permission. On Linux neither can be
+  asked yet, so they do nothing there, and `wait_for_user` works only with a decisions model and
+  `done_when` (it then looks at the window every three seconds). All three are new and have run
+  only as unit tests on Linux: not yet on a Mac or on Windows.
+
 | Platform | Reads controls through | Needs |
 |---|---|---|
 | macOS 14+ | Accessibility (AX) | Accessibility and Screen Recording for Workmate in System Settings. Building needs a working Swift toolchain (`swift build` must work). |

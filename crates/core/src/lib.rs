@@ -5,6 +5,7 @@
 //! - [`journal`]: the single local timeline every quest, note, sticky and focus session lands in.
 //! - [`command`]: the rule-based quest parser that works with no AI key at all.
 //! - [`pomodoro`]: the focus/break timer as a pure state machine.
+//! - [`presence`]: whether the person is using the computer right now, and their stop on screen work.
 //! - [`approval`]: the policy deciding which agent tool calls run, ask first, or never run.
 //! - [`pi`]: the client for the Pi agent sidecar (`pi --mode rpc`, JSON lines over stdio).
 //! - [`mcp`]: a small MCP server exposing the journal to the agent.
@@ -23,6 +24,7 @@ pub mod meeting;
 pub mod paths;
 pub mod pi;
 pub mod pomodoro;
+pub mod presence;
 pub mod progress;
 pub mod roam;
 pub mod session;

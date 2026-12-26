@@ -311,6 +311,8 @@ impl Hub {
 
     /// Sends a queued request now instead of in its turn.
     pub fn send_queued(self: &Arc<Self>, index: usize) {
+        // The user has written again, so a stop they put on the screen work (Esc) is over.
+        workmate_core::presence::resume(&workmate_core::paths::data_dir());
         let effects = self.session().send_queued(index, now_ms());
         self.run(effects);
         self.save_session();
@@ -331,6 +333,8 @@ impl Hub {
 
     /// Handles something the user typed or said.
     pub fn submit(self: &Arc<Self>, text: &str) {
+        // The user has written again, so a stop they put on the screen work (Esc) is over.
+        workmate_core::presence::resume(&workmate_core::paths::data_dir());
         let effects = self.session().submit(text, now_ms());
         self.run(effects);
         // "yolo on" and "yolo off" can be typed.
@@ -342,6 +346,8 @@ impl Hub {
     /// Handles something the user said aloud: as if typed, and answered aloud.
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub fn submit_spoken(self: &Arc<Self>, text: &str) {
+        // The user has written again, so a stop they put on the screen work (Esc) is over.
+        workmate_core::presence::resume(&workmate_core::paths::data_dir());
         let effects = self.session().submit_spoken(text, now_ms());
         self.run(effects);
         self.sync_yolo();
