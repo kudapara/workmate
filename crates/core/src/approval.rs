@@ -45,6 +45,8 @@ pub const COMPUTER_OBSERVE: &[&str] = &[
     "check_permissions", "list_apps", "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "verify_state",
     // Workmate's own, answered by the decisions model from a fresh screenshot.
     "locate", "judge_screen", "wait_until",
+    // Workmate's own: shows the user a step that is theirs to do and waits until they have done it.
+    "wait_for_user",
 ];
 
 /// Computer-use tools that change something on the user's desktop.
@@ -253,7 +255,7 @@ pub fn describe(tool: &str, input: &serde_json::Value) -> String {
         Some(action) => (format!("computer {}", action.replace('_', " ")), chord(input).join("+")),
         None => (tool.to_owned(), String::new()),
     };
-    let detail = str_field(input, &["command", "script", "path", "file_path", "pattern", "query", "text", "value", "target", "element_token", "app", "goal", "objective"]).unwrap_or(&keys);
+    let detail = str_field(input, &["command", "script", "path", "file_path", "pattern", "query", "text", "value", "target", "element_token", "app", "goal", "objective", "instruction"]).unwrap_or(&keys);
     let detail = detail.lines().next().unwrap_or("").trim();
     let takes_over = |args: &serde_json::Value| args.get("delivery_mode").and_then(|m| m.as_str()) == Some("foreground");
     let foreground = takes_over(input) || input.get("moves").and_then(|m| m.as_array()).is_some_and(|moves| moves.iter().any(|step| takes_over(&step["args"])));
@@ -271,6 +273,13 @@ mod tests {
 
     fn policy() -> Policy {
         Policy { always_allow: vec!["git status".into(), "ls".into()], workspace: PathBuf::from("/data/workmate/workspace"), yolo: false }
+    }
+
+    #[test]
+    fn handing_a_step_to_the_user_needs_no_approval() {
+        let call = json!({"instruction": "Enter the code from your phone."});
+        assert_eq!(policy().decide("mcp__computer__wait_for_user", &call), Decision::Allow);
+        assert_eq!(describe("mcp__computer__wait_for_user", &call), "computer wait for user: Enter the code from your phone.");
     }
 
     #[test]
