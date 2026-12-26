@@ -287,7 +287,7 @@ impl Computer {
             std::thread::sleep(std::time::Duration::from_millis(100));
             looks += 1;
             // They may have moved on to another window, which leaves this one free.
-            if looks % 10 == 0 && !self.in_the_users_way(args) {
+            if looks.is_multiple_of(10) && !self.in_the_users_way(args) {
                 return Ok(());
             }
         }
