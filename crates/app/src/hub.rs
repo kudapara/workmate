@@ -122,6 +122,10 @@ pub struct Hub {
     console_focused: AtomicBool,
     /// Rendering for a snapshot or test: no agent, no timers, nothing written to disk.
     pub headless: bool,
+    /// Running as the server (`workmate serve`): no screen, no sound, and other devices connect.
+    pub serving: bool,
+    /// This device's side of the link to the others; `None` when it has no journal to share.
+    pub(crate) link: Mutex<Option<crate::remote::Link>>,
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -141,7 +145,15 @@ fn utc_offset_secs() -> i64 {
 
 /// Builds the hub. Headless runs get an in-memory journal and default settings.
 pub fn install(headless: bool) -> Arc<Hub> {
-    let now = now_ms();
+    install_as(headless, false)
+}
+
+/// Builds the hub for `workmate serve`.
+pub fn install_serving() -> Arc<Hub> {
+    install_as(false, true)
+}
+
+fn install_as(headless: bool, serving: bool) -> Arc<Hub> {
     let (journal, settings) = if headless {
         (Journal::in_memory().expect("in-memory journal"), Settings::default())
     } else {
@@ -152,6 +164,14 @@ pub fn install(headless: bool) -> Arc<Hub> {
         });
         (journal, Settings::load(&paths::settings_path()))
     };
+    let hub = build(journal, settings, headless, serving);
+    HUB.set(hub.clone()).ok();
+    hub
+}
+
+/// Builds a hub around a journal. Tests use it to run several devices in one process.
+pub(crate) fn build(journal: Journal, settings: Settings, headless: bool, serving: bool) -> Arc<Hub> {
+    let now = now_ms();
     let workspace = agent_cwd(&settings);
     let mut session = Session::new(journal, settings, workspace, utc_offset_secs(), now);
     if headless {
@@ -170,11 +190,15 @@ pub fn install(headless: bool) -> Arc<Hub> {
             None => session.start_new_session(now),
         }
     }
-    if session.transcript.is_empty() {
+    // The server greets nobody: a conversation there starts with what a device sends it.
+    if session.transcript.is_empty() && !serving {
         let totem = totems::totem(&session.settings.pet);
         session.transcript.push(workmate_core::session::Line::new(Role::Pet, format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name), now));
     }
+    let link = if headless { None } else { crate::remote::Link::open(&session.journal, serving) };
     let hub = Arc::new(Hub {
+        link: Mutex::new(link),
+        serving,
         session: Mutex::new(session),
         pi: Mutex::new(None),
         children: Mutex::new(Vec::new()),
@@ -197,7 +221,6 @@ pub fn install(headless: bool) -> Arc<Hub> {
         // report cleanly as interrupted instead of being lost.
         let _ = hub.session().journal.interrupt_jobs("Workmate was restarted before this job finished.", now);
     }
-    HUB.set(hub.clone()).ok();
     hub
 }
 
@@ -418,6 +441,11 @@ impl Hub {
         list
     }
 
+    /// The list of previous conversations changed under the app: read it again when next shown.
+    pub(crate) fn forget_history(&self) {
+        *lock(&self.history) = None;
+    }
+
     /// Saves the current conversation to disk, so it can be reopened later.
     pub fn save_session(&self) {
         if self.headless {
@@ -429,6 +457,10 @@ impl Hub {
             // A conversation nobody has said anything in yet is not worth keeping: otherwise every
             // "New session" and every launch leaves an empty one in the list.
             if !session.transcript.iter().any(|l| l.role == workmate_core::session::Role::User) {
+                return;
+            }
+            // A conversation at home on another device is that device's to write.
+            if session.remote_home().is_some() {
                 return;
             }
             session.session_updated_at = now;
@@ -720,7 +752,7 @@ impl Hub {
     }
 
     /// Carries out what the session asked for.
-    fn run(self: &Arc<Self>, effects: Vec<Effect>) {
+    pub(crate) fn run(self: &Arc<Self>, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
                 Effect::Prompt(text) => self.to_agent(|pi| pi.prompt(&text)),
@@ -739,6 +771,9 @@ impl Hub {
                     }
                 }
                 Effect::AnswerGate { request_id, allow } => self.to_agent(|pi| pi.answer_gate(&request_id, allow)),
+                // The server has no speaker and no screen to post a notice on.
+                Effect::Speak(_) | Effect::Notify { .. } | Effect::Attention { .. } if self.serving => {}
+                Effect::Remote { home, conversation, ask } => self.ask_remote(&home, &conversation, ask),
                 Effect::Speak(text) => self.speak(text),
                 Effect::Notify { title, body } => notify(&title, &body),
                 Effect::Attention { title, body } => {
@@ -1540,7 +1575,7 @@ impl Hub {
                 Effect::Notify { title, body } => notify(&format!("Subagent: {title}"), &body),
                 // Workers never speak aloud, save settings, summarise, manage skills or sit in meetings.
                 // Nor call the user back themselves: the main agent reports what they did.
-                Effect::Attention { .. } | Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } | Effect::CancelJob(_) => {}
+                Effect::Attention { .. } | Effect::Meeting(_) | Effect::Speak(_) | Effect::SaveSettings | Effect::RestartAgent | Effect::FetchSkill(_) | Effect::FetchRepo(_) | Effect::Summarise { .. } | Effect::CancelJob(_) | Effect::Remote { .. } => {}
             }
         }
     }
@@ -1747,6 +1782,7 @@ impl Hub {
                         (effects, changed, (session.mood(now), session.status(now), fresh_reply))
                     };
                     hub.run(effects);
+                    hub.sync_tick();
                     // Pick up tasks delegated by any agent and keep worker progress ticking.
                     let requested = {
                         let session = hub.session();
@@ -1788,6 +1824,13 @@ impl Hub {
     }
 }
 
+/// `WORKMATE_HOME` is one for the whole process: tests that set it take turns.
+#[cfg(test)]
+static HOME: Mutex<()> = Mutex::new(());
+
+#[cfg(all(test, unix))]
+mod link_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,6 +1854,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         // Isolate Workmate's data files for this test before the hub is built.
+        let _home = lock(&HOME);
         unsafe {
             std::env::set_var("WORKMATE_HOME", &tmp);
         }

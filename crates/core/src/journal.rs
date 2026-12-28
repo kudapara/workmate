@@ -236,7 +236,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     pi_session TEXT,
     parent_id  TEXT,
     role       TEXT NOT NULL DEFAULT '',
-    space_id   TEXT
+    space_id   TEXT,
+    home       TEXT
 );
 CREATE INDEX IF NOT EXISTS conversations_recent ON conversations(updated_at);
 CREATE TABLE IF NOT EXISTS conversation_lines (
@@ -247,6 +248,39 @@ CREATE TABLE IF NOT EXISTS conversation_lines (
     PRIMARY KEY (conversation_id, id)
 );
 CREATE INDEX IF NOT EXISTS conversation_lines_order ON conversation_lines(conversation_id, ord);
+CREATE TABLE IF NOT EXISTS devices (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    kind TEXT NOT NULL,
+    id   TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_doc (
+    seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+    bytes BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_invites (
+    hash       TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_tokens (
+    hash       TEXT PRIMARY KEY,
+    device     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_said (
+    id TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id         TEXT PRIMARY KEY,
     space_id   TEXT NOT NULL DEFAULT 'inbox',
@@ -345,6 +379,12 @@ impl Journal {
         &self.conn
     }
 
+    /// Runs one statement on the store: for the app's demo scenes, which stage rows that no
+    /// part of the app would write by hand.
+    pub fn conn_for_demo(&self, sql: &str) {
+        self.conn.execute(sql, []).ok();
+    }
+
     /// An in-memory journal, for tests and previews.
     pub fn in_memory() -> Result<Journal> {
         Self::init(Connection::open_in_memory()?)
@@ -369,6 +409,12 @@ impl Journal {
             }
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_space ON entries(space_id, created_at); CREATE INDEX IF NOT EXISTS delegations_space ON delegations(space_id, status, created_at);")?;
+        // Conversations made before they named their home device.
+        let has_home = conn.prepare("PRAGMA table_info(conversations)")?.query_map([], |row| row.get::<_, String>(1))?.filter_map(std::result::Result::ok).any(|c| c == "home");
+        if !has_home {
+            conn.execute("ALTER TABLE conversations ADD COLUMN home TEXT", [])?;
+        }
+        crate::mirror::prepare(&conn)?;
         // The Inbox always exists, so every entry has a real space to point at.
         let inbox = crate::spaces::inbox(0);
         conn.execute(

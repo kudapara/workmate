@@ -12,6 +12,10 @@ workmate-computer = { workspace = true, optional = true }
 workmate-voice = { workspace = true, optional = true }
 serde_json.workspace = true
 ring.workspace = true
+# The link to the server for devices that cannot be given SSH access to it.
+# TLS for that link, on the crypto library the app already has.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 
 [features]
 # Voice input: hold a key and talk. Builds whisper.cpp, so it needs CMake and a C++ compiler.

@@ -39,6 +39,8 @@ pub enum Command {
     Sessions,
     /// Start a fresh conversation.
     NewSession,
+    /// Start a conversation that lives on the server this device is linked to.
+    NewServerSession,
     /// List the work the agents finished lately, newest first.
     Worklog,
     /// Continue a previous conversation by number, id or title.
@@ -154,6 +156,7 @@ pub fn parse(input: &str) -> Command {
         "break" | "take a break" => return Command::Break { minutes: DEFAULT_BREAK_MIN },
         "sessions" | "session" | "session list" | "history" | "previous sessions" => return Command::Sessions,
         "new session" | "new chat" | "new conversation" => return Command::NewSession,
+        "new server session" | "server session" | "new session on server" | "new session on the server" => return Command::NewServerSession,
         "worklog" | "work log" | "log" | "what did you get done" | "what have you done" => return Command::Worklog,
         "meeting" | "join meeting" | "join the meeting" | "join my meeting" | "start meeting" | "start the meeting" | "listen in" | "take notes" | "take meeting notes" => {
             return Command::Meeting(MeetingAction::Start(String::new()));
@@ -342,6 +345,7 @@ pub const SUGGESTIONS: &[Suggestion] = &[
     Suggestion { fill: "work in dev: ", shape: "work in <space>: <task>", what: "Run a task in a space, in the background" },
     Suggestion { fill: "sessions", shape: "sessions", what: "List previous conversations" },
     Suggestion { fill: "new session", shape: "new session", what: "Start a fresh conversation" },
+    Suggestion { fill: "new server session", shape: "new server session", what: "Start a conversation that runs on your server" },
     Suggestion { fill: "open session ", shape: "open session <number>", what: "Continue a previous conversation" },
     Suggestion { fill: "skills", shape: "skills", what: "List installed skills" },
     Suggestion { fill: "skill add ", shape: "skill add <folder|name|URL>", what: "Install a skill" },
@@ -374,6 +378,7 @@ work in <space>: <task> · jobs [space] · jobs stop <id> (background jobs run i
 budget · budget <space> · budget set daily <amount|off> · budget set monthly <amount|off> (spend and caps per space and in the hub)\n\
 spaces · space new <name> [for <purpose>] · space use <name> · space off [name] · space brief <name>: <text> · space set <name> <key> <value> · space archive <name> (spaces keep their own journal, persona and settings; several can be active at once)\n\
 sessions · open session <number> · new session (previous conversations are saved)\n\
+new server session (a conversation that runs on your server, when one is linked)\n\
 meeting · meeting start <title> · meeting status · meeting stop · meetings (I listen to a call and write down what is said; meetings lists what the calendar holds next)\n\
 model · model <name> (show or switch the chat model)\n\
 decider · decider <name> · decider off (the decisions model that finds things on screen)\n\
@@ -468,6 +473,8 @@ mod tests {
         assert_eq!(parse("history"), Command::Sessions);
         assert_eq!(parse("new session"), Command::NewSession);
         assert_eq!(parse("new chat"), Command::NewSession);
+        assert_eq!(parse("new server session"), Command::NewServerSession);
+        assert_eq!(parse("New session on the server"), Command::NewServerSession);
         assert_eq!(parse("open session 2"), Command::OpenSession("2".into()));
         assert_eq!(parse("resume session abc-123"), Command::OpenSession("abc-123".into()));
         assert_eq!(parse("session abc-123"), Command::OpenSession("abc-123".into()));

@@ -500,6 +500,10 @@ fn transcript_lines(ui: &Ui, s: &Session, tint: Color, keep: usize) -> El {
         };
         list = list.child(work_line(&text, s.progress.steps(), LIVE_WORK, ui.expanded.contains(&LIVE_WORK)));
     }
+    // Sent to the conversation's home device and not yet in the conversation.
+    for (_, sent, _) in &s.remote_sent {
+        list = list.child(line(&Line::new(Role::User, sent.clone(), 0), tint));
+    }
     if !s.streaming.is_empty() {
         let partial = Line::new(Role::Pet, format!("{}▍", s.streaming), 0);
         list = list.child(line(&partial, tint));
@@ -786,7 +790,8 @@ fn agent_banner(reason: &str) -> El {
 /// so far could become, the saved models, the input itself and a line of keys.
 fn composer(ui: &Ui, s: &Session, tint: Color) -> El {
     let mut all = col().w_full().gap(8.0);
-    if let AgentStatus::Off(reason) = &s.agent {
+    // A conversation whose agent runs on another device does not need this one's.
+    if let (AgentStatus::Off(reason), None) = (&s.agent, s.remote_home()) {
         all = all.child(agent_banner(reason));
     }
     for (i, queued) in s.queue.iter().enumerate() {
@@ -1563,6 +1568,16 @@ fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     col().key("agents").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
 }
 
+/// Where this device stands with its server, and how to get one.
+fn server_note(ui: &Ui, s: &Session) -> String {
+    let address = s.settings.sync_server.trim();
+    if address.is_empty() {
+        return "No server. A server is Workmate running on a machine that is always on: your journal is the same on every device linked to it, and a conversation started there can be carried on from any of them. On that machine run \"workmate serve\". Then here, in a terminal, run \"workmate link ssh://you@that-machine\" and restart Workmate.".into();
+    }
+    let state = ui.hub.link_state();
+    format!("{address}\n{}", if state.is_empty() { "Connecting." } else { state.as_str() })
+}
+
 /// Previous conversations, newest first: open one to continue it, or start a new one.
 fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     let history = ui.hub.history(s);
@@ -1581,8 +1596,10 @@ fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
         let id = entry.id.clone();
         let current = id == current_id;
         let stamp = workmate_core::format_stamp(entry.updated_at, s.utc_offset_secs);
+        // A conversation whose agent runs on another device says where.
+        let elsewhere = entry.home.as_deref().filter(|home| *home != s.device).map(|home| format!(" · on {}", s.device_name(home))).unwrap_or_default();
         let meta = format!(
-            "{stamp} · {} message{}{}",
+            "{stamp} · {} message{}{}{elsewhere}",
             entry.message_count,
             if entry.message_count == 1 { "" } else { "s" },
             if entry.imported { " · found in Pi's history" } else { "" }
@@ -1616,7 +1633,7 @@ fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
             list = list.child(card);
         }
     }
-    let top = row()
+    let mut top = row()
         .w_full()
         .gap(10.0)
         .items_center()
@@ -1625,6 +1642,14 @@ fn sessions_tab(ui: &Ui, s: &Session, tint: Color) -> El {
             ui.hub.new_session();
             ui.tab = Tab::Link;
         }));
+    // With a server connected, a conversation can be started there: its agent keeps working
+    // when this computer sleeps, and any device can carry it on.
+    if let Some((_, name)) = ui.hub.server() {
+        top = top.child(button("session-new-server", &format!("New on {name}"), tint).on_press(|ui: &mut Ui| {
+            ui.hub.new_session_on_server();
+            ui.tab = Tab::Link;
+        }));
+    }
     let mut all = col().w_full().gap(14.0).child(section("Your conversations", tint)).child(list);
     if any_worker {
         all = all.child(section("Workers' conversations", tint)).child(workers);
@@ -2114,7 +2139,8 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 .child(stepper("max-depth", "Delegation depth", max_depth, (1, 3), tint, |s, n| s.max_depth = n))
                 .child(text("Workers get a fresh conversation, the same tools, and their own approval prompts (auto-approve, when on, covers them too); only their final report and a receipt return. Depth 1 means workers cannot delegate again. Each further worker counts against the limit; changing this restarts the agent.").font(theme::BODY).color(dim()).wrap()),
         )
-        .child(more_models);
+        .child(more_models)
+        .child(section("Server", tint).child(text(server_note(ui, s)).font(theme::BODY).color(dim()).wrap()));
     col().key("setup").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
 }
 
@@ -2674,6 +2700,27 @@ pub fn demo_first(ui: &mut Ui) {
 pub fn demo_yolo(ui: &mut Ui) {
     demo(ui);
     ui.hub.session().set_yolo(true, now_ms());
+}
+
+/// A conversation that lives on a server: its answer so far, an approval waiting there, and
+/// something just typed here that is on its way.
+pub fn demo_server(ui: &mut Ui) {
+    use workmate_core::session::{RemoteStatus, Role};
+    use workmate_core::sessions::{self, StoredSession};
+    let now = now_ms();
+    let mut s = ui.hub.session();
+    s.journal.conn_for_demo("INSERT INTO devices (id, name, kind) VALUES ('77', 'vps', 'server')");
+    let lines = vec![
+        Line::new(Role::User, "Run the nightly import and tell me what failed", now - 60_000),
+        Line::new(Role::Pet, "The import ran. 3 of 1,240 rows failed: two have no email, one has a date in the future. I left them in failed.csv.", now - 30_000),
+        Line::new(Role::User, "Fix the date and import those three again", now - 20_000),
+    ];
+    let stored = StoredSession { id: "demo-server".into(), title: "Nightly import".into(), created_at: now - 60_000, updated_at: now - 20_000, pi_session: None, parent_id: None, role: String::new(), space_id: None, home: Some("77".into()), lines };
+    sessions::save(&s.journal, &stored).ok();
+    s.device = "11".into();
+    s.restore_session(&stored, now);
+    s.remote_status(RemoteStatus { conversation: "demo-server".into(), busy: true, status: "AWAITING APPROVAL".into(), gate: Some(workmate_core::session::RemoteGate { tool: "bash".into(), input: serde_json::json!({"command": "psql shop -c \"UPDATE imports SET due = '2026-12-31' WHERE id = 1188\""}), summary: "bash: psql shop".into() }), streaming: "The date was 2062, a typo for 2026. I'll correct it and".into() });
+    s.remote_sent.push(("m1".into(), "and email me when it's done".into(), false));
 }
 
 pub fn demo_gate(ui: &mut Ui) {
