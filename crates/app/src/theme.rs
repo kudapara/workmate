@@ -47,6 +47,22 @@ pub fn accent(mood: Mood) -> Color {
     })
 }
 
+/// Parses a `#rrggbb` (or `rrggbb`) colour from a space's persona, if valid.
+pub fn parse_hex(hex: &str) -> Option<Color> {
+    let h = hex.trim().trim_start_matches('#');
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(c)
+}
+
+/// The accent for a mood, with the current space's own colour taking over the everyday moods.
+/// Alert and Sleeping keep their system colours so warnings and rest still read at a glance.
+pub fn accent_for(mood: Mood, custom: Option<Color>) -> Color {
+    match (mood, custom) {
+        (Mood::Alert | Mood::Sleeping, _) => accent(mood),
+        (_, Some(color)) => color,
+        (_, None) => accent(mood),
+    }
+}
+
 pub const fn mono(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).mono()
 }

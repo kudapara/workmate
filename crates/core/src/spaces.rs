@@ -206,8 +206,8 @@ pub fn resolve(settings: &Settings, space: Option<&Space>) -> Resolved {
         always_allow,
         tools: o.and_then(|o| o.tools.clone()),
         skills: o.and_then(|o| o.skills.clone()),
-        daily_budget_usd: o.and_then(|o| o.daily_budget_usd),
-        monthly_budget_usd: o.and_then(|o| o.monthly_budget_usd),
+        daily_budget_usd: o.and_then(|o| o.daily_budget_usd).or(settings.daily_budget_usd),
+        monthly_budget_usd: o.and_then(|o| o.monthly_budget_usd).or(settings.monthly_budget_usd),
         totem,
         pet_name,
         color,
@@ -344,7 +344,14 @@ mod tests {
         assert!(r.allows_skill("research") && !r.allows_skill("deploy"));
         assert!(r.prompt_notes().contains("use only these skills: research"), "{}", r.prompt_notes());
         assert_eq!(r.daily_budget_usd, Some(5.0));
-        assert_eq!(r.monthly_budget_usd, None, "unset budget stays unbounded");
+        assert_eq!(r.monthly_budget_usd, None, "unset budget inherits the unbounded global cap");
+        let mut capped = global.clone();
+        capped.daily_budget_usd = Some(20.0);
+        capped.monthly_budget_usd = Some(200.0);
+        let inherited = resolve(&capped, Some(&space("Client Acme", Overrides::default())));
+        assert_eq!((inherited.daily_budget_usd, inherited.monthly_budget_usd), (Some(20.0), Some(200.0)), "a space inherits the global caps");
+        let overridden = resolve(&capped, Some(&space("Big", Overrides { monthly_budget_usd: Some(50.0), ..Default::default() })));
+        assert_eq!((overridden.daily_budget_usd, overridden.monthly_budget_usd), (Some(20.0), Some(50.0)), "each cap overrides independently");
         assert_eq!(r.space_handle.as_deref(), Some("client-acme"));
     }
 
