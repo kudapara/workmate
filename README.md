@@ -151,7 +151,9 @@ The wallpaper and editor window in the picture above are drawn placeholders.
   agent stops asking: every call that would have asked is approved, including reading files that
   usually hold secrets and controlling other apps. The always-refused commands stay refused, each
   unattended action is written to the journal, and a badge under the pet shows it is on (press it,
-  or type `yolo off`, to stop). It is never saved: restarting Workmate turns it off.
+  or type `yolo off`, to stop). It is never saved: restarting Workmate turns it off. In a
+  conversation that runs on your server it is turned on there as well, since the server decides
+  what its agent may run.
 - **Computer use (opt-in build).** The agent can list your windows, read one as a screenshot plus
   its controls, and click, type and press keys in it, in the background where the platform allows.
   See [Computer use](#computer-use).
@@ -378,11 +380,13 @@ workmate serve --listen 127.0.0.1:8787   # and WebSocket, for devices without SS
 
 **On a desktop that has SSH access to the server:**
 
-```sh
-workmate link ssh://you@your-server
-```
+Open the console, go to **Setup → Server**, type the address the way you would for SSH
+(`you@your-server`) and press **Connect**. The same section shows whether the connection is up,
+says in plain words what is wrong when it is not, and has **Disconnect from server**. From a
+terminal, `workmate link ssh://you@your-server` and `workmate unlink` do the same and take effect
+the next time Workmate starts.
 
-Restart Workmate and it connects by running `workmate sync` on the server over SSH, so
+Workmate connects by running `workmate sync` on the server over SSH, so
 `workmate` must be on the `PATH` there and your key must log in without a prompt. Nothing is
 opened to the network: whoever can SSH in as that user can link, and nobody else. To let a key do
 this and nothing more, put `command="workmate sync",restrict` in front of it in
@@ -395,6 +399,8 @@ TLS proxy (Caddy, nginx, Traefik) in front of the address the server listens on,
 workmate invite                               # on the server: prints a code, good for a day, once
 workmate link wss://your-server/path CODE     # on the device
 ```
+
+Or type the `wss://` address under **Setup → Server**: a field for the code appears beside it.
 
 The device trades the code for a token and uses the token from then on. `workmate devices` lists
 the devices a server knows and `workmate revoke DEVICE` takes a token away.
