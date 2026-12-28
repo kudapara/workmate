@@ -159,19 +159,20 @@ pub fn install(headless: bool) -> Arc<Hub> {
     } else {
         // Pick up where the user left off; Pi sessions found on disk but not yet saved are
         // imported so older work stays reachable too.
-        match sessions::most_recent(&paths::sessions_dir(), &paths::pi_agent_dir()) {
+        // Conversations used to be one JSON file each; bring any that are left into the store.
+        match sessions::adopt_files(&session.journal, &paths::sessions_dir()) {
+            Ok(0) => {}
+            Ok(n) => eprintln!("workmate: moved {n} saved conversations into the journal"),
+            Err(e) => eprintln!("workmate: could not move saved conversations into the journal: {e}"),
+        }
+        match sessions::most_recent(&session.journal, &paths::pi_agent_dir()) {
             Some(stored) => session.restore_session(&stored, now),
             None => session.start_new_session(now),
         }
     }
     if session.transcript.is_empty() {
         let totem = totems::totem(&session.settings.pet);
-        session.transcript.push(workmate_core::session::Line {
-            role: Role::Pet,
-            text: format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name),
-            at: now,
-            steps: Vec::new(),
-        });
+        session.transcript.push(workmate_core::session::Line::new(Role::Pet, format!("{} I am {}, your workmate. Type \"help\" to see what I can do.", totem.praise, totem.name), now));
     }
     let hub = Arc::new(Hub {
         session: Mutex::new(session),
@@ -400,7 +401,8 @@ impl Hub {
     }
 
     /// Previous conversations, newest first, including Pi sessions not yet saved by Workmate.
-    pub fn history(&self) -> Arc<Vec<sessions::SessionSummary>> {
+    /// Takes the session the caller already holds, since reading the list needs its journal.
+    pub fn history(&self, session: &Session) -> Arc<Vec<sessions::SessionSummary>> {
         // Screenshots and demos never show the real history.
         if self.headless {
             return Arc::new(Vec::new());
@@ -411,7 +413,7 @@ impl Hub {
                 return list.clone();
             }
         }
-        let list = Arc::new(sessions::summaries(&paths::sessions_dir(), &paths::pi_agent_dir()));
+        let list = Arc::new(sessions::summaries(&session.journal, &paths::pi_agent_dir()));
         *cached = Some((std::time::Instant::now(), list.clone()));
         list
     }
@@ -422,18 +424,18 @@ impl Hub {
             return;
         }
         let now = now_ms();
-        let stored = {
+        {
             let mut session = self.session();
-            // A conversation nobody has said anything in yet is not worth a file: otherwise every
+            // A conversation nobody has said anything in yet is not worth keeping: otherwise every
             // "New session" and every launch leaves an empty one in the list.
             if !session.transcript.iter().any(|l| l.role == workmate_core::session::Role::User) {
                 return;
             }
             session.session_updated_at = now;
-            session.stored_session(now)
-        };
-        if let Err(e) = sessions::save(&paths::sessions_dir(), &stored) {
-            eprintln!("workmate: could not save session: {e}");
+            let stored = session.stored_session(now);
+            if let Err(e) = sessions::save(&session.journal, &stored) {
+                eprintln!("workmate: could not save session: {e}");
+            }
         }
         *lock(&self.history) = None;
     }
@@ -1674,7 +1676,7 @@ impl Hub {
                 }
                 stored
             };
-            let _ = sessions::save(&paths::sessions_dir(), &stored);
+            let _ = sessions::save(&self.session().journal, &stored);
         }
         if child.job_id.is_some() && !self.watching() {
             let title = if status == "done" { "Background job finished" } else { "Background job stopped" };

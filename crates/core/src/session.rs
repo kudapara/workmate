@@ -35,6 +35,9 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Line {
+    /// Names this line for good, so it can be stored once and found again when its text changes.
+    #[serde(default = "crate::sessions::new_line_id")]
+    pub id: String,
     pub role: Role,
     pub text: String,
     pub at: i64,
@@ -46,7 +49,7 @@ pub struct Line {
 
 impl Line {
     pub fn new(role: Role, text: impl Into<String>, at: i64) -> Line {
-        Line { role, text: text.into(), at, steps: Vec::new() }
+        Line { id: crate::sessions::new_line_id(), role, text: text.into(), at, steps: Vec::new() }
     }
 }
 
@@ -130,7 +133,7 @@ pub enum SummaryFor {
     Thread { id: String, covers: usize },
 }
 
-const MAX_LINES: usize = 200;
+pub(crate) const MAX_LINES: usize = 200;
 const SLEEP_AFTER_MS: i64 = 10 * 60_000;
 const HAPPY_FOR_MS: i64 = 6_000;
 /// A turn with no tool calls that ends sooner than this is a quick answer the user is still
@@ -354,7 +357,7 @@ impl Session {
             self.say(Role::Pet, "I'm in the middle of something. Type \"cancel\" first, then open another session.", now_ms);
             return Vec::new();
         }
-        match crate::sessions::open(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir(), query) {
+        match crate::sessions::open(&self.journal, &crate::paths::pi_agent_dir(), query) {
             Ok(stored) => {
                 let before = self.settings.active_spaces.clone();
                 self.restore_session(&stored, now_ms);
@@ -1111,7 +1114,7 @@ impl Session {
                 }
             }
             Command::Sessions => {
-                let all = crate::sessions::summaries(&crate::paths::sessions_dir(), &crate::paths::pi_agent_dir());
+                let all = crate::sessions::summaries(&self.journal, &crate::paths::pi_agent_dir());
                 if all.is_empty() {
                     self.say(Role::Pet, "No previous sessions yet.", now_ms);
                 } else {
@@ -1791,7 +1794,7 @@ impl Session {
 
     fn say_at(&mut self, index: usize, role: Role, text: String, steps: Vec<crate::progress::Step>, now_ms: i64) {
         let index = index.min(self.transcript.len());
-        self.transcript.insert(index, Line { role, text, at: now_ms, steps });
+        self.transcript.insert(index, Line { steps, ..Line::new(role, text, now_ms) });
         if self.transcript.len() > MAX_LINES {
             let extra = self.transcript.len() - MAX_LINES;
             self.transcript.drain(..extra);

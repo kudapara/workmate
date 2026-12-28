@@ -11,7 +11,8 @@
 //! - Each editable field of a row (`body`, `meta`, `done`, `space_id`) is kept apart: two devices
 //!   changing different fields both win; two changing the same field leave one value everywhere.
 //! - A row that any device removed stays removed, even when another device edited it meanwhile.
-//! - A conversation only grows. Lines added on two devices at once are all kept.
+//! - A conversation keeps every line added on any device, in the order their places give. A
+//!   line changed on two devices at once ends up as one of the two everywhere.
 //!
 //! Nothing here touches the SQLite journal yet: the client engine that copies between the two is
 //! a later step of the plan.
@@ -98,13 +99,15 @@ impl Replica {
         Ok(true)
     }
 
-    /// Add a line to the end of a conversation.
-    pub fn say(&self, conversation: &str, line: &Value) -> Result<(), String> {
+    /// Add a line to a conversation, or replace one already there (its text changed, or it moved).
+    /// `ord` places the line among the others, as in the journal's store; lines with the same
+    /// `ord` are told apart by id.
+    pub fn put_line(&self, conversation: &str, id: &str, ord: i64, line: &Value) -> Result<(), String> {
         // Loro refuses these in a top-level name.
         if conversation.is_empty() || conversation.contains(['/', '\0']) {
             return Err(format!("not a conversation id: {conversation:?}"));
         }
-        self.doc.get_list(lines_of(conversation)).push(line.to_string()).map_err(|e| e.to_string())?;
+        self.doc.get_map(lines_of(conversation)).insert(id, serde_json::json!([ord, line]).to_string()).map_err(|e| e.to_string())?;
         self.doc.commit();
         Ok(())
     }
@@ -115,19 +118,22 @@ impl Replica {
         rows.iter().filter_map(|(id, row)| Some((id.to_string(), entry(id, row)?))).collect()
     }
 
-    /// A conversation's lines, oldest first.
-    pub fn lines(&self, conversation: &str) -> Vec<Value> {
+    /// A conversation's lines in order, each with its id and `ord`.
+    pub fn lines(&self, conversation: &str) -> Vec<(String, i64, Value)> {
         if conversation.is_empty() || conversation.contains(['/', '\0']) {
             return Vec::new();
         }
-        let LoroValue::List(lines) = self.doc.get_list(lines_of(conversation)).get_value() else { return Vec::new() };
-        lines
+        let LoroValue::Map(stored) = self.doc.get_map(lines_of(conversation)).get_value() else { return Vec::new() };
+        let mut lines: Vec<(String, i64, Value)> = stored
             .iter()
-            .filter_map(|line| match line {
-                LoroValue::String(s) => serde_json::from_str(s).ok(),
-                _ => None,
+            .filter_map(|(id, value)| {
+                let LoroValue::String(text) = value else { return None };
+                let (ord, line): (i64, Value) = serde_json::from_str(text).ok()?;
+                Some((id.to_string(), ord, line))
             })
-            .collect()
+            .collect();
+        lines.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        lines
     }
 
     /// How far this replica has got.
@@ -168,9 +174,10 @@ impl Replica {
     }
 }
 
-/// Each conversation is its own top-level list. Were the lists kept inside one shared map, two
-/// devices that each started the same conversation offline would each make a list under the same
-/// key and one device's lines would be lost; top-level lists of the same name are one list.
+/// Each conversation is its own top-level map of lines by id. Were they kept inside one shared
+/// map, two devices that each started the same conversation offline would each make a child
+/// under the same key and one device's lines would be lost; top-level maps of the same name are
+/// one map. A line is one value, so a change to it replaces it whole.
 fn lines_of(conversation: &str) -> String {
     format!("lines:{conversation}")
 }
@@ -249,17 +256,20 @@ mod tests {
     #[test]
     fn a_conversation_started_on_two_devices_keeps_every_line() {
         let (laptop, phone) = (Replica::new(1).unwrap(), Replica::new(2).unwrap());
-        laptop.say("c1", &json!({"who": "you", "text": "from the laptop"})).unwrap();
-        phone.say("c1", &json!({"who": "you", "text": "from the phone"})).unwrap();
-        phone.say("c1", &json!({"who": "mate", "text": "noted"})).unwrap();
+        laptop.put_line("c1", "l1", 100, &json!({"who": "you", "text": "from the laptop"})).unwrap();
+        phone.put_line("c1", "p1", 100, &json!({"who": "you", "text": "from the phone"})).unwrap();
+        phone.put_line("c1", "p2", 200, &json!({"who": "mate", "text": "noted"})).unwrap();
+        meet(&laptop, &phone);
+        // The laptop puts a line between two others and rewrites one, as the session does when
+        // the sentence summing up a turn arrives.
+        laptop.put_line("c1", "l2", 150, &json!({"who": "tool", "text": "Done in 2s"})).unwrap();
+        laptop.put_line("c1", "p2", 200, &json!({"who": "mate", "text": "noted, and done"})).unwrap();
         meet(&laptop, &phone);
 
-        assert_eq!(laptop.lines("c1").len(), 3);
+        let texts: Vec<String> = phone.lines("c1").into_iter().map(|(_, _, line)| line["text"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(texts, ["from the laptop", "from the phone", "Done in 2s", "noted, and done"]);
         assert_eq!(laptop.lines("c1"), phone.lines("c1"));
-        // One device's lines stay together and in order.
-        let from_phone: Vec<_> = laptop.lines("c1").into_iter().filter(|l| l["text"] != "from the laptop").collect();
-        assert_eq!(from_phone[0]["text"], "from the phone");
-        assert_eq!(from_phone[1]["text"], "noted");
+        assert!(laptop.put_line("a/b", "x", 1, &json!({})).is_err());
     }
 
     #[test]
@@ -267,7 +277,7 @@ mod tests {
         let laptop = Replica::new(1).unwrap();
         laptop.add(&Entry { meta: json!({"minutes": 25}), ..note("f1", "Focus", 10) }).unwrap();
         laptop.edit("f1", Edit::Space("shop".into()), 20).unwrap();
-        laptop.say("c1", &json!({"text": "hello"})).unwrap();
+        laptop.put_line("c1", "l1", 100, &json!({"text": "hello"})).unwrap();
 
         for (device, trim) in [(2, false), (3, true)] {
             let bytes = if trim { laptop.trimmed() } else { laptop.snapshot() }.unwrap();
@@ -332,9 +342,12 @@ mod tests {
                         removed.insert(id.clone());
                     }
                 }
+                // A new line, or now and then a change to one that may exist elsewhere already.
                 _ => {
-                    devices[d].say(&format!("c{}", dice.roll(2)), &json!({ "from": d, "step": step })).unwrap();
-                    lines += 1;
+                    let fresh = lines == 0 || dice.roll(4) > 0;
+                    let n = if fresh { lines } else { dice.roll(lines) };
+                    devices[d].put_line(&format!("c{}", n % 2), &format!("l{n}"), dice.roll(50) as i64, &json!({ "from": d, "step": step })).unwrap();
+                    lines += usize::from(fresh);
                 }
             }
             if dice.roll(4) == 0 {

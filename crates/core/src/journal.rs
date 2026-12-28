@@ -228,6 +228,25 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_space ON usage(space_id, created_at);
+CREATE TABLE IF NOT EXISTS conversations (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    pi_session TEXT,
+    parent_id  TEXT,
+    role       TEXT NOT NULL DEFAULT '',
+    space_id   TEXT
+);
+CREATE INDEX IF NOT EXISTS conversations_recent ON conversations(updated_at);
+CREATE TABLE IF NOT EXISTS conversation_lines (
+    conversation_id TEXT NOT NULL,
+    id              TEXT NOT NULL,
+    ord             INTEGER NOT NULL,
+    body            TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, id)
+);
+CREATE INDEX IF NOT EXISTS conversation_lines_order ON conversation_lines(conversation_id, ord);
 CREATE TABLE IF NOT EXISTS jobs (
     id         TEXT PRIMARY KEY,
     space_id   TEXT NOT NULL DEFAULT 'inbox',
@@ -319,6 +338,11 @@ impl Journal {
             std::fs::create_dir_all(parent).map_err(|e| JournalError(e.to_string()))?;
         }
         Self::init(Connection::open(path)?)
+    }
+
+    /// The connection, for the modules of this crate that keep their own tables in the store.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// An in-memory journal, for tests and previews.
