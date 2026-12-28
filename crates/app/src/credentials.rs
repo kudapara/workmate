@@ -370,7 +370,9 @@ mod tests {
         assert_eq!(normalize(" OpenRouter "), "openrouter");
         let path = key_path(&normalize(" OpenRouter ")).unwrap();
         assert_eq!(path.file_name().unwrap(), "openrouter.key");
-        assert!(path.starts_with(paths::data_dir().join("credentials")));
+        // Only the folder's name is checked: another test points the data folder elsewhere
+        // while this one runs, so asking for it a second time can give a different answer.
+        assert_eq!(path.parent().and_then(|dir| dir.file_name()).unwrap(), "credentials");
         assert_eq!(key_path(""), None, "no provider, no file");
     }
 }

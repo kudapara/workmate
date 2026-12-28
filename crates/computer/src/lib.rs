@@ -18,6 +18,7 @@ use cua_driver_sdk::CuaDriver;
 use serde_json::{Value, json};
 use workmate_core::approval::{COMPUTER_ACT, COMPUTER_OBSERVE};
 use workmate_core::decisions::{self, Judged, Shot};
+use workmate_core::lease;
 
 mod decide;
 pub use decide::Decider;
@@ -749,6 +750,31 @@ fn cancelled_request(line: &str) -> Option<String> {
     (message["method"] == "notifications/cancelled").then(|| message["params"]["requestId"].to_string())
 }
 
+/// Takes the screen lease before a call that reads or acts on the screen, waiting a little for
+/// whoever holds it, and keeps it alive until the returned guard is dropped at the end of the
+/// call. Calls that touch nothing on the screen (listing windows, permissions) do not take it.
+/// When there is no journal file to coordinate through (a bare server run), the call is allowed:
+/// the lease is a coordination aid, not an approval gate. A journal that is there but cannot be
+/// read refuses the call instead, since that is when another agent may well hold the screen.
+fn take_screen_lease(tool: &str) -> Result<Option<lease::Held>, String> {
+    if WORKS_WITHOUT_ACCESSIBILITY.contains(&tool) {
+        return Ok(None);
+    }
+    let Some(store) = lease::store(&workmate_core::paths::journal_path())? else {
+        return Ok(None);
+    };
+    let holder = lease::holder_from_env();
+    let space = lease::space_from_env();
+    let wait_secs = std::env::var("WORKMATE_SCREEN_WAIT_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(20).min(300);
+    let held = lease::hold(store, lease::SCREEN, &holder, space.as_deref(), tool, std::time::Duration::from_secs(wait_secs), &stop_requested)?;
+    // Cancelled in the moment the screen came free: a click must not land now, on whatever is
+    // on screen some seconds after the user stopped it.
+    if stop_requested() {
+        return Err("Stopped: the user cancelled.".into());
+    }
+    Ok(Some(held))
+}
+
 /// Handles one JSON-RPC message. Notifications produce no reply.
 fn handle(computer: &mut Option<Result<Computer, String>>, message: &Value) -> Option<Value> {
     let id = message.get("id").cloned()?;
@@ -779,9 +805,12 @@ fn handle(computer: &mut Option<Result<Computer, String>>, message: &Value) -> O
             } else if !workmate_core::mcp::tool_allowed(workmate_core::mcp::env_tools().as_deref(), name) {
                 failure(format!("{name} is not available in this space."))
             } else {
-                match computer.get_or_insert_with(Computer::start) {
-                    Ok(computer) => computer.call(name, &args),
-                    Err(e) => failure(format!("computer use is unavailable: {e}")),
+                match take_screen_lease(name) {
+                    Err(busy) => failure(busy),
+                    Ok(_lease) => match computer.get_or_insert_with(Computer::start) {
+                        Ok(computer) => computer.call(name, &args),
+                        Err(e) => failure(format!("computer use is unavailable: {e}")),
+                    },
                 }
             }
         }

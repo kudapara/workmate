@@ -71,6 +71,11 @@ pub struct Settings {
     /// When the work log was last looked at, in milliseconds since the epoch: what ended after
     /// this is shown as new.
     pub worklog_seen_at: i64,
+    /// Global daily spend cap in USD; `None` means unlimited. Spaces inherit it unless they set
+    /// their own.
+    pub daily_budget_usd: Option<f64>,
+    /// Global monthly spend cap in USD; `None` means unlimited.
+    pub monthly_budget_usd: Option<f64>,
     /// Spaces open on this machine, oldest first. The last one is the current space: journal
     /// writes go there, and reads cover every open space. Empty is the main hub (all spaces).
     /// Machine-local, so it is not synced with the spaces themselves.
@@ -109,6 +114,8 @@ impl Default for Settings {
             queue_while_busy: false,
             panel_size: None,
             worklog_seen_at: 0,
+            daily_budget_usd: None,
+            monthly_budget_usd: None,
             active_spaces: Vec::new(),
         }
     }
