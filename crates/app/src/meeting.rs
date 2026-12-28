@@ -25,7 +25,7 @@ pub struct State;
 /// The words for the status line while a meeting is being listened to.
 pub fn status(s: &Session, now: i64) -> Option<String> {
     let live = s.meeting.as_ref()?;
-    Some(format!("MEETING {} · {} LINES", workmate_core::meeting::clock(now - live.started_at), live.lines))
+    Some(format!("Listening {} · {} lines", workmate_core::meeting::clock(now - live.started_at), live.lines))
 }
 
 #[cfg(not(feature = "voice"))]

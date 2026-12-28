@@ -360,6 +360,10 @@ pub const SUGGESTIONS: &[Suggestion] = &[
 /// once a command that takes text has been begun and is being filled in.
 pub fn suggest(typed: &str) -> Vec<&'static Suggestion> {
     let typed = typed.trim_start().to_lowercase();
+    // A slash asks for the list itself: every command, narrowed by what follows it.
+    if let Some(rest) = typed.strip_prefix('/') {
+        return if rest.contains('\n') { Vec::new() } else { SUGGESTIONS.iter().filter(|s| s.fill.starts_with(rest.trim_start())).collect() };
+    }
     if typed.is_empty() || typed.len() > 24 || typed.contains('\n') {
         return Vec::new();
     }
@@ -392,6 +396,8 @@ mod tests {
     #[test]
     fn suggestions_follow_what_is_typed_and_every_one_parses_as_its_command() {
         assert!(suggest("").is_empty());
+        assert_eq!(suggest("/").len(), SUGGESTIONS.len(), "a slash lists every command");
+        assert_eq!(suggest("/no").iter().map(|s| s.fill).collect::<Vec<_>>(), vec!["note: "]);
         assert_eq!(suggest("no").iter().map(|s| s.fill).collect::<Vec<_>>(), vec!["note: "]);
         assert!(suggest("to").iter().any(|s| s.fill == "todos"));
         assert!(suggest("what is still open from this morning").is_empty());

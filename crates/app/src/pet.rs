@@ -1,10 +1,6 @@
 //! The pet on screen: frames of pixel art from `sprite`, shown crisp at a whole-number scale.
 
-use rune::{Beat, El, el};
-
-/// A slow pulse for status lights. A sequence and not `LoopSpec::opacity`: an opacity loop
-/// redraws at the display's full rate whatever `fps` it is given.
-pub static PULSE: [Beat; 3] = [Beat::new(0.0), Beat::new(1.4).opacity(0.45), Beat::new(2.8)];
+use rune::{El, el};
 
 /// One frame of the pixel-art pet, `scale` points per art pixel. Frames are drawn once and kept.
 pub fn sprite(id: &str, pose: crate::sprite::Pose, frame: usize, facing_left: bool, scale: f32) -> El {

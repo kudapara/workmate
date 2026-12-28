@@ -1019,25 +1019,26 @@ impl Session {
         }
     }
 
-    /// A few words on what is happening, for the status line.
+    /// A few words on what is happening, for the status line: plain words, in sentence case.
     pub fn status(&self, now_ms: i64) -> String {
         if let Some(home) = self.remote_home() {
-            let name = self.device_name(&home).to_uppercase();
+            let name = self.device_name(&home);
             match &self.remote {
                 Some(remote) if remote.busy => return format!("{name}: {}", remote.status),
-                _ if !self.remote_sent.is_empty() => return format!("SENT TO {name}"),
+                _ if !self.remote_sent.is_empty() => return format!("Sent to {name}"),
                 _ => {}
             }
         }
         match (&self.activity, &self.pomodoro.phase) {
-            (Activity::Asking, _) => "AWAITING APPROVAL".into(),
-            (Activity::Working(what), _) => format!("RUNNING {}", what.to_uppercase()),
-            (Activity::Thinking, _) => "THINKING".into(),
-            (Activity::Idle, pomodoro::Phase::Focus { .. }) => format!("FOCUS {}", self.pomodoro.clock(now_ms)),
-            (Activity::Idle, pomodoro::Phase::Break { .. }) => format!("BREAK {}", self.pomodoro.clock(now_ms)),
+            (Activity::Asking, _) => "Waiting for your OK".into(),
+            (Activity::Working(what), _) => doing(what),
+            (Activity::Thinking, _) => "Thinking".into(),
+            (Activity::Idle, pomodoro::Phase::Focus { .. }) => format!("Focus {}", self.pomodoro.clock(now_ms)),
+            (Activity::Idle, pomodoro::Phase::Break { .. }) => format!("Break {}", self.pomodoro.clock(now_ms)),
             (Activity::Idle, pomodoro::Phase::Idle) => match self.mood(now_ms) {
-                Mood::Sleeping => "RESTING".into(),
-                _ => "STANDING BY".into(),
+                Mood::Sleeping => "Resting".into(),
+                Mood::Happy => "Done".into(),
+                _ => "Standing by".into(),
             },
         }
     }
@@ -1720,6 +1721,9 @@ impl Session {
                     self.say(Role::System, format!("The model request failed: {error}"), now_ms);
                     self.turn_error = Some(error);
                 }
+                if let Some(usage) = &usage {
+                    self.progress.spent(usage.cost_usd);
+                }
                 if let Some((status, space)) = usage.as_ref().and_then(|usage| self.meter(usage, now_ms)) {
                     // Not stopped here: this may be the final reply, with the work complete. The
                     // turn is stopped when it next reaches for a tool (see the top of `on_agent`).
@@ -2116,6 +2120,59 @@ impl Session {
     pub fn dismiss_sticky(&mut self, id: &str, now_ms: i64) {
         self.journal.set_done(id, true, now_ms).ok();
     }
+
+    /// Puts a dismissed sticky note back.
+    pub fn restore_sticky(&mut self, id: &str, now_ms: i64) {
+        self.journal.set_done(id, false, now_ms).ok();
+    }
+
+    /// Changes one setting of a space from its editor, which saves as it is typed in: the same
+    /// change as `space set`, without a line in the conversation for every keystroke. `brief`
+    /// is a key here too. An error is what is wrong with the value, to show beside its box.
+    pub fn edit_space(&mut self, id: &str, key: &str, value: &str, now_ms: i64) -> Result<Vec<Effect>, String> {
+        let space = self.journal.spaces(false).map_err(|e| e.to_string())?.into_iter().find(|s| s.id == id).ok_or_else(|| "That space is gone.".to_owned())?;
+        let key = key.to_lowercase();
+        let current = self.current_space().is_some_and(|s| s.id == space.id);
+        // Only what the running agent was started from needs a restart (see `space set`).
+        let restarts = current && !matches!(key.as_str(), "totem" | "pet-name" | "name" | "color" | "colour" | "greeting" | "purpose" | "budget" | "daily-budget" | "monthly-budget" | "summary-model" | "summarizer");
+        if restarts && self.is_busy() {
+            return Err("I'm in the middle of something, and this change restarts me. It will be saved when you edit it again after I finish.".into());
+        }
+        let updated = if key == "brief" {
+            Space { brief: value.trim().to_owned(), ..space }
+        } else {
+            self.configure_space(space, &key, value)?
+        };
+        self.journal.save_space(updated, now_ms).map_err(|e| e.to_string())?;
+        if current {
+            self.policy.always_allow = self.resolved().always_allow;
+        }
+        Ok(if restarts { vec![Effect::RestartAgent] } else { Vec::new() })
+    }
+
+    /// Brings an archived space back, for Undo. Its background jobs were stopped when it was
+    /// archived and stay stopped; `reenter` opens it again when it had been open.
+    pub fn restore_space(&mut self, id: &str, reenter: bool, now_ms: i64) -> Vec<Effect> {
+        if !self.journal.restore_space(id, now_ms).unwrap_or(false) {
+            return Vec::new();
+        }
+        if reenter && !self.is_busy() && !self.settings.active_spaces.iter().any(|s| s == id) {
+            self.settings.active_spaces.push(id.to_owned());
+            self.spaces_changed();
+            return vec![Effect::SaveSettings, Effect::RestartAgent];
+        }
+        Vec::new()
+    }
+}
+
+/// What the agent is doing with a tool, in plain words: "Running a command", not the tool's name.
+fn doing(tool: &str) -> String {
+    match tool {
+        "bash" | "powershell" => "Running a command".into(),
+        "read" | "ls" | "grep" | "find" => "Reading files".into(),
+        "write" | "edit" => "Changing a file".into(),
+        other => format!("Using {}", other.replace("mcp__", "").replace("__", " ").replace('_', " ")),
+    }
 }
 
 /// How the agent may use the screen, which decides what its system prompt says about it.
@@ -2326,7 +2383,7 @@ mod tests {
         assert_eq!(effects, vec![Effect::Notify { title: "Workmate needs your approval".into(), body: "bash: rm  old.zip".into() }]);
         assert_eq!(s.activity, Activity::Asking);
         assert_eq!(s.mood(T0), Mood::Alert);
-        assert_eq!(s.status(T0), "AWAITING APPROVAL");
+        assert_eq!(s.status(T0), "Waiting for your OK");
 
         let effects = s.resolve_gate(true, true, T0 + 1);
         assert_eq!(effects, vec![Effect::SaveSettings, Effect::AnswerGate { request_id: "g2".into(), allow: true }]);
@@ -2610,7 +2667,7 @@ mod tests {
         s.start_remote_session("server", T0);
         let conversation = s.session_id.clone();
         let gate = RemoteGate { tool: "bash".into(), input: json!({"command": "hostname"}), summary: "bash: hostname".into() };
-        assert!(s.remote_status(RemoteStatus { conversation: conversation.clone(), busy: true, status: "AWAITING APPROVAL".into(), gate: Some(gate), streaming: String::new() }));
+        assert!(s.remote_status(RemoteStatus { conversation: conversation.clone(), busy: true, status: "Waiting for your OK".into(), gate: Some(gate), streaming: String::new() }));
         assert_eq!(s.gates.len(), 1);
         // Nothing is answered here: this device's agent never asked. The home device is told,
         // and the card stays until it says the approval is no longer waiting.
@@ -2904,7 +2961,7 @@ mod tests {
         let mut s = session();
         s.submit("pomodoro 25 on the auth bug", T0);
         assert_eq!(s.mood(T0), Mood::Focused);
-        assert_eq!(s.status(T0 + 60_000), "FOCUS 24:00");
+        assert_eq!(s.status(T0 + 60_000), "Focus 24:00");
         assert_eq!(s.tick(T0 + 60_000), (vec![], false));
         let (effects, changed) = s.tick(T0 + 25 * 60_000);
         assert!(changed);
@@ -2932,7 +2989,7 @@ mod tests {
         s.journal.push_request("pomodoro_start", json!({"minutes": 15, "topic": "review"}), T0).unwrap();
         let (_, changed) = s.tick(T0);
         assert!(changed);
-        assert_eq!(s.status(T0), "FOCUS 15:00");
+        assert_eq!(s.status(T0), "Focus 15:00");
         s.journal.push_request("pomodoro_stop", json!({}), T0).unwrap();
         s.tick(T0 + 1);
         assert!(!s.pomodoro.is_running());
@@ -2943,7 +3000,7 @@ mod tests {
         let mut s = session();
         assert_eq!(s.mood(T0 + 60_000), Mood::Calm);
         assert_eq!(s.mood(T0 + 11 * 60_000), Mood::Sleeping);
-        assert_eq!(s.status(T0 + 11 * 60_000), "RESTING");
+        assert_eq!(s.status(T0 + 11 * 60_000), "Resting");
         s.submit("help", T0 + 11 * 60_000);
         assert_eq!(s.mood(T0 + 11 * 60_000 + 1), Mood::Calm);
     }

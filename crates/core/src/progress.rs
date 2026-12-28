@@ -36,6 +36,8 @@ pub struct Progress {
     steps: u32,
     failed: u32,
     last_error: Option<String>,
+    /// What the turn's model calls have cost so far, in dollars.
+    cost_usd: f64,
     live: String,
     /// What each call was, in order, for the end-of-turn summary. Dropped when the turn is reset.
     log: Vec<Step>,
@@ -285,6 +287,13 @@ impl Progress {
         true
     }
 
+    /// Adds what one model call cost to the turn's total, which the finished line reports.
+    pub fn spent(&mut self, cost_usd: f64) {
+        if self.is_active() && cost_usd > 0.0 {
+            self.cost_usd += cost_usd;
+        }
+    }
+
     /// The single live line shown while tools are running, if there is anything to report.
     pub fn live_line(&self) -> Option<&str> {
         (self.is_active() && self.has_steps() && !self.live.is_empty()).then_some(self.live.as_str())
@@ -297,6 +306,9 @@ impl Progress {
         }
         let since = now_ms.saturating_sub(self.started_at.unwrap_or(now_ms));
         let mut line = format!("{} in {} · {}", if aborted { "Stopped" } else { "Done" }, elapsed(since), self.counts());
+        if self.cost_usd >= 0.005 {
+            line.push_str(&format!(" · ${:.2}", self.cost_usd));
+        }
         if let Some(error) = &self.last_error {
             line.push_str(&format!(" · last error: {error}"));
         }

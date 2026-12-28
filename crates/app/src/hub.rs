@@ -309,10 +309,15 @@ impl Hub {
         }
     }
 
-    /// Opens the console window on its Setup tab.
+    /// Opens the console window on Settings.
     pub fn open_setup(&self) {
+        self.open_console_at(crate::ui::Tab::Settings);
+    }
+
+    /// Opens the console window on one of its places.
+    pub fn open_console_at(&self, tab: crate::ui::Tab) {
         if let Some(console) = self.console() {
-            console.update(|ui, _| ui.tab = crate::ui::Tab::Setup);
+            console.update(move |ui, _| ui.tab = tab);
         }
         self.open_console();
     }
@@ -516,7 +521,7 @@ impl Hub {
                 let status = match (&outcome, &gate) {
                     (Some(Ok(())), _) => "Finished".to_owned(),
                     (Some(Err(_)), _) => "Failed".to_owned(),
-                    (None, Some(_)) => "Waiting for approval".to_owned(),
+                    (None, Some(_)) => "Waiting for your OK".to_owned(),
                     (None, None) => match &session.agent {
                         AgentStatus::Ready if session.is_busy() => "Working".to_owned(),
                         AgentStatus::Ready => {
@@ -714,8 +719,36 @@ impl Hub {
         self.nudge();
     }
 
-    pub fn dismiss_sticky(&self, id: &str) {
+    pub fn dismiss_sticky(self: &Arc<Self>, id: &str) {
         self.session().dismiss_sticky(id, now_ms());
+        // Where it had been put down goes with it.
+        if self.session().settings.sticky_at.contains_key(id) {
+            let id = id.to_owned();
+            self.update_settings(move |s| {
+                s.sticky_at.remove(&id);
+            });
+        }
+        self.nudge();
+    }
+
+    /// Puts a dismissed sticky note back, for Undo.
+    pub fn restore_sticky(&self, id: &str) {
+        self.session().restore_sticky(id, now_ms());
+        self.nudge();
+    }
+
+    /// Changes one setting of a space from its editor, quietly: no line in the conversation.
+    pub fn edit_space(self: &Arc<Self>, id: &str, key: &str, value: &str) -> Result<(), String> {
+        let effects = self.session().edit_space(id, key, value, now_ms())?;
+        self.run(effects);
+        self.nudge();
+        Ok(())
+    }
+
+    /// Brings an archived space back, for Undo.
+    pub fn restore_space(self: &Arc<Self>, id: &str, reenter: bool) {
+        let effects = self.session().restore_space(id, reenter, now_ms());
+        self.run(effects);
         self.nudge();
     }
 

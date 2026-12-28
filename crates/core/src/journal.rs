@@ -925,6 +925,14 @@ impl Journal {
         )? > 0)
     }
 
+    /// Brings an archived space back. True when there was one to bring back.
+    pub fn restore_space(&self, id: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE spaces SET deleted_at = NULL, updated_at = ?2, version = version + 1 WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id, now_ms],
+        )? > 0)
+    }
+
     /// Leaves a request for the running app (used by the MCP process).
     pub fn push_request(&self, action: &str, payload: serde_json::Value, now_ms: i64) -> Result<()> {
         self.conn.execute(

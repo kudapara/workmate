@@ -52,6 +52,10 @@ pub struct Settings {
     pub computer_use: bool,
     /// Whether the pet wanders along the screen by itself. Off, it stays where it is put.
     pub roam: bool,
+    /// Where each sticky note was last put down on this machine's screen, by entry id, in points.
+    pub sticky_at: std::collections::BTreeMap<String, [f32; 2]>,
+    /// The look on this machine: "light", "dark", or empty to follow the system.
+    pub appearance: String,
     /// Where the pet was last left, as fractions of the screen's free width and height.
     pub pet_at: Option<[f32; 2]>,
     /// How long the chat model reasons before each reply: off, minimal, low, medium or high.
@@ -110,6 +114,8 @@ impl Default for Settings {
             agent_cwd: String::new(),
             computer_use: false,
             roam: true,
+            appearance: String::new(),
+            sticky_at: Default::default(),
             pet_at: None,
             thinking: "low".to_owned(),
             sync_server: String::new(),
@@ -133,7 +139,7 @@ impl Default for Settings {
 /// (see `docs/sync-plan.md`). Permissions are here on purpose: allowing a command on one
 /// machine must never allow it on another.
 pub const MACHINE_LOCAL: &[&str] = &[
-    "pet_at", "panel_size", "active_spaces", "pi_path", "agent_cwd", "hotkey", "talk_hotkey", "always_allow", "computer_use",
+    "pet_at", "panel_size", "appearance", "sticky_at", "active_spaces", "pi_path", "agent_cwd", "hotkey", "talk_hotkey", "always_allow", "computer_use",
     "meeting_detect", "meeting_auto", "meeting_calendar", "max_children", "sync_server",
 ];
 
