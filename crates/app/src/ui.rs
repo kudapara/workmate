@@ -130,6 +130,11 @@ pub struct Ui {
     /// What is being looked for in the Journal and Sessions tabs.
     pub journal_input: TextEdit,
     pub session_input: TextEdit,
+    /// Setup: the server's address as typed, the code it gave for this device, and what came
+    /// of the last try.
+    pub server_input: TextEdit,
+    pub invite_input: TextEdit,
+    pub server_said: String,
     pub shelf: Shelf,
     /// Which work the Log tab shows: all of it, or one kind.
     pub log_shelf: Option<Nature>,
@@ -187,6 +192,7 @@ impl Ui {
             let s = hub.session();
             (s.settings.daily_budget_usd, s.settings.monthly_budget_usd)
         };
+        let server = shown_address(&hub.session().settings.sync_server);
         let [panel_w, transcript_h] = hub.session().settings.panel_size.unwrap_or([PANEL_W, TRANSCRIPT_H]);
         let (panel_w, transcript_h) = (panel_w.clamp(PANEL_MIN_W, PANEL_MAX_W), transcript_h.clamp(TRANSCRIPT_MIN_H, TRANSCRIPT_MAX_H));
         Ui {
@@ -216,6 +222,9 @@ impl Ui {
             named_key_secret: TextEdit::new(""),
             journal_input: TextEdit::new(""),
             session_input: TextEdit::new(""),
+            server_input: TextEdit::new(server),
+            invite_input: TextEdit::new(""),
+            server_said: String::new(),
             shelf: Shelf::All,
             log_shelf: None,
             log_seen: 0,
@@ -1568,14 +1577,61 @@ fn agents_tab(ui: &Ui, s: &Session, tint: Color) -> El {
     col().key("agents").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
 }
 
-/// Where this device stands with its server, and how to get one.
-fn server_note(ui: &Ui, s: &Session) -> String {
-    let address = s.settings.sync_server.trim();
-    if address.is_empty() {
-        return "No server. A server is Workmate running on a machine that is always on: your journal is the same on every device linked to it, and a conversation started there can be carried on from any of them. On that machine run \"workmate serve\". Then here, in a terminal, run \"workmate link ssh://you@that-machine\" and restart Workmate.".into();
+/// A server's address the way it is typed: SSH, the usual kind, without its prefix.
+fn shown_address(address: &str) -> String {
+    let address = address.trim();
+    address.strip_prefix("ssh://").unwrap_or(address).to_owned()
+}
+
+fn save_server(ui: &mut Ui) {
+    let invite = std::mem::take(&mut ui.invite_input.text);
+    ui.invite_input.clear();
+    ui.server_said = match ui.hub.link_server(&ui.server_input.text, &invite) {
+        Ok(address) => {
+            ui.server_input = TextEdit::new(shown_address(&address));
+            String::new()
+        }
+        Err(why) => why,
+    };
+}
+
+/// Setup's part for the server: where it is, how the connection is doing, and leaving it.
+fn server_section(ui: &Ui, s: &Session, tint: Color) -> El {
+    let linked = !s.settings.sync_server.trim().is_empty();
+    let connected = ui.hub.server().is_some();
+    let typed = ui.server_input.text.trim();
+    let mut all = section("Server", tint)
+        .child(text("A server is Workmate running on a machine that is always on. Your journal is the same on every device linked to it, and a conversation started there keeps going when this computer sleeps.").font(theme::BODY).color(dim()).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(field("server-address", "Server address", &ui.server_input, "Server address, e.g. you@your-server", |ui| &mut ui.server_input, false))
+                .child(button("server-save", if linked { "Reconnect" } else { "Connect" }, tint).on_press(save_server)),
+        );
+    // Only a server reached over the web asks for a code; one reached over SSH knows this computer by its key.
+    if typed.starts_with("ws") {
+        all = all.child(row().w_full().gap(8.0).child(field("server-invite", "Invitation code", &ui.invite_input, "Invitation code from the server (first time only)", |ui| &mut ui.invite_input, false)));
     }
     let state = ui.hub.link_state();
-    format!("{address}\n{}", if state.is_empty() { "Connecting." } else { state.as_str() })
+    let (color, note) = if !ui.server_said.is_empty() {
+        (theme::c(theme::AMBER), ui.server_said.clone())
+    } else if !linked {
+        (dim(), "Not linked to a server. The machine has to be running Workmate (\"workmate serve\") and has to accept this computer over SSH. Then type its address above, the way you would for SSH, and press Connect.".to_owned())
+    } else if connected {
+        (theme::c(theme::GREEN), state)
+    } else {
+        (theme::c(theme::AMBER), if state.is_empty() { "Connecting.".to_owned() } else { state })
+    };
+    all = all.child(text(note).font(theme::BODY).color(color).wrap());
+    if linked {
+        all = all.child(row().gap(10.0).items_center().child(button("server-unlink", "Disconnect from server", theme::c(theme::RED)).on_press(|ui: &mut Ui| {
+            ui.hub.unlink_server();
+            ui.server_input.clear();
+            ui.server_said = "No longer linked. What was shared so far stays on this computer.".into();
+        })));
+    }
+    all
 }
 
 /// Previous conversations, newest first: open one to continue it, or start a new one.
@@ -2140,7 +2196,7 @@ fn setup_tab(ui: &Ui, s: &Session, tint: Color) -> El {
                 .child(text("Workers get a fresh conversation, the same tools, and their own approval prompts (auto-approve, when on, covers them too); only their final report and a receipt return. Depth 1 means workers cannot delegate again. Each further worker counts against the limit; changing this restarts the agent.").font(theme::BODY).color(dim()).wrap()),
         )
         .child(more_models)
-        .child(section("Server", tint).child(text(server_note(ui, s)).font(theme::BODY).color(dim()).wrap()));
+        .child(server_section(ui, s, tint));
     col().key("setup").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
 }
 

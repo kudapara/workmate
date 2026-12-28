@@ -157,6 +157,13 @@ pub enum RemoteAsk {
     Stop,
     /// Answer the approval that is waiting.
     Gate { allow: bool },
+    /// Turn auto-approval on or off where the conversation runs: that device decides what its
+    /// agent may do, so the switch has to be thrown there.
+    Yolo { on: bool },
+    /// Something a newer Workmate asks that this one does not know. It is ignored, and the
+    /// connection stays up.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The request id of the stand-in for an approval that waits on another device.
@@ -1123,7 +1130,12 @@ impl Session {
         if let (Command::Ask(text), Some(home)) = (&parsed, self.remote_home()) {
             let id = crate::sessions::new_line_id();
             self.remote_sent.push((id.clone(), text.clone(), false));
-            effects.push(Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Say { id, text: text.clone(), fresh: self.remote_fresh() } });
+            effects.push(Effect::Remote { home: home.clone(), conversation: self.session_id.clone(), ask: RemoteAsk::Say { id, text: text.clone(), fresh: self.remote_fresh() } });
+            // Auto-approval turned on here holds there too, even if that device has restarted
+            // since or the conversation is new to it.
+            if self.policy.yolo {
+                effects.push(Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Yolo { on: true } });
+            }
             return effects;
         }
         self.say(Role::User, input.trim(), now_ms);
@@ -1284,7 +1296,8 @@ impl Session {
                 }
             }
             Command::Yolo(on) => {
-                if on == self.policy.yolo {
+                // The device a conversation runs on is told again even so: it may not have heard.
+                if on == self.policy.yolo && self.remote_home().is_none() {
                     self.say(Role::Pet, if on { "Yolo mode is already on." } else { "Yolo mode is already off." }, now_ms);
                 } else {
                     effects.extend(self.set_yolo(on, now_ms));
@@ -1599,6 +1612,12 @@ impl Session {
     pub fn set_yolo(&mut self, on: bool, now_ms: i64) -> Vec<Effect> {
         self.last_input_at = now_ms;
         self.policy.yolo = on;
+        // A conversation at home on another device has its approvals decided there. The card
+        // here is a stand-in for the one waiting there: it stays until that device says it has
+        // been answered, and that device says in the conversation that the mode changed.
+        if let Some(home) = self.remote_home() {
+            return vec![Effect::Remote { home, conversation: self.session_id.clone(), ask: RemoteAsk::Yolo { on } }];
+        }
         let mut effects = Vec::new();
         if on {
             let gates: Vec<PendingGate> = self.gates.drain(..).collect();
@@ -2582,6 +2601,37 @@ mod tests {
         assert_eq!(s.on_agent(after, T0 + 5).len(), 1);
         assert_eq!(s.gates.len(), 1, "asks again once yolo is off");
         assert_eq!(s.policy.yolo, false);
+    }
+
+    #[test]
+    fn yolo_in_a_conversation_at_home_elsewhere_is_thrown_there() {
+        let mut s = session();
+        s.device = "desk".into();
+        s.start_remote_session("server", T0);
+        let conversation = s.session_id.clone();
+        let gate = RemoteGate { tool: "bash".into(), input: json!({"command": "hostname"}), summary: "bash: hostname".into() };
+        assert!(s.remote_status(RemoteStatus { conversation: conversation.clone(), busy: true, status: "AWAITING APPROVAL".into(), gate: Some(gate), streaming: String::new() }));
+        assert_eq!(s.gates.len(), 1);
+        // Nothing is answered here: this device's agent never asked. The home device is told,
+        // and the card stays until it says the approval is no longer waiting.
+        let yolo = |on| Effect::Remote { home: "server".into(), conversation: conversation.clone(), ask: RemoteAsk::Yolo { on } };
+        assert_eq!(s.set_yolo(true, T0 + 1), vec![yolo(true)]);
+        assert!(s.policy.yolo);
+        assert_eq!(s.gates.len(), 1);
+        assert!(s.remote_status(RemoteStatus { conversation: conversation.clone(), busy: true, status: "WORKING".into(), gate: None, streaming: String::new() }));
+        assert!(s.gates.is_empty());
+        // Typed again, it is sent again; and it goes with every message while it is on.
+        assert_eq!(s.submit("yolo", T0 + 2), vec![yolo(true)]);
+        let sent = s.submit("carry on", T0 + 3);
+        assert!(matches!(&sent[..], [Effect::Remote { ask: RemoteAsk::Say { .. }, .. }, last] if *last == yolo(true)), "{sent:?}");
+        assert_eq!(s.submit("yolo off", T0 + 4), vec![yolo(false)]);
+        assert_eq!(s.submit("carry on", T0 + 5).len(), 1);
+    }
+
+    #[test]
+    fn an_ask_from_a_newer_workmate_is_read_as_unknown() {
+        assert_eq!(serde_json::from_str::<RemoteAsk>(r#"{"ask":"teleport","to":"mars"}"#).unwrap(), RemoteAsk::Unknown);
+        assert_eq!(serde_json::from_str::<RemoteAsk>(r#"{"ask":"yolo","on":true}"#).unwrap(), RemoteAsk::Yolo { on: true });
     }
 
     #[test]

@@ -210,7 +210,14 @@ impl Hub {
                         // Anything typed while the line was down, or sent and never answered,
                         // goes again under the same id: the home device takes it once.
                         match session.remote_home() {
-                            Some(home) => session.remote_sent.iter().filter(|(_, _, taken)| !taken).map(|(id, text, _)| Effect::Remote { home: home.clone(), conversation: session.session_id.clone(), ask: RemoteAsk::Say { id: id.clone(), text: text.clone(), fresh: session.remote_fresh() } }).collect(),
+                            Some(home) => {
+                                let mut unsent: Vec<Effect> = session.remote_sent.iter().filter(|(_, _, taken)| !taken).map(|(id, text, _)| Effect::Remote { home: home.clone(), conversation: session.session_id.clone(), ask: RemoteAsk::Say { id: id.clone(), text: text.clone(), fresh: session.remote_fresh() } }).collect();
+                                // Auto-approval turned on while the line was down reaches it now.
+                                if session.policy.yolo {
+                                    unsent.push(Effect::Remote { home, conversation: session.session_id.clone(), ask: RemoteAsk::Yolo { on: true } });
+                                }
+                                unsent
+                            }
                             None => Vec::new(),
                         }
                     };
@@ -255,6 +262,11 @@ impl Hub {
             }
             RemoteAsk::Stop if self.session().session_id == conversation => self.cancel(),
             RemoteAsk::Gate { allow } if self.session().session_id == conversation => self.resolve_gate_for(None, allow, false),
+            // Told twice is told once: a desktop repeats it with what it sends.
+            RemoteAsk::Yolo { on } if self.session().session_id == conversation && self.session().policy.yolo != on => {
+                self.set_yolo(on);
+                self.sync(Vec::new());
+            }
             _ => {}
         }
     }
@@ -302,7 +314,7 @@ impl Hub {
             Some(frame) => self.post(vec![frame]),
             // Kept, and sent when the connection is back (see `Event::Linked`).
             None => {
-                if let RemoteAsk::Say { .. } = ask {
+                if let RemoteAsk::Say { .. } | RemoteAsk::Yolo { .. } = ask {
                     let mut session = self.session();
                     let name = session.device_name(home);
                     session.note_once(Role::System, format!("Not connected to {name}. This will be sent when the connection is back."), now_ms());
@@ -330,6 +342,38 @@ impl Hub {
     /// Whether the server is connected right now, and its id and name.
     pub fn server(&self) -> Option<(String, String)> {
         lock(&self.link).as_ref().and_then(|link| link.node.linked().into_iter().next()).filter(|_| !self.serving)
+    }
+
+    /// Names the server this device links to, from what was typed in Setup, and connects to it
+    /// now. `invite` is the code a WebSocket server gave for this device; blank keeps the one
+    /// already held. Returns the address as it was kept.
+    pub fn link_server(self: &Arc<Self>, typed: &str, invite: &str) -> Result<String, String> {
+        let address = read_address(typed)?;
+        let moved = self.session().settings.sync_server.trim() != address;
+        if moved || !invite.trim().is_empty() {
+            mirror::set_note(&self.session().journal, "invite", invite.trim()).map_err(|e| e.to_string())?;
+        }
+        self.update_settings(|s| s.sync_server = address.clone());
+        self.redial("Connecting.");
+        Ok(address)
+    }
+
+    /// Stops linking to a server. What was shared so far stays on this device.
+    pub fn unlink_server(self: &Arc<Self>) {
+        self.update_settings(|s| s.sync_server.clear());
+        self.redial("");
+    }
+
+    /// Drops the line to the server, so the one in the settings now is dialled afresh.
+    fn redial(self: &Arc<Self>, state: &str) {
+        let open: Vec<Conn> = lock(&self.link).as_ref().map(|link| link.wires.keys().copied().collect()).unwrap_or_default();
+        for conn in open {
+            self.hang_up(conn);
+        }
+        if let Some(link) = lock(&self.link).as_mut() {
+            link.state = state.to_owned();
+        }
+        self.nudge();
     }
 
     /// Starts a conversation that lives on the server.
@@ -554,13 +598,50 @@ pub fn parse_address(address: &str) -> Result<Address, String> {
     }
 }
 
+/// What someone typed for a server, as an address. `you@your-server`, the way it is written
+/// for SSH, means SSH; so does a pasted `ssh you@your-server`.
+pub fn read_address(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Err("Type the server's address first. It looks like you@your-server.".into());
+    }
+    let address = if typed.contains("://") { typed.to_owned() } else { format!("ssh://{}", typed.strip_prefix("ssh ").unwrap_or(typed).trim()) };
+    parse_address(&address).map_err(|_| format!("\"{typed}\" does not look like a server address. It should look like you@your-server."))?;
+    Ok(address)
+}
+
+/// What ssh or the far end complained of, in words for someone who does not use a terminal.
+/// A complaint that is not recognised is shown as it came.
+fn plain_ssh_error(line: &str) -> String {
+    let lower = line.to_lowercase();
+    let said = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    let plain = if said(&["permission denied", "too many authentication failures"]) {
+        "The server did not let this computer in. It has to know this computer's SSH key first: ask whoever looks after the server to add it."
+    } else if said(&["could not resolve hostname", "name or service not known"]) {
+        "No machine was found at that address. Check the spelling."
+    } else if said(&["connection refused", "timed out", "no route to host", "network is unreachable"]) {
+        "The server could not be reached. Check that it is switched on and that this computer is online."
+    } else if said(&["host key verification failed", "remote host identification has changed"]) {
+        "The machine at that address is not the one this computer connected to before. Check with whoever looks after the server before going on."
+    } else if said(&["no server is running here"]) {
+        "Workmate is on that machine but is not running. Start it there with: workmate serve"
+    } else if said(&["command not found", "not recognized"]) {
+        "Workmate is not installed on that machine."
+    } else {
+        return line.to_owned();
+    };
+    plain.to_owned()
+}
+
 /// Connects to `address` and carries the link until it drops.
 fn connect(hub: &Arc<Hub>, address: &Address) -> Result<(), String> {
     match address {
         Address::Ssh { target, port } => {
             let mut command = std::process::Command::new("ssh");
             // Never a prompt: there is nobody at this pipe to answer one.
-            command.args(["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3"]);
+            // A server seen for the first time is taken at its word and remembered, since there
+            // is nobody to ask; one whose identity has changed since is still refused.
+            command.args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3"]);
             if let Some(port) = port {
                 command.args(["-p", port]);
             }
@@ -582,7 +663,7 @@ fn connect(hub: &Arc<Hub>, address: &Address) -> Result<(), String> {
             // What ssh or the far end complained of, if anything: the last line says it best.
             std::thread::sleep(Duration::from_millis(50));
             match lock(&said).lines().rev().find(|l| !l.trim().is_empty()) {
-                Some(line) => Err(line.trim().to_owned()),
+                Some(line) => Err(plain_ssh_error(line.trim())),
                 None => Ok(()),
             }
         }
@@ -598,7 +679,7 @@ fn connect(hub: &Arc<Hub>, address: &Address) -> Result<(), String> {
             let invite = mirror::note(&hub.session().journal, "invite").filter(|code| !code.is_empty());
             let token = mirror::note(&hub.session().journal, "token").filter(|token| !token.is_empty()).or_else(|| crate::hub::stored_named_key(TOKEN_KEY));
             if invite.is_none() && token.is_none() {
-                return Err("This device has no invitation. On the server run \"workmate invite\", then here \"workmate link <address> <code>\".".into());
+                return Err("This device has no invitation. On the server run \"workmate invite\", then type the code it gives under Setup, Server.".into());
             }
             hub.carry_ws(socket, true, token.filter(|_| invite.is_none()), invite);
             Ok(())
@@ -624,10 +705,11 @@ pub fn stay_connected(hub: &Arc<Hub>) {
         .spawn(move || {
             let mut wait = Duration::from_secs(1);
             loop {
-                let address = hub.session().settings.sync_server.trim().to_owned();
+                let named = || hub.session().settings.sync_server.trim().to_owned();
+                let address = named();
                 if address.is_empty() {
                     hub.set_link_state(String::new());
-                    std::thread::sleep(Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_millis(250));
                     continue;
                 }
                 let started = Instant::now();
@@ -635,13 +717,24 @@ pub fn stay_connected(hub: &Arc<Hub>) {
                 // A connection that held is retried at once; one that keeps failing, less often.
                 wait = if started.elapsed() > Duration::from_secs(30) { Duration::from_secs(1) } else { (wait * 2).min(Duration::from_secs(30)) };
                 // A refusal says more than "the line dropped": keep it on show.
+                // Another server was named in Setup meanwhile: that one is dialled at once.
+                if named() != address {
+                    wait = Duration::from_secs(1);
+                    continue;
+                }
                 if !hub.link_state().starts_with("The server refused") {
                     hub.set_link_state(match ended {
                         Ok(()) => format!("Not connected to the server. Trying again in {}s.", wait.as_secs()),
                         Err(e) => format!("Not connected to the server: {e}"),
                     });
                 }
-                std::thread::sleep(wait);
+                let until = Instant::now() + wait;
+                while Instant::now() < until && named() == address {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                if named() != address {
+                    wait = Duration::from_secs(1);
+                }
             }
         })
         .ok();
@@ -662,6 +755,25 @@ mod tests {
         assert!(parse_address("ssh://host;rm -rf ~").is_err());
         assert!(parse_address("ssh://").is_err());
         assert!(parse_address("vps.example.com").is_err());
+    }
+
+    #[test]
+    fn what_is_typed_in_setup_becomes_an_address() {
+        assert_eq!(read_address(" kuda@203.0.113.7 "), Ok("ssh://kuda@203.0.113.7".into()));
+        assert_eq!(read_address("ssh kuda@vps:2222"), Ok("ssh://kuda@vps:2222".into()));
+        assert_eq!(read_address("ssh://kuda@vps"), Ok("ssh://kuda@vps".into()));
+        assert_eq!(read_address("wss://mate.example.com/link"), Ok("wss://mate.example.com/link".into()));
+        assert!(read_address("").unwrap_err().contains("you@your-server"));
+        assert!(read_address("my server; rm -rf ~").is_err());
+        assert!(read_address("-oProxyCommand=evil").is_err());
+    }
+
+    #[test]
+    fn ssh_complaints_are_put_plainly() {
+        assert!(plain_ssh_error("kuda@vps: Permission denied (publickey,password).").contains("SSH key"));
+        assert!(plain_ssh_error("ssh: connect to host vps port 22: Operation timed out").contains("could not be reached"));
+        assert!(plain_ssh_error("bash: line 1: workmate: command not found").contains("not installed"));
+        assert_eq!(plain_ssh_error("something new"), "something new");
     }
 }
 
