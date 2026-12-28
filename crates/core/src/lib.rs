@@ -13,6 +13,7 @@
 //! - [`spaces`]: project-scoped slices of Workmate that inherit from the global settings.
 //! - [`budget`]: token/cost metering and per-space budget caps.
 //! - [`lease`]: exclusive, expiring leases on shared resources such as the screen.
+//! - [`replica`]: one device's copy of the shared state, in a form that merges with the others'.
 //! - [`settings`] and [`paths`]: where things live on each platform.
 
 pub mod approval;
@@ -28,6 +29,7 @@ pub mod paths;
 pub mod pi;
 pub mod pomodoro;
 pub mod progress;
+pub mod replica;
 pub mod roam;
 pub mod session;
 pub mod sessions;
