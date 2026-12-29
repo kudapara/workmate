@@ -316,6 +316,41 @@ server, `workmate computer`, with the driver's window tools.
   the picture only when the verdict is not a clear Yes). The agent never needs a second call to
   see what it did. Every picture of a window is taken at one size, so x,y always means a pixel
   of the newest one.
+- **Act, then read back.** Before anything is judged from a picture, the answer to an action
+  says what the app itself showed of it. Text typed into a known field is read back from the
+  field and must be there ("It did not land" otherwise; a password field is never read). An
+  action after which nothing in the window changed is said to have done nothing, so it is not
+  taken for a step forward and repeated. `expect_control` on any action names a control and
+  what it must read (`{"name": "Dark mode", "value": "1"}`), and is checked against the app's
+  own controls through the driver's `verify_state`; a miss says what the control reads instead.
+- **Controls by name.** `target` on `click`, `double_click`, `right_click`, `type_text` and
+  `set_value` is looked up in the window's accessibility tree first: `Save`, `the Search field`,
+  `the "Add to queue" button`. When exactly one enabled control has that name the action goes to
+  that control by its element token, which is exact and needs no picture and no model. Two
+  controls of one name are not guessed between, and a disabled one is reported, not pressed.
+  Anything that is a description ("the blue button at the bottom of the dialog") is found in a
+  screenshot by the decisions model as before. This works without a decisions model too.
+- **It waits as long as the window takes.** After an action the window is watched through
+  small pictures a few times a second and is taken to have settled when two looks in a row show
+  nothing new, in place of the fixed 700 ms (300 ms in the operating loop) there used to be. A
+  part of the window that changes on every look for more than half a second is something
+  playing (a video, a spinner) and is left out from then on; a window that shows no change is
+  given 600 ms to react; no wait is longer than 3 s. `wait_until` asks its model again only
+  when the window has changed.
+- **Done is not taken from one picture.** With `expect_control`, `operate` ends when the
+  controls read what the goal needs, and not before: a decisions model that says a settings
+  pane looks finished is overruled by the switch's own value. Without it, a "done" seen while
+  the window was still changing is looked at once more when it has stopped. Three moves in a
+  row that change nothing hand the loop back with the reason.
+- **One code path on every desktop.** All of the above reaches the screen only through the Cua
+  driver's tools (`get_window_state`, `verify_state`, the actions), which read AX on macOS, UI
+  Automation on Windows and AT-SPI on Linux and answer in one shape. Nothing in
+  `crates/computer` calls a platform API, and roles are compared with each platform's spelling
+  taken out (`AXButton`, `push button`, `Button`).
+- **Timings.** Each step writes one line to `computer-steps.jsonl` in Workmate's data folder
+  with the time of every link: look, find, decide, act, settle, check. It holds tool names,
+  times and outcomes only, never what was typed or read. `workmate computer timings` prints
+  the median and 90th percentile per tool. `WORKMATE_STEP_LOG` names another file, or is `off`.
 - **The chat model plans, the decisions model operates.** With a decisions model set, the agent
   has `operate`: it gives a goal ("every pot is in bloom") and up to eight moves, each with the
   sentence that says when it is the right one and the action it makes. The computer server then
@@ -496,6 +531,19 @@ cargo test
 
 That covers `crates/core` and `crates/app`. `cargo test -p workmate-computer` builds the Cua driver
 as well.
+
+The logic of computer use has its own test set that needs neither the driver nor a desktop, so
+it runs the same on macOS, Windows and Linux in a few seconds:
+
+```sh
+cargo test -p workmate-computer --no-default-features
+```
+
+`crates/computer/src/cases.rs` runs whole calls against a made-up app that answers the driver's
+tools, with a scripted stand-in for the decisions model. Every case ends on a check of what the
+app's state became (the field holds the text, the switch is on), never on what a tool or a
+model said: text that does not land, a press that does nothing, a name two controls share, and
+a goal a picture calls done one step early.
 
 The approval gate also has an end-to-end test against the real Pi with a fake local model. It
 checks that a denied command never runs and an allowed one does:

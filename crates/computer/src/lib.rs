@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "driver"), allow(dead_code))]
 //! Computer use: lets the agent see windows and act in them.
 //!
 //! The work is done by the [Cua driver](https://github.com/trycua/cua), the driver Hermes Desktop
@@ -11,18 +12,31 @@
 //! are refused is not decided here: every call passes Workmate's approval gate first
 //! (`workmate_core::approval`).
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::Mutex;
 
-use cua_driver_sdk::CuaDriver;
 use serde_json::{Value, json};
 use workmate_core::approval::{COMPUTER_ACT, COMPUTER_OBSERVE};
 use workmate_core::decisions::{self, Judged, Shot};
 use workmate_core::presence;
 use workmate_core::lease;
 
+#[cfg(test)]
+mod cases;
+mod controls;
+#[cfg(feature = "driver")]
+mod cua;
 mod decide;
+pub mod driver;
+mod settle;
+mod steps;
 pub use decide::Decider;
+pub use steps::timings;
+
+use controls::{Expected, Holds};
+use driver::{Driver, Effect, Reply};
+use steps::{Clock, StepLog};
 
 /// The same rules the system prompt carries (see [`workmate_core::session::SCREEN_RULES`]), for
 /// clients that do show a server's instructions.
@@ -33,8 +47,28 @@ fn instructions(deciding: bool) -> String {
 
 /// Good enough to read small text in a window, at about a tenth of the PNG's size.
 const JPEG_QUALITY: u32 = 80;
-/// Between moves of the operating loop, which looks again anyway if the window is mid-change.
+/// After a nudge of `adjust`, and between moves of the operating loop when the window cannot
+/// be watched (see [`settle`]).
 const LOOP_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long the controls of a window are walked to look a name up. A browser's can take
+/// seconds; past this the name is found in the picture instead.
+const NAME_LOOKUP_MS: u64 = 800;
+/// How long a control is given to read what a single action expects of it.
+const CONTROL_WAIT_MS: u64 = 1500;
+/// Moves in a row that change nothing in the window before the operating loop hands back.
+const IDLE_MOVES: u32 = 3;
+/// The actions that take a control: for these a target that is a control's name is looked up
+/// in the window's controls before anything is searched for in a picture.
+const NAMED_TOOLS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "type_text",
+    "set_value",
+];
+/// The actions that work on another app or the whole desktop, so the window they are given
+/// (if any) says nothing about what they did.
+const NOT_IN_THE_WINDOW: &[&str] = &["launch_app", "bring_to_front"];
 
 /// How long one `operate` call may run before it hands back, whatever it has reached.
 /// How much the decisions model's likelihood for one unchanged screen wanders between asks
@@ -203,48 +237,126 @@ fn user_idle() -> Option<f64> {
 
 /// The process whose window is in front, from what `list_windows` reports: the highest
 /// z-order among normal windows on screen.
-fn frontmost(structured: &str) -> Option<u64> {
-    let listed: Value = serde_json::from_str(structured).ok()?;
+fn frontmost(listed: &Value) -> Option<u64> {
     let windows = listed.get("windows")?.as_array()?;
     let front = windows.iter().filter(|w| w["is_on_screen"].as_bool() != Some(false) && w["layer"].as_i64().unwrap_or(0) == 0).filter_map(|w| Some((w["z_index"].as_i64()?, w["pid"].as_u64()?))).max_by_key(|(z, _)| *z)?;
     Some(front.1)
 }
 
-/// How long an app is given to react before the window is looked at again.
+/// How long an app is given to react before the window is looked at again, when the window
+/// cannot be watched for when it has stopped changing (see [`settle`]).
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(700);
 
 fn offered(name: &str) -> bool {
     COMPUTER_OBSERVE.contains(&name) || COMPUTER_ACT.contains(&name)
 }
 
-/// The driver and the runtime its calls run on. Created on first use, so a desktop the driver
-/// cannot work on still gets an MCP server that answers, with the reason, instead of a dead pipe.
+/// What is remembered of one window between calls.
+#[derive(Default)]
+struct Seen {
+    /// Its controls as last read, for telling which control an element token names.
+    tree: Option<controls::Tree>,
+    /// Whether that read saw the whole window (not only the rows matching a query) and nothing
+    /// has acted on the window since: only then can a name be looked up in it without reading again.
+    whole_and_fresh: bool,
+    /// Names looked up since the last action, each with the read that answered it.
+    looked_up: HashMap<String, controls::Tree>,
+    /// The parts of it known to be playing (see [`settle::Playing`]).
+    playing: settle::Playing,
+}
+
+/// A call made ready for the driver: its arguments with Workmate's own taken out, and what
+/// those asked for.
+#[derive(Default)]
+struct Prepared {
+    args: Value,
+    /// A sentence to check on a picture afterwards (needs a decisions model).
+    expect: Option<String>,
+    /// What controls must read afterwards.
+    controls: Vec<Expected>,
+    note: String,
+    /// The control the action goes to, when it was named or its token is known.
+    control: Option<controls::Row>,
+}
+
+/// What reading a window back after an action found.
+#[derive(Default)]
+struct ReadBack {
+    lines: Vec<String>,
+    /// The action visibly did nothing.
+    nothing: bool,
+    /// Text was typed and the field does not hold it.
+    not_landed: bool,
+    /// The window was still changing when the wait for it ended.
+    unsettled: bool,
+}
+
+/// The driver, and what this server adds around it. Created on first use, so a desktop the
+/// driver cannot work on still gets an MCP server that answers, with the reason, instead of a
+/// dead pipe.
 struct Computer {
-    runtime: tokio::runtime::Runtime,
-    driver: Arc<CuaDriver>,
+    driver: Box<dyn Driver>,
     /// The decisions model, when the user has chosen one and there is a key for it.
     decider: Option<Decider>,
+    steps: StepLog,
+    pace: settle::Pace,
+    seen: Mutex<HashMap<(u64, u64), Seen>>,
+}
+
+/// The window a call is about.
+fn window(args: &Value) -> Option<(u64, u64)> {
+    Some((args["pid"].as_u64()?, args["window_id"].as_u64()?))
 }
 
 impl Computer {
+    #[cfg(feature = "driver")]
     fn start() -> Result<Computer, String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-        // The driver keeps the handle of the runtime it was created on.
-        let driver = {
-            let _entered = runtime.enter();
-            CuaDriver::create(None).map_err(|e| e.to_string())?
-        };
+        let driver = cua::Cua::start()?;
         watch_for_escape();
-        Ok(Computer { runtime, driver, decider: Decider::from_env() })
+        Ok(Computer::around(
+            Box::new(driver),
+            Decider::from_env(),
+            StepLog::from_env(),
+        ))
+    }
+
+    #[cfg(not(feature = "driver"))]
+    fn start() -> Result<Computer, String> {
+        Err("this build has no screen driver (the `driver` feature is off)".into())
+    }
+
+    fn around(driver: Box<dyn Driver>, decider: Option<Decider>, steps: StepLog) -> Computer {
+        Computer {
+            driver,
+            decider,
+            steps,
+            pace: settle::Pace::default(),
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Reads or changes what is remembered of a window.
+    fn seen<T>(&self, window: (u64, u64), with: impl FnOnce(&mut Seen) -> T) -> T {
+        with(
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(window)
+                .or_default(),
+        )
     }
 
     /// The driver's own declarations (name, description, schema, annotations) for the offered tools.
     fn tools(&self) -> Result<Vec<Value>, String> {
-        let listed = self.runtime.block_on(self.driver.list_tools_json()).map_err(|e| e.to_string())?;
-        let listed: Value = serde_json::from_str(&listed).map_err(|e| e.to_string())?;
-        let all = listed.get("tools").unwrap_or(&listed).as_array().cloned().unwrap_or_default();
-        let mut tools: Vec<Value> = all.into_iter().filter(|t| t.get("name").and_then(Value::as_str).is_some_and(offered)).collect();
+        let all = self.driver.tools()?;
+        let mut tools: Vec<Value> = all
+            .into_iter()
+            .filter(|t| t.get("name").and_then(Value::as_str).is_some_and(offered))
+            .collect();
         tools.iter_mut().for_each(decide::describe);
+        tools
+            .iter_mut()
+            .for_each(|tool| decide::by_control(tool, self.decider.is_some()));
         if self.decider.is_some() {
             tools.retain(|t| !t["name"].as_str().is_some_and(|name| THROUGH_OPERATE.contains(&name)));
             tools.iter_mut().for_each(decide::extend);
@@ -262,8 +374,13 @@ impl Computer {
         if args["delivery_mode"].as_str() == Some("foreground") {
             return true;
         }
-        let listed = self.runtime.block_on(self.driver.call_tool("list_windows".to_owned(), json!({"on_screen_only": true}).to_string())).ok();
-        let front = listed.and_then(|l| l.structured_json).and_then(|structured| frontmost(&structured));
+        let listed = self
+            .driver
+            .ask("list_windows", &json!({"on_screen_only": true}))
+            .ok();
+        let front = listed
+            .and_then(|l| l.structured)
+            .and_then(|structured| frontmost(&structured));
         front.is_some() && front == args["pid"].as_u64()
     }
 
@@ -295,12 +412,12 @@ impl Computer {
     }
 
     /// Sends one call to the driver. An action gives way to the user first.
-    fn send(&self, name: &str, args: &Value) -> Result<cua_driver_sdk::ToolResult, String> {
+    fn send(&self, name: &str, args: &Value) -> Result<Reply, String> {
         let acts = COMPUTER_ACT.contains(&name);
         if acts {
             self.give_way(args)?;
         }
-        let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter(name, in_session(args))).map_err(|e| e.to_string());
+        let result = self.driver.act(name, &in_session(args));
         if acts {
             at_screen().acted = Some(std::time::Instant::now());
         }
@@ -362,12 +479,21 @@ impl Computer {
     fn close_up(&self, decider: &Decider, args: &Value, at: (f64, f64), reach: f64, whole: (u32, u32), targets: &[String]) -> Result<Vec<Option<[f64; 4]>>, String> {
         let (ask, shown) = decide::zoomed(at, reach, whole.0, whole.1);
         let zoom = json!({"pid": args["pid"], "window_id": args["window_id"], "x1": ask[0], "y1": ask[1], "x2": ask[2], "y2": ask[3]});
-        let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter("zoom", in_session(&zoom))).map_err(|e| e.to_string())?;
+        let result = self.driver.act("zoom", &in_session(&zoom))?;
         if result.is_error {
             return Err(result.text);
         }
-        let image = result.images.into_iter().next().ok_or("the close-up gave no picture")?;
-        decide::closely(decider, targets, &decide::shot(image.mime_type, image.data_base64)?, shown)
+        let image = result
+            .images
+            .into_iter()
+            .next()
+            .ok_or("the close-up gave no picture")?;
+        decide::closely(
+            decider,
+            targets,
+            &decide::shot(image.mime, image.base64)?,
+            shown,
+        )
     }
 
     /// Reads the window afresh and returns its screenshot. The read belongs to this server's
@@ -376,12 +502,322 @@ impl Computer {
         // The picture alone: walking the controls is the slow part of a read (seconds in a
         // browser) and would replace the element tokens the model is holding.
         let read = json!({"pid": args["pid"], "window_id": args["window_id"], "include_accessibility_tree": false, "max_image_dimension": decide::LONGEST_SIDE, "screenshot_format": "jpeg", "screenshot_quality": JPEG_QUALITY});
-        let result = self.runtime.block_on(self.driver.call_tool_from_trusted_adapter("get_window_state", in_session(&read))).map_err(|e| e.to_string())?;
+        let result = self.driver.act("get_window_state", &in_session(&read))?;
         if result.is_error {
             return Err(result.text);
         }
-        let image = result.images.into_iter().next().ok_or("the window gave no screenshot")?;
-        decide::shot(image.mime_type, image.data_base64)
+        let image = result
+            .images
+            .into_iter()
+            .next()
+            .ok_or("the window gave no screenshot")?;
+        decide::shot(image.mime, image.base64)
+    }
+
+    /// A small picture of the window, for telling whether it has changed. It is for looking
+    /// only: the driver does not take it for the picture that clicks are measured on, and the
+    /// element tokens the model holds stay as they are.
+    fn small(&self, args: &Value) -> Result<settle::Frame, String> {
+        let read = json!({"pid": args["pid"], "window_id": args["window_id"], "include_accessibility_tree": false, "display_only": true, "max_image_dimension": settle::SMALL_SIDE});
+        let result = self.driver.act("get_window_state", &in_session(&read))?;
+        if result.is_error {
+            return Err(result.text);
+        }
+        let image = result
+            .images
+            .into_iter()
+            .next()
+            .ok_or("the window gave no picture")?;
+        settle::Frame::decode(&image.base64)
+    }
+
+    /// Waits for the window to stop changing after an action (see [`settle`]). `before` is how
+    /// it looked before the action. Where the window cannot be watched (no picture of it
+    /// before, or none now) it is given `otherwise` instead, as it always used to be, and
+    /// nothing is known about whether it changed.
+    fn watch(
+        &self,
+        args: &Value,
+        before: Option<&settle::Frame>,
+        otherwise: std::time::Duration,
+        clock: &mut Clock,
+    ) -> Option<settle::Settled> {
+        let began = std::time::Instant::now();
+        let settled = before.zip(window(args)).and_then(|(before, window)| {
+            let mut playing = self.seen(window, |seen| std::mem::take(&mut seen.playing));
+            let settled = settle::settle(
+                before,
+                &mut || self.small(args),
+                &mut playing,
+                self.pace,
+                &stop_requested,
+            )
+            .ok();
+            self.seen(window, |seen| seen.playing = playing);
+            settled
+        });
+        if settled.is_none() {
+            std::thread::sleep(otherwise.saturating_sub(began.elapsed()));
+        }
+        clock.add("settle", began.elapsed());
+        if let Some(settled) = settled {
+            clock.note("changed", settled.changed);
+            clock.note("settled", !settled.still_changing);
+        }
+        settled
+    }
+
+    /// Keeps the controls a window read returned, so an element token can be told to be a
+    /// field, a button or a password field when it is acted on.
+    fn remember(&self, args: &Value, reply: &Reply) {
+        let (Some(window), Some(tree)) = (
+            window(args),
+            reply.structured.as_ref().and_then(controls::tree),
+        ) else {
+            return;
+        };
+        let whole = args.get("query").is_none() && args.get("since").is_none() && tree.complete;
+        self.seen(window, |seen| {
+            seen.tree = Some(tree);
+            seen.whole_and_fresh = whole;
+            seen.looked_up.clear();
+        });
+    }
+
+    /// After an action nothing read before it can be relied on to find a control by name.
+    fn acted_on(&self, args: &Value) {
+        if let Some(window) = window(args) {
+            self.seen(window, |seen| {
+                seen.whole_and_fresh = false;
+                seen.looked_up.clear();
+            });
+        }
+    }
+
+    /// Looks a control up by name in the window's controls: in the last read of the whole
+    /// window if nothing has acted since, else in a fresh read narrowed to the name. The read
+    /// is the driver's, so this is the accessibility tree of whichever desktop it runs on.
+    fn look_up(
+        &self,
+        args: &Value,
+        wanted: &controls::Wanted,
+    ) -> Option<(controls::Tree, controls::Found)> {
+        let window = window(args)?;
+        let name = controls::plain(&wanted.name);
+        let known = self.seen(window, |seen| {
+            seen.tree
+                .clone()
+                .filter(|_| seen.whole_and_fresh)
+                .or_else(|| seen.looked_up.get(&name).cloned())
+        });
+        let tree = match known {
+            Some(tree) => tree,
+            None => {
+                let read = json!({"pid": args["pid"], "window_id": args["window_id"], "include_screenshot": false, "tree_format": "elements", "query": wanted.name, "timeout_ms": NAME_LOOKUP_MS});
+                let reply = self
+                    .driver
+                    .act("get_window_state", &in_session(&read))
+                    .ok()
+                    .filter(|reply| !reply.is_error)?;
+                let tree = reply.structured.as_ref().and_then(controls::tree)?;
+                // The read replaced the tokens of the one before it, so it is the one kept.
+                self.seen(window, |seen| {
+                    seen.tree = Some(tree.clone());
+                    seen.whole_and_fresh = false;
+                    seen.looked_up.insert(name, tree.clone());
+                });
+                tree
+            }
+        };
+        let found = controls::find(&tree, wanted);
+        // A read that was cut off cannot show that only one control has the name.
+        let found = if tree.complete || !matches!(found, controls::Found::One(_)) {
+            found
+        } else {
+            controls::Found::None
+        };
+        Some((tree, found))
+    }
+
+    /// Aims an action at a control by its name, when `target` is one and exactly one usable
+    /// control has it: the action then goes to that control through accessibility, not to a
+    /// point measured in a picture. Leaves the arguments alone and returns `Ok(None)` when the
+    /// target is a description or the name settles nothing, so the picture is searched instead.
+    fn by_name(
+        &self,
+        name: &str,
+        args: &mut Value,
+        note: &mut String,
+    ) -> Result<Option<controls::Row>, String> {
+        if !NAMED_TOOLS.contains(&name)
+            || args.get("x").is_some()
+            || args.get("element_token").is_some()
+        {
+            return Ok(None);
+        }
+        let Some(target) = args["target"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        let Some(wanted) = controls::wanted(&target) else {
+            return Ok(None);
+        };
+        match self.look_up(args, &wanted) {
+            Some((tree, controls::Found::One(row))) => {
+                let object = args.as_object_mut().expect("an object");
+                object.remove("target");
+                // The token says which window; the driver wants one way of saying it.
+                object.remove("window_id");
+                object.insert("element_token".into(), json!(tree.token(&row)));
+                note.push_str(&format!(
+                    "\nFound \"{}\" among the window's controls ({}, element_token {}).",
+                    wanted.name,
+                    controls::role(&row.role),
+                    tree.token(&row)
+                ));
+                Ok(Some(row))
+            }
+            Some((_, controls::Found::Disabled(row))) => Err(format!(
+                "\"{}\" is in the window but disabled ({}), so nothing was done. Something else has to happen first: read the window to see what.",
+                wanted.name,
+                controls::role(&row.role)
+            )),
+            Some((_, controls::Found::Many(kinds)))
+                if self.decider.is_none() || !decide::POINT_TOOLS.contains(&name) =>
+            {
+                Err(format!(
+                    "{} controls are named \"{}\" ({}), so nothing was done. Say which kind (the {} button), or read the window and pass the element_token of the one you mean.",
+                    kinds.len(),
+                    wanted.name,
+                    kinds.join(", "),
+                    wanted.name
+                ))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Checks what controls read, through the driver's deterministic check. `wait_ms` is how
+    /// long they are given to read so.
+    fn verify(&self, args: &Value, expected: &[Expected], wait_ms: u64) -> controls::Verified {
+        let asked = controls::verify_args(&args["pid"], &args["window_id"], expected, wait_ms);
+        match self.driver.act("verify_state", &in_session(&asked)) {
+            Ok(reply) => match reply.structured.as_ref().filter(|_| !reply.is_error) {
+                Some(structured) => controls::verified(structured, expected),
+                None => controls::Verified {
+                    holds: Holds::Unknown,
+                    misses: vec![format!(
+                        "The window's controls could not be read ({}).",
+                        reply.text.lines().next().unwrap_or("no answer")
+                    )],
+                },
+            },
+            Err(why) => controls::Verified {
+                holds: Holds::Unknown,
+                misses: vec![format!("The window's controls could not be read ({why}).")],
+            },
+        }
+    }
+
+    /// What a field reads now, when it is the only control of its name.
+    fn value_of(&self, args: &Value, control: &controls::Row) -> Option<String> {
+        if control.secret || control.label.is_empty() {
+            return None;
+        }
+        let field = Expected {
+            name: control.label.clone(),
+            role: Some(control.role.clone()).filter(|r| !r.is_empty()),
+            value: None,
+            selected: None,
+            enabled: None,
+        };
+        let asked = controls::verify_args(
+            &args["pid"],
+            &args["window_id"],
+            std::slice::from_ref(&field),
+            0,
+        );
+        let reply = self
+            .driver
+            .act("verify_state", &in_session(&asked))
+            .ok()
+            .filter(|reply| !reply.is_error)?;
+        let seen: Value = serde_json::from_str(
+            reply.structured.as_ref()?["predicates"][0]["observed_json"].as_str()?,
+        )
+        .ok()?;
+        seen["value"].as_str().map(str::to_owned)
+    }
+
+    /// Act, then read back. Says what the app itself showed of an action, before anything is
+    /// judged from a picture: typed text must be in the field it went to, and an action must
+    /// change something. `settled` is what watching the window after the action found.
+    fn read_back(
+        &self,
+        name: &str,
+        prepared: &Prepared,
+        at: &Value,
+        reply: &Reply,
+        settled: Option<settle::Settled>,
+        clock: &mut Clock,
+    ) -> ReadBack {
+        let began = std::time::Instant::now();
+        let mut back = ReadBack {
+            unsettled: settled.is_some_and(|s| s.still_changing),
+            ..ReadBack::default()
+        };
+        if let Some(effect) = reply.effect {
+            clock.note("effect", effect.word());
+        }
+        let mut confirmed = reply.effect == Some(Effect::Confirmed);
+        let typed = matches!(name, "type_text" | "set_value")
+            .then(|| {
+                prepared.args["text"]
+                    .as_str()
+                    .or(prepared.args["value"].as_str())
+            })
+            .flatten();
+        match (typed, &prepared.control) {
+            (Some(_), Some(control)) if control.secret => back
+                .lines
+                .push("Typed into a password field, which is never read back.".into()),
+            (Some(typed), Some(control)) => match self.value_of(at, control) {
+                Some(value) if controls::holds_text(&value, typed) => {
+                    confirmed = true;
+                    back.lines.push(format!(
+                        "Read back: \"{}\" now holds the text.",
+                        control.label
+                    ));
+                }
+                Some(value) => {
+                    back.not_landed = true;
+                    let holds = if value.trim().is_empty() {
+                        "is empty".to_owned()
+                    } else {
+                        format!("holds \"{}\"", controls::brief(&value))
+                    };
+                    back.lines.push(format!("Read back: \"{}\" {holds}, not the text that was typed. It did not land: focus the field (click it) and type again, and do not go on as if it had.", control.label));
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        let nothing_seen = settled.is_some_and(|s| !s.changed && !s.still_changing)
+            || reply.effect == Some(Effect::SuspectedNoop);
+        if nothing_seen && !confirmed && !back.not_landed && !NOT_IN_THE_WINDOW.contains(&name) {
+            back.nothing = true;
+            back.lines.push("Nothing in the window changed after this: it reached nothing, or what it reached does not respond. Do not repeat it as it is. Check what it was aimed at, or try another way.".into());
+        }
+        if back.unsettled {
+            back.lines.push(format!("The window was still changing {:.0} s after this (loading, or something playing), so the picture may show it mid-change.", self.pace.limit.as_secs_f32()));
+        }
+        clock.note("nothing", back.nothing);
+        clock.add("check", began.elapsed());
+        back
     }
 
     /// Checks the statement against fresh screenshots until it holds or the time is up.
@@ -401,26 +837,68 @@ impl Computer {
             if started.elapsed() >= limit {
                 return Ok(format!("Still not so after {:.0} s. {}", started.elapsed().as_secs_f32(), decide::verdict(&statement, likelihood)));
             }
-            std::thread::sleep(std::time::Duration::from_millis(1500));
+            // The answer for a window that has not changed is the one just given: the model is
+            // asked again when the window looks different, which is noticed within a fifth of
+            // a second, or after a few seconds in case the difference is too small to see here.
+            let asked = std::time::Instant::now();
+            let Ok(then) = self.small(args) else {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                continue;
+            };
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let same = self
+                    .small(args)
+                    .ok()
+                    .and_then(|now| then.changed(&now))
+                    .is_some_and(|cells| !cells.contains(&true));
+                if !same
+                    || stop_requested()
+                    || started.elapsed() >= limit
+                    || asked.elapsed() >= std::time::Duration::from_secs(5)
+                {
+                    break;
+                }
+            }
         }
     }
 
-    /// What the decisions model takes off the chat model's hands around one of the driver's own
-    /// tools: finding the point to click from a description before it, and checking the outcome
-    /// after it. Returns the arguments for the driver and the statement to check afterwards.
-    fn prepare(&self, name: &str, args: &Value) -> Result<(Value, Option<String>, String), String> {
-        let mut args = if args.is_object() { args.clone() } else { json!({}) };
-        let object = args.as_object_mut().expect("an object");
-        // Workmate's own arguments never reach the driver.
-        let target = object.remove("target").and_then(|t| t.as_str().map(str::trim).map(str::to_owned)).filter(|t| !t.is_empty());
-        let expect = object.remove("expect").and_then(|t| t.as_str().map(str::trim).map(str::to_owned)).filter(|t| !t.is_empty());
+    /// Makes a call ready for the driver. Workmate's own arguments are taken out (the driver
+    /// refuses arguments it does not know): `target`, a control's name or a description of a
+    /// thing, is turned into the control or the point to act on; `expect` and `expect_control`
+    /// are kept for checking the outcome afterwards.
+    fn prepare(&self, name: &str, args: &Value) -> Result<Prepared, String> {
+        let mut args = if args.is_object() {
+            args.clone()
+        } else {
+            json!({})
+        };
         let mut note = String::new();
+        // Before `target` is taken out: a name goes to the control of that name.
+        let mut control = self.by_name(name, &mut args, &mut note)?;
+        let object = args.as_object_mut().expect("an object");
+        let target = object
+            .remove("target")
+            .and_then(|t| t.as_str().map(str::trim).map(str::to_owned))
+            .filter(|t| !t.is_empty());
+        let expect = object
+            .remove("expect")
+            .and_then(|t| t.as_str().map(str::trim).map(str::to_owned))
+            .filter(|t| !t.is_empty());
+        let controls = controls::expected(&object.remove("expect_control").unwrap_or(Value::Null))?;
         let ends = decide::drag_ends(name, &mut args);
         // One size for every picture of a window. The driver reads x,y in the pixels of the
         // newest picture it took, so a picture taken here at another size would silently move
         // every point the model picks from the one it is looking at.
         if name == "get_window_state" {
             args["max_image_dimension"] = json!(decide::LONGEST_SIDE);
+            // The rows as well as the text the model reads, so the control a token names is
+            // known when it is acted on. The text it is sent is the same.
+            if args.get("tree_format").is_none()
+                && args["include_accessibility_tree"].as_bool() != Some(false)
+            {
+                args["tree_format"] = json!("both");
+            }
         }
         // Pictures travel as JPEG: a PNG of a full window is about 2 MB, sent again with every
         // request that carries it, and the upload alone was seconds of every step.
@@ -428,18 +906,61 @@ impl Computer {
             args["screenshot_format"] = json!("jpeg");
             args["screenshot_quality"] = json!(JPEG_QUALITY);
         }
-        let Some(decider) = &self.decider else { return Ok((args, expect, note)) };
+        // The control an element token names, from the read it came from.
+        if control.is_none() {
+            control = args["element_token"]
+                .as_str()
+                .zip(window(&args).or_else(|| self.only_window(&args)))
+                .and_then(|(token, window)| {
+                    self.seen(window, |seen| {
+                        seen.tree
+                            .as_ref()
+                            .and_then(|tree| tree.named_by(token))
+                            .cloned()
+                    })
+                });
+        }
+        let Some(decider) = &self.decider else {
+            return match target.filter(|_| args.get("x").is_none() && args.get("element_token").is_none()) {
+                Some(target) => Err(format!("No control named \"{target}\" was found in the window. Without a decisions model a target must be the name of a control, as the window's controls list it: read the window and use that name, the control's element_token, or x,y from the picture.")),
+                None if !ends.is_empty() => Err("from_target and to_target need a decisions model to find them. Give the ends of the drag as x,y from the picture.".into()),
+                None => {
+                    decide::relative_drag(name, &mut args);
+                    Ok(Prepared { args, expect, controls, note, control })
+                }
+            };
+        };
         // With a decisions model to look at the screen, the chat model is not sent a picture on
         // every read: the controls come as text, and it can still ask for the screenshot.
         if name == "get_window_state" && args.get("include_screenshot").is_none() {
             args["include_screenshot"] = json!(false);
             note = "\n(No screenshot attached: use locate, judge_screen or target/expect to work from the screen, or pass include_screenshot: true.)".into();
         }
-        if let Some(target) = target.filter(|_| decide::POINT_TOOLS.contains(&name) && args.get("x").is_none() && args.get("element_token").is_none()) {
-            let found = self.shot(&args).and_then(|shot| decide::find(decider, &target, &shot))?;
+        // Typing goes to a control, and a control is found by name or not at all: a point in a
+        // picture says where to click, not which field then has the keyboard.
+        if let Some(target) = target.as_ref().filter(|_| {
+            !decide::POINT_TOOLS.contains(&name)
+                && NAMED_TOOLS.contains(&name)
+                && args.get("element_token").is_none()
+        }) {
+            return Err(format!(
+                "No control named \"{target}\" was found in the window, so nothing was typed. Read the window and use the field's name as its controls list it, or its element_token."
+            ));
+        }
+        if let Some(target) = target.filter(|_| {
+            decide::POINT_TOOLS.contains(&name)
+                && args.get("x").is_none()
+                && args.get("element_token").is_none()
+        }) {
+            let found = self
+                .shot(&args)
+                .and_then(|shot| decide::find(decider, &target, &shot))?;
             args["x"] = json!(found.x);
             args["y"] = json!(found.y);
-            note = format!("\nFound \"{target}\" at x={} y={}.", found.x, found.y);
+            note.push_str(&format!(
+                "\nFound \"{target}\" at x={} y={}.",
+                found.x, found.y
+            ));
         }
         // A drag has two ends, each of which may be described instead of measured.
         if !ends.is_empty() {
@@ -452,7 +973,21 @@ impl Computer {
             }
         }
         decide::relative_drag(name, &mut args);
-        Ok((args, expect, note))
+        Ok(Prepared {
+            args,
+            expect,
+            controls,
+            note,
+            control,
+        })
+    }
+
+    /// The window a call with only a pid is about, when that app has been read in one window.
+    fn only_window(&self, args: &Value) -> Option<(u64, u64)> {
+        let pid = args["pid"].as_u64()?;
+        let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut of_pid = seen.keys().filter(|(owner, _)| *owner == pid);
+        of_pid.next().copied().filter(|_| of_pid.next().is_none())
     }
 
     /// Feedback control with the decisions model as the eye. One handle is dragged a little,
@@ -713,78 +1248,208 @@ impl Computer {
             Ok(moves) => moves,
             Err(why) => return failure(why),
         };
+        let proof = match controls::expected(&args["expect_control"]) {
+            Ok(proof) => proof,
+            Err(why) => return failure(why),
+        };
+        let proved = || {
+            proof
+                .iter()
+                .map(Expected::sentence)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
         let limit = args["max_steps"].as_u64().unwrap_or(12).clamp(1, 40) as usize;
         let started = std::time::Instant::now();
         let mut made: Vec<String> = Vec::new();
         let mut last: Option<Shot> = None;
         let mut missed = 0;
+        // What the controls said when last read; `None` once a move has changed the window.
+        let mut read: Option<controls::Verified> = None;
+        // Moves in a row that changed nothing, and times the picture said done against the controls.
+        let (mut idle, mut denied) = (0u32, 0u32);
+        // Whether the window was still changing when it was last waited for, and whether a
+        // "done" seen in that state has already been looked at a second time.
+        let (mut unsettled, mut looked_again) = (false, false);
         let targets = decide::targets(&moves);
         let ended = loop {
+            let mut clock = Clock::start("operate");
             if stop_requested() {
                 break why_stopped();
             }
             if started.elapsed() > OPERATE_FOR {
                 break format!("Handed back after {} s without reaching the goal.", OPERATE_FOR.as_secs());
             }
-            let shot = match self.shot(args) {
+            // Where the goal was given as what controls must read, they decide: a picture of a
+            // settings pane is judged finished one step early often enough to matter, and the
+            // control's own value is not a matter of judgement.
+            if !proof.is_empty() && read.is_none() {
+                let verified = clock.time("check", || self.verify(args, &proof, 0));
+                if verified.holds == Holds::Yes {
+                    clock.finish(&self.steps, "ok");
+                    break format!("Done, confirmed by the window's controls: {}.", proved());
+                }
+                read = Some(verified);
+            }
+            let shot = match clock.time("look", || self.shot(args)) {
                 Ok(shot) => shot,
                 Err(why) => break format!("Stopped: the window could not be looked at ({why})."),
             };
-            let looked = decide::step(decider, &goal, &moves, &targets, &made, &shot);
+            let looked = clock.time("decide", || {
+                decide::step(decider, &goal, &moves, &targets, &made, &shot)
+            });
             last = Some(shot);
             let decide::Looked { done, chosen, sure, found } = match looked {
                 Ok(looked) => looked,
                 Err(why) => break format!("Stopped: the decisions model could not choose ({why})."),
             };
+            let unread = read
+                .as_ref()
+                .filter(|verified| verified.holds == Holds::Unknown)
+                .map(|verified| {
+                    format!(
+                        " The controls could not confirm it: {}",
+                        verified.misses.join(" ")
+                    )
+                })
+                .unwrap_or_default();
             if done.is_some_and(|p| p >= decide::YES) {
-                break format!("Done ({:.0}% sure): {goal}", done.unwrap_or(1.0) * 100.0);
+                if let Some(verified) = read.as_ref().filter(|verified| verified.holds == Holds::No)
+                {
+                    // The picture says done and the controls say not: the controls are right.
+                    denied += 1;
+                    let misses = verified.misses.join(" ");
+                    if denied >= 2 {
+                        break format!(
+                            "Handed back: the picture looks finished to the decisions model, but the window's controls say it is not. {misses} Go by the controls: change the moves so that one of them sets this, or correct expect_control if it names the wrong control or value."
+                        );
+                    }
+                    made.push(format!(
+                        "{}. It looked finished but is not: {misses}",
+                        made.len() + 1
+                    ));
+                } else if unsettled && !looked_again {
+                    // Done, on a picture of a window that was still changing: that picture may
+                    // be of a moment that passes. Wait for the window and look once more.
+                    looked_again = true;
+                    let before = self.small(args).ok();
+                    unsettled = self
+                        .watch(args, before.as_ref(), LOOP_SETTLE, &mut clock)
+                        .is_some_and(|settled| settled.still_changing);
+                    clock.finish(&self.steps, "ok");
+                    continue;
+                } else {
+                    clock.finish(&self.steps, "ok");
+                    break format!(
+                        "Done ({:.0}% sure): {goal}{unread}",
+                        done.unwrap_or(1.0) * 100.0
+                    );
+                }
             }
             if made.len() >= limit {
-                break format!("The {limit} moves allowed were made. The goal is {:.0}% likely to be reached: judge from the picture.", done.unwrap_or(0.0) * 100.0);
+                break format!(
+                    "The {limit} moves allowed were made. The goal is {:.0}% likely to be reached: judge from the picture.{unread}",
+                    done.unwrap_or(0.0) * 100.0
+                );
             }
             let Some(step) = moves.iter().find(|m| m.name == chosen) else {
                 break if made.is_empty() {
                     "Nothing was done: none of the moves fits what the window shows now.".to_owned()
                 } else {
-                    format!("The moves below were made and no further move fits. The goal is {:.0}% likely to be reached: judge from the picture.", done.unwrap_or(0.0) * 100.0)
+                    format!(
+                        "The moves below were made and no further move fits. The goal is {:.0}% likely to be reached: judge from the picture.{unread}",
+                        done.unwrap_or(0.0) * 100.0
+                    )
                 };
             };
             // The most likely move is made however the likelihood is spread: among eight
             // options the best is rarely above a half, and stopping there threw away a loop
             // that was working. "None of these" is its own option, and that one does stop it.
             let _ = sure;
-            let mut call = decide::aimed(step, &targets, &found);
-            call["pid"] = args["pid"].clone();
-            call["window_id"] = args["window_id"].clone();
-            let sent = self.prepare(&step.tool, &call).and_then(|(call, _, _)| {
-                if decide::is_nudge(&step.tool, &call) {
+            let before = clock.time("look", || self.small(args).ok());
+            let prepared = clock.time("find", || {
+                let mut call = step.args.clone();
+                call["pid"] = args["pid"].clone();
+                call["window_id"] = args["window_id"].clone();
+                // A target that is a control's name goes to that control; anything else to
+                // where the decisions model saw it in the picture it has just looked at.
+                if self
+                    .by_name(&step.tool, &mut call.clone(), &mut String::new())?
+                    .is_none()
+                {
+                    call = decide::aimed(step, &targets, &found);
+                    call["pid"] = args["pid"].clone();
+                    call["window_id"] = args["window_id"].clone();
+                }
+                self.prepare(&step.tool, &call)
+            });
+            let sent = prepared.and_then(|prepared| {
+                if decide::is_nudge(&step.tool, &prepared.args) {
                     return Err(USE_ADJUST.to_owned());
                 }
-                let result = self.send(&step.tool, &call)?;
-                if result.is_error { Err(result.text) } else { Ok(()) }
+                let reply = clock.time("act", || self.send(&step.tool, &prepared.args))?;
+                if reply.is_error {
+                    Err(reply.text)
+                } else {
+                    Ok((prepared, reply))
+                }
             });
-            if let Err(why) = sent {
-                // The user is in the window, or pressed Esc: that ends the loop, it is not a
-                // move that missed.
-                if why.starts_with("[user_") {
-                    break why;
+            let (prepared, reply) = match sent {
+                Ok(sent) => sent,
+                Err(why) => {
+                    // The user is in the window, or pressed Esc: that ends the loop, it is not a
+                    // move that missed.
+                    if why.starts_with("[user_") {
+                        break why;
+                    }
+                    // A move that cannot be aimed is a bad option, not the end of the loop: say so
+                    // in the history the decisions model reads, so it picks another, and hand back
+                    // only when that keeps happening.
+                    if why == USE_ADJUST {
+                        break format!(
+                            "Handed back: \"{chosen}\" is a short drag, which is a nudge. {USE_ADJUST}"
+                        );
+                    }
+                    missed += 1;
+                    let why = why.lines().next().unwrap_or("").to_owned();
+                    clock.finish(&self.steps, "failed");
+                    if missed >= 3 {
+                        break format!(
+                            "Handed back: moves keep failing to find what they point at. Last: \"{chosen}\" ({why}). A target must name a thing that is visible in the picture; for an empty place give x,y from the picture instead."
+                        );
+                    }
+                    made.push(format!(
+                        "{}. {chosen} FAILED and must not be chosen again: {why}",
+                        made.len() + 1
+                    ));
+                    continue;
                 }
-                // A move that cannot be aimed is a bad option, not the end of the loop: say so
-                // in the history the decisions model reads, so it picks another, and hand back
-                // only when that keeps happening.
-                if why == USE_ADJUST {
-                    break format!("Handed back: \"{chosen}\" is a short drag, which is a nudge. {USE_ADJUST}");
+            };
+            // Act, then read back: what the app showed of the move goes into the history the
+            // next choice is made from, so a move that did nothing is not made again and again.
+            self.acted_on(args);
+            let settled = self.watch(args, before.as_ref(), LOOP_SETTLE, &mut clock);
+            let back = self.read_back(&step.tool, &prepared, args, &reply, settled, &mut clock);
+            (unsettled, looked_again) = (back.unsettled, false);
+            clock.finish(&self.steps, "ok");
+            if back.nothing {
+                idle += 1;
+                made.push(format!("{}. {chosen} DID NOTHING (the window did not change) and must not be chosen again while the window looks the same", made.len() + 1));
+                if idle >= IDLE_MOVES {
+                    break format!(
+                        "Handed back: {IDLE_MOVES} moves in a row changed nothing in the window. Last: \"{chosen}\". Either they are aimed at the wrong thing, or the window does not take input this way: look at the picture, read the window, and change the moves."
+                    );
                 }
-                missed += 1;
-                let why = why.lines().next().unwrap_or("").to_owned();
-                if missed >= 3 {
-                    break format!("Handed back: moves keep failing to find what they point at. Last: \"{chosen}\" ({why}). A target must name a thing that is visible in the picture; for an empty place give x,y from the picture instead.");
-                }
-                made.push(format!("{}. {chosen} FAILED and must not be chosen again: {why}", made.len() + 1));
                 continue;
             }
-            made.push(format!("{}. {chosen}", made.len() + 1));
-            std::thread::sleep(LOOP_SETTLE);
+            // The window changed, so what the controls read before says nothing now.
+            (idle, read) = (0, None);
+            let landed = if back.not_landed {
+                " (the text did not land in the field)"
+            } else {
+                ""
+            };
+            made.push(format!("{}. {chosen}{landed}", made.len() + 1));
         };
         // Handing back is the loop working, not an error: the reply to it is better moves and
         // another operate call, not the chat model taking over move by move.
@@ -797,41 +1462,110 @@ impl Computer {
     }
 
     /// What the window became after an action, so the model's next decision needs no second
-    /// call: the verdict on `expect` when that is clear, the picture itself otherwise.
+    /// call: what the app itself showed of it, the verdict on what was expected when that is
+    /// clear, and the picture otherwise.
     ///
     /// Acting and looking are one step. An action answered only with "sent, not verified" makes
     /// the model spend a whole turn (or three, by way of a file) finding out what it did.
-    fn after(&self, name: &str, args: &Value, expect: Option<&str>) -> (String, Option<Shot>) {
+    /// `at` is the window; `before` is a small picture of it from before the action.
+    fn after(
+        &self,
+        name: &str,
+        at: &Value,
+        prepared: &Prepared,
+        reply: &Reply,
+        before: Option<&settle::Frame>,
+        clock: &mut Clock,
+    ) -> (String, Option<Shot>) {
         if !COMPUTER_ACT.contains(&name) {
             return (String::new(), None);
         }
-        if args.get("pid").is_none() || args.get("window_id").is_none() {
-            let unchecked = if expect.is_some() { " expect was not checked." } else { "" };
-            return (format!("\nThe result was not looked at: that needs pid and window_id.{unchecked} Read the window to see what happened."), None);
+        if window(at).is_none() {
+            let unchecked = if prepared.expect.is_some() || !prepared.controls.is_empty() {
+                " What was expected was not checked."
+            } else {
+                ""
+            };
+            return (
+                format!(
+                    "\nThe result was not looked at: that needs pid and window_id.{unchecked} Read the window to see what happened."
+                ),
+                None,
+            );
         }
-        std::thread::sleep(SETTLE);
-        let shot = match self.shot(args) {
+        self.acted_on(at);
+        let settled = self.watch(at, before, SETTLE, clock);
+        let back = self.read_back(name, prepared, at, reply, settled, clock);
+        let mut said: String = back.lines.iter().map(|line| format!("\n{line}")).collect();
+        if !prepared.controls.is_empty() {
+            let verified = clock.time("check", || {
+                self.verify(at, &prepared.controls, CONTROL_WAIT_MS)
+            });
+            if verified.holds == Holds::Yes {
+                said.push_str(&format!(
+                    "\nConfirmed by the window's controls: {}.",
+                    prepared
+                        .controls
+                        .iter()
+                        .map(Expected::sentence)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+                // Proof from the app itself: no picture is needed to believe it.
+                if prepared.expect.is_none() {
+                    return (said, None);
+                }
+            }
+            said.extend(verified.misses.iter().map(|miss| format!("\n{miss}")));
+        }
+        let shot = match clock.time("look", || self.shot(at)) {
             Ok(shot) => shot,
-            Err(why) => return (format!("\nThe window could not be looked at afterwards ({why}). Read it to see what happened."), None),
+            Err(why) => {
+                return (
+                    format!(
+                        "{said}\nThe window could not be looked at afterwards ({why}). Read it to see what happened."
+                    ),
+                    None,
+                );
+            }
         };
-        let mut said = String::new();
-        if let (Some(expect), Some(decider)) = (expect, &self.decider) {
-            match decide::check(decider, &[expect.to_owned()], &shot) {
+        if let (Some(expect), Some(decider)) = (prepared.expect.as_deref(), &self.decider) {
+            match clock.time("check", || {
+                decide::check(decider, &[expect.to_owned()], &shot)
+            }) {
                 Ok(checked) => {
+                    // A yes about a window that visibly did nothing is a yes about how it
+                    // already was, which may be right; it is said together with that line.
                     if checked[0].1.is_some_and(|p| p >= decide::YES) {
-                        return (format!("\nOutcome: {}", decide::verdict(expect, checked[0].1)), None);
+                        return (
+                            format!("{said}\nOutcome: {}", decide::verdict(expect, checked[0].1)),
+                            None,
+                        );
                     }
                     // Anything short of Yes is a reason to look, not a finding: the check says
                     // No to steps that worked whenever the sentence asks for more than one
                     // thing or for an exact number, and a model told "No" undoes good work.
-                    let likely = checked[0].1.map(|p| format!(" ({:.0}% likely)", p * 100.0)).unwrap_or_default();
-                    said = format!("\nNot confirmed{likely}: {expect} The check is strict and is often wrong about a step that worked, so the attached picture decides, not this line.");
+                    let likely = checked[0]
+                        .1
+                        .map(|p| format!(" ({:.0}% likely)", p * 100.0))
+                        .unwrap_or_default();
+                    said.push_str(&format!("\nNot confirmed{likely}: {expect} The check is strict and is often wrong about a step that worked, so the attached picture decides, not this line."));
                 }
-                Err(why) => said = format!("\nexpect was not checked ({why})."),
+                Err(why) => said.push_str(&format!("\nexpect was not checked ({why}).")),
             }
         }
         said.push_str(&format!("\nAttached: the window after this action, {}x{} px. Give x,y in its pixels.", shot.width, shot.height));
         (said, Some(shot))
+    }
+
+    /// The call's window, with the window filled in when only the app was given and one of its
+    /// windows has been read: an action on an element token carries no window of its own.
+    fn located(&self, args: &Value) -> Value {
+        let mut at = json!({"pid": args["pid"], "window_id": args["window_id"]});
+        if let (None, Some((_, id))) = (window(&at), self.only_window(args)) {
+            at["window_id"] = json!(id);
+        }
+        at
     }
 
     /// `locate` and `judge_screen`: a fresh screenshot of the window, put to the decisions model.
@@ -856,7 +1590,7 @@ impl Computer {
     /// and refuses to click inside one, so an agent can only poke at the whole screen with the
     /// user's real pointer. Saying so at once beats letting it try: the user has to grant it.
     fn missing_permission(&self) -> Option<String> {
-        let status = self.runtime.block_on(self.driver.call_tool("check_permissions".to_owned(), "{}".to_owned())).ok()?;
+        let status = self.driver.ask("check_permissions", &json!({})).ok()?;
         let missing = status.text.contains("Accessibility: NOT granted");
         if missing {
             show_accessibility_settings();
@@ -891,19 +1625,54 @@ impl Computer {
         if self.decider.is_some() && THROUGH_OPERATE.contains(&name) {
             return failure(USE_OPERATE.into());
         }
-        let (args, expect, note) = match self.prepare(name, args) {
+        let mut clock = Clock::start(name);
+        let acts = COMPUTER_ACT.contains(&name);
+        let prepared = match clock.time("find", || self.prepare(name, args)) {
             Ok(prepared) => prepared,
-            Err(why) => return failure(why),
+            Err(why) => {
+                clock.finish(&self.steps, "failed");
+                return failure(why);
+            }
         };
-        match self.send(name, &args) {
+        let at = self.located(args);
+        // How the window looks before the action, to tell afterwards whether it did anything
+        // and when the window has stopped changing.
+        let before = if acts && window(&at).is_some() && !NOT_IN_THE_WINDOW.contains(&name) {
+            clock.time("look", || self.small(&at).ok())
+        } else {
+            None
+        };
+        match clock.time(if acts { "act" } else { "look" }, || {
+            self.send(name, &prepared.args)
+        }) {
             Ok(result) => {
-                let (seen, shot) = if result.is_error { (String::new(), None) } else { self.after(name, &args, expect.as_deref()) };
-                let mut content = vec![json!({"type": "text", "text": format!("{}{note}{seen}", result.text)})];
-                content.extend(result.images.into_iter().map(|i| json!({"type": "image", "data": i.data_base64, "mimeType": i.mime_type})));
-                content.extend(shot.map(|shot| json!({"type": "image", "data": shot.base64, "mimeType": shot.mime})));
+                if name == "get_window_state" && !result.is_error {
+                    self.remember(&prepared.args, &result);
+                }
+                let (seen, shot) = if result.is_error {
+                    (String::new(), None)
+                } else {
+                    self.after(name, &at, &prepared, &result, before.as_ref(), &mut clock)
+                };
+                clock.finish(&self.steps, if result.is_error { "failed" } else { "ok" });
+                let mut content = vec![
+                    json!({"type": "text", "text": format!("{}{}{seen}", result.text, prepared.note)}),
+                ];
+                content.extend(
+                    result
+                        .images
+                        .into_iter()
+                        .map(|i| json!({"type": "image", "data": i.base64, "mimeType": i.mime})),
+                );
+                content.extend(shot.map(
+                    |shot| json!({"type": "image", "data": shot.base64, "mimeType": shot.mime}),
+                ));
                 json!({"content": content, "isError": result.is_error})
             }
-            Err(e) => failure(e),
+            Err(e) => {
+                clock.finish(&self.steps, "failed");
+                failure(e)
+            }
         }
     }
 }
@@ -1110,10 +1879,13 @@ mod tests {
             {"pid": 40, "z_index": 12, "layer": 8, "is_on_screen": true},
             {"pid": 50, "z_index": null, "layer": 0, "is_on_screen": true}
         ]});
-        assert_eq!(frontmost(&listed.to_string()), Some(20));
+        assert_eq!(frontmost(&listed), Some(20));
         // A driver that reports no stacking order gives no answer, and nobody is waited for.
-        assert_eq!(frontmost(&json!({"windows": [{"pid": 10, "z_index": null}]}).to_string()), None);
-        assert_eq!(frontmost("not json"), None);
+        assert_eq!(
+            frontmost(&json!({"windows": [{"pid": 10, "z_index": null}]})),
+            None
+        );
+        assert_eq!(frontmost(&json!("not a list")), None);
     }
 
     #[test]
@@ -1140,8 +1912,19 @@ mod tests {
 
     #[test]
     fn a_cancellation_is_seen_while_a_call_is_running() {
-        assert_eq!(cancelled_request(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"reason":"aborted"}}"#), Some("7".to_owned()));
-        assert_eq!(cancelled_request(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}"#), None);
+        let _turn = cases::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            cancelled_request(
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"reason":"aborted"}}"#
+            ),
+            Some("7".to_owned())
+        );
+        assert_eq!(
+            cancelled_request(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}"#),
+            None
+        );
         let mut stops = STOPS.lock().unwrap();
         stops.running = "7".into();
         stops.cancelled.push("7".into());
@@ -1149,6 +1932,7 @@ mod tests {
         assert!(stop_requested());
         STOPS.lock().unwrap().running = "8".into();
         assert!(!stop_requested(), "another call is not stopped by it");
+        *STOPS.lock().unwrap() = Stops::default();
     }
 
     #[test]
@@ -1226,14 +2010,128 @@ mod tests {
         let read_shot = read["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").expect("a read carries the picture");
         let read_shot = decide::shot(read_shot["mimeType"].as_str().unwrap().to_owned(), read_shot["data"].as_str().unwrap().to_owned()).unwrap();
         let started = std::time::Instant::now();
-        let (said, shot) = computer.after("click", &args, None);
+        let look = |name: &str, at: &Value| {
+            computer.after(
+                name,
+                at,
+                &Prepared::default(),
+                &Reply::default(),
+                None,
+                &mut Clock::start(name),
+            )
+        };
+        let (said, shot) = look("click", &args);
         println!("after: {said} ({} ms)", started.elapsed().as_millis());
         if let Some(shot) = &shot { println!("picture: {} of {} KB", shot.mime, shot.base64.len() * 3 / 4 / 1024); }
         let shot = shot.expect("the picture is attached");
-        assert_eq!((shot.width, shot.height), (read_shot.width, read_shot.height), "every picture of a window has one size, so x,y means one thing");
-        assert!(shot.width.max(shot.height) <= decide::LONGEST_SIDE && said.contains(&format!("{}x{} px", shot.width, shot.height)), "{said}");
-        assert_eq!(computer.after("get_window_state", &args, None).0, "", "only actions are followed by a look");
-        assert!(computer.after("hotkey", &json!({"pid": 1}), None).0.contains("needs pid and window_id"));
+        assert_eq!(
+            (shot.width, shot.height),
+            (read_shot.width, read_shot.height),
+            "every picture of a window has one size, so x,y means one thing"
+        );
+        assert!(
+            shot.width.max(shot.height) <= decide::LONGEST_SIDE
+                && said.contains(&format!("{}x{} px", shot.width, shot.height)),
+            "{said}"
+        );
+        assert_eq!(
+            look("get_window_state", &args).0,
+            "",
+            "only actions are followed by a look"
+        );
+        assert!(
+            look("hotkey", &json!({"pid": 1}))
+                .0
+                .contains("needs pid and window_id")
+        );
+    }
+
+    /// Watching a real window: the small pictures the wait is built on come back from this
+    /// driver, a still window is found to be still well inside the limit, and taking them does
+    /// not disturb the picture that clicks are measured on. Nothing is clicked.
+    #[test]
+    #[ignore = "needs a desktop session with a window on screen (and Screen Recording on macOS)"]
+    fn a_real_window_is_watched_through_small_pictures() {
+        let computer = Computer::start().expect("the driver starts");
+        if let Some(why) = computer.missing_permission() {
+            println!("skipped: {why}");
+            return;
+        }
+        let windows = computer.call("list_windows", &json!({}));
+        let text = windows["content"][0]["text"].as_str().unwrap().to_owned();
+        let line = text
+            .lines()
+            .find(|l| {
+                l.contains("window_id") && !l.contains("off-screen") && !l.contains("(no title)")
+            })
+            .expect("a window on screen");
+        println!("window: {line}");
+        let number = |after: &str| {
+            line.split(after)
+                .nth(1)
+                .unwrap()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let args = json!({"pid": number("(pid "), "window_id": number("window_id: ")});
+        let full = computer.shot(&args).expect("the window gives a screenshot");
+        let started = std::time::Instant::now();
+        let small = computer
+            .small(&args)
+            .expect("the window gives a small picture");
+        println!(
+            "small picture: {}x{} in {} ms (full: {}x{})",
+            small.width,
+            small.height,
+            started.elapsed().as_millis(),
+            full.width,
+            full.height
+        );
+        assert!(small.width.max(small.height) <= settle::SMALL_SIDE && small.width > 0);
+        let mut clock = Clock::start("watch");
+        let settled = computer
+            .watch(&args, Some(&small), SETTLE, &mut clock)
+            .expect("the window can be watched");
+        println!("settled: {settled:?}");
+        assert!(
+            !settled.still_changing && settled.waited < computer.pace.limit,
+            "a window nobody touches settles: {settled:?}"
+        );
+        let again = computer.shot(&args).unwrap();
+        assert_eq!(
+            (again.width, again.height),
+            (full.width, full.height),
+            "small pictures do not change the size x,y is measured in"
+        );
+        // The controls, where this desktop publishes them: read with rows, and checked.
+        let read = computer.driver.act("get_window_state", &in_session(&json!({"pid": args["pid"], "window_id": args["window_id"], "include_screenshot": false, "tree_format": "both"}))).unwrap();
+        let tree = read.structured.as_ref().and_then(controls::tree);
+        println!(
+            "controls: {:?} rows, text starts: {:?}",
+            tree.as_ref().map(|t| t.rows.len()),
+            read.text.lines().take(3).collect::<Vec<_>>()
+        );
+        if let Some(row) = tree.as_ref().and_then(|t| {
+            t.rows
+                .iter()
+                .find(|row| !row.label.is_empty() && row.index > 0)
+        }) {
+            let asked = [Expected {
+                name: row.label.clone(),
+                role: None,
+                value: None,
+                selected: None,
+                enabled: None,
+            }];
+            println!(
+                "verify \"{}\": {:?}",
+                row.label,
+                computer.verify(&args, &asked, 0)
+            );
+        }
     }
 
     /// The operating loop against the real driver and a stand-in decisions endpoint that says

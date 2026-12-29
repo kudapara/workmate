@@ -286,7 +286,8 @@ pub fn operate_declaration() -> Value {
                 "tool": {"type": "string", "enum": actions, "description": "The action to make."},
                 "args": {"type": "object", "description": "That action's arguments, without pid and window_id. Aim at things with target (or from_target, to_target): each must name one thing that is visible in the window and could not be mistaken for another, such as the orange knob on the mirror's ring. An empty place is not a thing and cannot be found: give it as x,y (or to_x,to_y) read from the picture you were sent. For steering, drag from_target with by_x, by_y: a distance in pixels from where the drag starts."}
             }}},
-            "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "description": "How many moves it may make before handing back. Default 12."}
+            "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "description": "How many moves it may make before handing back. Default 12."},
+            "expect_control": expect_control_schema("What controls must read when the goal is reached, for example: {\"name\": \"Dark mode\", \"value\": \"1\"}. When given, this decides: the loop ends as done the moment the controls read so, and a picture that only looks finished does not end it.")
         }},
         "annotations": {"readOnlyHint": false}
     })
@@ -333,9 +334,65 @@ pub fn declarations() -> Vec<Value> {
 /// the driver's own wording ("not verified, confirm via screenshot") sends the model off to read
 /// the window again after every step.
 pub fn describe(tool: &mut Value) {
-    let acts = tool["name"].as_str().is_some_and(|name| workmate_core::approval::COMPUTER_ACT.contains(&name));
-    if let Some(description) = tool["description"].as_str().filter(|_| acts).map(str::to_owned) {
-        tool["description"] = json!(description + " With pid and window_id, the answer carries a picture of the window taken after the action: decide the next step from it and do not read the window again.");
+    let acts = tool["name"]
+        .as_str()
+        .is_some_and(|name| workmate_core::approval::COMPUTER_ACT.contains(&name));
+    if let Some(description) = tool["description"]
+        .as_str()
+        .filter(|_| acts)
+        .map(str::to_owned)
+    {
+        tool["description"] = json!(
+            description
+                + " With pid and window_id, the answer says what the app showed of the action (typed text read back from the field, or that nothing in the window changed) and carries a picture of the window taken once it had stopped changing: decide the next step from that and do not read the window again."
+        );
+    }
+}
+
+/// What `expect_control` takes, on a single action and as the proof of `operate`'s goal.
+fn expect_control_schema(what: &str) -> Value {
+    let control = json!({"type": "object", "required": ["name"], "properties": {
+        "name": {"type": "string", "description": "The control's label, or a distinctive part of it, as the window's controls list it."},
+        "role": {"type": "string", "description": "Its kind, when the name alone could be several controls: button, checkbox, switch, text field, tab, slider."},
+        "value": {"type": "string", "description": "What it must read, as the controls list it: a field's text, 1 or 0 for a switch or checkbox on most desktops. Leave out to ask only that it is there."},
+        "selected": {"type": "boolean", "description": "Whether it must be selected (a tab, a row, a radio button)."},
+        "enabled": {"type": "boolean", "description": "Whether it must be enabled."}
+    }});
+    json!({"description": format!("{what} It is read from the app's own controls, not judged from a picture, so use it whenever the outcome is a control's state: a switch that must be on, a field that must hold a value, a button that must appear. One control, or a list of up to 8 that must all hold. A miss says what the control reads instead."), "anyOf": [control.clone(), {"type": "array", "items": control, "minItems": 1, "maxItems": 8}]})
+}
+
+/// Adds what the window's own controls make possible, with or without a decisions model:
+/// `target` as a control's name on the actions that take a control, and `expect_control` on
+/// everything that acts.
+pub fn by_control(tool: &mut Value, deciding: bool) {
+    let name = tool["name"].as_str().unwrap_or("").to_owned();
+    if !workmate_core::approval::COMPUTER_ACT.contains(&name.as_str())
+        || matches!(name.as_str(), "operate" | "adjust")
+    {
+        return;
+    }
+    let Some(properties) = tool
+        .pointer_mut("/inputSchema/properties")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    properties.insert("expect_control".into(), expect_control_schema("What a control must read once this has worked, for example: {\"name\": \"Dark mode\", \"value\": \"1\"}. Needs pid and window_id."));
+    let mut note =
+        " Pass expect_control to have the outcome read from the window's controls.".to_owned();
+    if super::NAMED_TOOLS.contains(&name.as_str()) {
+        let otherwise = if !deciding {
+            "Without a decisions model it must be such a name."
+        } else if POINT_TOOLS.contains(&name.as_str()) {
+            "Anything else is taken as a description and found in a fresh screenshot, for example: the blue Skip button at the bottom of the welcome dialog."
+        } else {
+            "It must be such a name: text is typed into a control, not at a point."
+        };
+        properties.insert("target".into(), json!({"type": "string", "description": format!("Instead of element_token or x,y: the control to act on, by the name the window's controls give it, with its kind when the name alone could be several, for example: Save, the Search field, the \"Add to queue\" button. When exactly one enabled control has that name the action goes to that control itself, which is exact and needs no picture. {otherwise} Needs pid and window_id.")}));
+        note.push_str(" Pass target (with pid and window_id) to act on a control by its name.");
+    }
+    if let Some(description) = tool["description"].as_str().map(str::to_owned) {
+        tool["description"] = json!(description + &note);
     }
 }
 
@@ -364,8 +421,9 @@ pub fn extend(tool: &mut Value) {
     let Some(properties) = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut) else { return };
     properties.insert("expect".into(), json!({"type": "string", "description": "What should be true of the window once this has worked, for example: The Save dialog is open. It is checked on a fresh screenshot after the action. A clear Yes comes back as text; anything else comes back with the picture. Needs pid and window_id."}));
     let mut note = " Pass expect to have the outcome checked for you.".to_owned();
-    if POINT_TOOLS.contains(&name.as_str()) {
-        properties.insert("target".into(), json!({"type": "string", "description": "Instead of x,y: a description of the thing to act on, precise enough to be the only match, for example: the Add to Render Queue button. It is found on a fresh screenshot and acted on in one step. Needs pid and window_id. Prefer an element_token when the control has one."}));
+    // `scroll` takes a point and no control, so its target is only ever a description.
+    if POINT_TOOLS.contains(&name.as_str()) && !super::NAMED_TOOLS.contains(&name.as_str()) {
+        properties.insert("target".into(), json!({"type": "string", "description": "Instead of x,y: a description of the thing to act on, precise enough to be the only match, for example: the list of results. It is found on a fresh screenshot and acted on in one step. Needs pid and window_id."}));
         note.push_str(" Pass target (with pid and window_id) instead of x,y to act on something by description.");
     }
     if name == "drag" {
@@ -569,17 +627,49 @@ mod tests {
     fn acting_tools_gain_expect_and_pointing_tools_gain_target() {
         let declared = |name: &str| {
             let mut tool = json!({"name": name, "description": "Does it.", "inputSchema": {"type": "object", "properties": {"pid": {"type": "integer"}}}});
+            by_control(&mut tool, true);
             extend(&mut tool);
             tool
         };
         let click = declared("click");
-        assert!(click["inputSchema"]["properties"]["target"].is_object() && click["inputSchema"]["properties"]["expect"].is_object());
-        assert!(click["description"].as_str().unwrap().starts_with("Does it. Pass expect"));
+        let properties = &click["inputSchema"]["properties"];
+        assert!(
+            properties["target"].is_object()
+                && properties["expect"].is_object()
+                && properties["expect_control"].is_object()
+        );
+        assert!(
+            properties["target"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("by the name the window's controls give it"),
+            "a name first, a description otherwise"
+        );
+        assert!(
+            click["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Does it. Pass expect_control")
+        );
         let drag = declared("drag");
         assert!(drag["inputSchema"]["properties"]["from_target"].is_object() && drag["inputSchema"]["properties"]["to_target"].is_object());
         assert!(declared("scroll")["inputSchema"]["properties"]["target"].is_object());
         let typing = declared("type_text");
-        assert!(typing["inputSchema"]["properties"]["expect"].is_object() && typing["inputSchema"]["properties"].get("target").is_none());
+        assert!(typing["inputSchema"]["properties"]["expect"].is_object());
+        assert!(
+            typing["inputSchema"]["properties"]["target"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("text is typed into a control, not at a point")
+        );
+        assert!(
+            declared("operate")["inputSchema"]["properties"]
+                .get("target")
+                .is_none()
+                && declared("press_key")["inputSchema"]["properties"]
+                    .get("target")
+                    .is_none()
+        );
         let looking = declared("list_windows");
         assert!(looking["inputSchema"]["properties"].get("expect").is_none(), "nothing to check after only looking");
     }
@@ -670,7 +760,12 @@ mod tests {
     fn acting_tools_say_their_answer_shows_the_window() {
         let mut click = json!({"name": "click", "description": "Clicks."});
         describe(&mut click);
-        assert!(click["description"].as_str().unwrap().contains("picture of the window taken after the action"));
+        let said = click["description"].as_str().unwrap();
+        assert!(
+            said.contains("what the app showed of the action")
+                && said.contains("a picture of the window taken once it had stopped changing"),
+            "{said}"
+        );
         let mut read = json!({"name": "get_window_state", "description": "Reads."});
         describe(&mut read);
         assert_eq!(read["description"], "Reads.");

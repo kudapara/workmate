@@ -10,12 +10,20 @@ workmate-core.workspace = true
 serde_json.workspace = true
 # The same driver Hermes Desktop ships as a separate `cua-driver` program, linked here as a library
 # so users install nothing else. It is not on crates.io; pin one revision (see README).
-cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "58d9b5ff3f8092ace10f395e5d345b0507bacf19" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "58d9b5ff3f8092ace10f395e5d345b0507bacf19", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+# Reads the pixels of small screenshots, to tell when a window has stopped changing. Already in
+# the build through the driver.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # For the decisions endpoint only (finding things in a screenshot).
 ureq = "2"
 base64 = "0.22"
 
 [features]
+default = ["driver"]
+# The Cua driver itself. Without it the crate is only the logic around a driver (settling,
+# read-back, finding controls, the operating loop), which builds in seconds on any system and
+# is what `cargo test -p workmate-computer --no-default-features` runs.
+driver = ["dep:cua-driver-sdk", "dep:tokio"]
 # GNOME and KDE on Wayland: input and capture through the desktop portals (asks the user once).
-portals = ["cua-driver-sdk/portal-libei"]
+portals = ["driver", "cua-driver-sdk/portal-libei"]
