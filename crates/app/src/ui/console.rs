@@ -52,6 +52,9 @@ fn look_at_log(ui: &mut Ui, looking: bool) {
 
 /// Switches the console to `tab`.
 pub(super) fn show_tab(ui: &mut Ui, tab: Tab) {
+    if ui.tab == Tab::Spaces && tab != Tab::Spaces {
+        super::spaces::save_all(ui);
+    }
     if (ui.tab == Tab::Activity) != (tab == Tab::Activity) {
         look_at_log(ui, tab == Tab::Activity);
     }
@@ -160,7 +163,7 @@ fn chat(ui: &Ui, s: &Session, pet_name: &str, accent: Accent, now: i64) -> El {
         );
     }
     if let Some(offer) = &s.meeting_offer {
-        all = all.child(meeting_offer_card(offer));
+        all = all.child(meeting_offer_card(offer, s.settings.meeting_notes));
     }
     all.children(gate_cards(ui, s, pet_name, usize::MAX)).child(composer(ui, s, accent, now))
 }
@@ -351,9 +354,8 @@ fn work_card(ui: &Ui, s: &Session, thread: &worklog::Thread, pet_name: &str) -> 
 /// needs one, its conversation behind a fold, and a way to stop it.
 fn worker_card(ui: &Ui, agent: &hub::AgentSnapshot, accent: Accent) -> El {
     let title = if agent.role.trim().is_empty() { agent.goal.clone() } else { format!("{} · {}", agent.role, agent.goal) };
-    let state = if agent.error.is_some() {
-        stated(Some(&icons::WARNING), agent.status.clone(), theme::warning(), theme::SMALL_STRONG)
-    } else if agent.gate.is_some() {
+    // Only workers still running are shown here; one that failed is in the work log, under Problems.
+    let state = if agent.gate.is_some() {
         stated(Some(&icons::SHIELD), "Waiting for your OK", theme::danger().tint, theme::SMALL_STRONG)
     } else {
         stated(Some(&icons::SPINNER), agent.status.clone(), accent.tint, theme::SMALL_STRONG)
@@ -364,9 +366,6 @@ fn worker_card(ui: &Ui, agent: &hub::AgentSnapshot, accent: Accent) -> El {
     }
     if let Some(worktree) = &agent.worktree {
         card = card.child(text(format!("Working in its own copy: {worktree}")).font(theme::SMALL).color(sub()).wrap());
-    }
-    if let Some(error) = &agent.error {
-        card = card.child(trouble(error));
     }
     if let Some(gate) = &agent.gate {
         card = card.child(gate_card(ui, "", Some(agent.id.clone()), gate, None, 1));

@@ -276,7 +276,7 @@ impl Ui {
             space_input: TextEdit::new(""),
             space_selected: None,
             space_purpose: TextEdit::new(""),
-            space_brief: TextEdit::new(""),
+            space_brief: spaces::brief_box(""),
             space_pet_name: TextEdit::new(""),
             space_color: TextEdit::new(""),
             space_greeting: TextEdit::new(""),
@@ -671,7 +671,7 @@ fn ask_card(key: String, glyph: &'static Icon, heading: String, accent: Accent) 
 }
 
 /// The offer to listen to a meeting that was noticed or is on the calendar, and its answers.
-fn meeting_offer_card(offer: &workmate_core::meeting::Offer) -> El {
+fn meeting_offer_card(offer: &workmate_core::meeting::Offer, notes: bool) -> El {
     use workmate_core::meeting::MeetingAction;
     let green = theme::good();
     let mut actions = row().w_full().gap(8.0).flex_wrap();
@@ -685,7 +685,13 @@ fn meeting_offer_card(offer: &workmate_core::meeting::Offer) -> El {
     }
     actions = actions.child(small_button("meeting-decline", "Not this one", theme::Kind::Plain).on_press(|ui: &mut Ui| crate::meeting::act(&ui.hub, MeetingAction::Decline)));
     ask_card("meeting-offer".into(), &icons::MIC, offer.why.clone(), green)
-        .child(text("Shall I listen in and write down what is said? Nothing is recorded, and the words stay on this computer.").font(theme::BODY).color(sub()).wrap())
+        // What leaves the computer is said where the answer is given: with notes by the agent on,
+        // the transcript goes to the model provider when the call ends.
+        .child(text(if notes {
+            "Shall I listen in and write down what is said? No audio is kept. When the call ends, the transcript goes to your model provider for the notes; Settings, Meetings turns that off."
+        } else {
+            "Shall I listen in and write down what is said? No audio is kept, and the words stay on this computer."
+        }).font(theme::BODY).color(sub()).wrap())
         .child(actions)
 }
 
@@ -867,7 +873,7 @@ fn input_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 /// The input: a round field with the command list on its left, and voice and send on its right.
-/// Send becomes a red Stop while work runs and nothing is typed.
+/// While work runs there is always a red Stop: in Send's place when nothing is typed, beside it otherwise.
 fn input_row(ui: &Ui, s: &Session, accent: Accent) -> El {
     let hint = if !s.gates.is_empty() {
         "Or say what to do instead"
@@ -925,8 +931,13 @@ fn input_row(ui: &Ui, s: &Session, accent: Accent) -> El {
             .focus_ring(2.0, 2.0, ink().alpha(0.55))
             .child(icon(glyph, 16.0).color(mark))
     };
+    let stop = || round("stop", &icons::STOP, "Stop", theme::danger().solid, theme::on_solid()).on_press(|ui: &mut Ui| ui.hub.cancel());
+    if s.is_busy() && !empty {
+        // Something is typed while work runs: Stop stays beside Send, so the pointer can always stop it.
+        field = field.child(stop());
+    }
     field.child(if s.is_busy() && empty {
-        round("stop", &icons::STOP, "Stop", theme::danger().solid, theme::on_solid()).on_press(|ui: &mut Ui| ui.hub.cancel())
+        stop()
     } else if empty {
         round("send", &icons::SEND, "Send", theme::fill_strong(), sub()).aria_disabled(true)
     } else {
@@ -1084,7 +1095,7 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
     // queue, suggestions, the agent's absence); the conversation scrolls inside what is left.
     let cards = gate_cards(ui, s, &pet_name, 2);
     let above_input = cards.len() as f32 * 236.0
-        + if s.meeting_offer.is_some() { 170.0 } else { 0.0 }
+        + if s.meeting_offer.is_some() { 200.0 } else { 0.0 }
         + if s.agent == AgentStatus::Ready { 0.0 } else { 170.0 }
         + s.queue.len() as f32 * 40.0
         + (command::suggest(&ui.input.text).len() as f32 * 38.0).min(236.0)
@@ -1109,7 +1120,7 @@ fn quest_bar(ui: &Ui, s: &Session, now: i64, available: f32) -> El {
         .child(open_at("open-console", &icons::CONSOLE, "Open the console", None));
     let mut body = col().w_full().padding(16.0).gap(12.0).child(header).child(conversation);
     if let Some(offer) = &s.meeting_offer {
-        body = body.child(meeting_offer_card(offer));
+        body = body.child(meeting_offer_card(offer, s.settings.meeting_notes));
     }
     body = body.children(cards).child(composer(ui, s, accent, now));
     let grip = el()

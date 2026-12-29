@@ -2126,8 +2126,8 @@ impl Session {
         self.journal.set_done(id, false, now_ms).ok();
     }
 
-    /// Changes one setting of a space from its editor, which saves as it is typed in: the same
-    /// change as `space set`, without a line in the conversation for every keystroke. `brief`
+    /// Changes one setting of a space from its editor, which saves each box as it is left: the
+    /// same change as `space set`, without a line in the conversation for every box. `brief`
     /// is a key here too. An error is what is wrong with the value, to show beside its box.
     pub fn edit_space(&mut self, id: &str, key: &str, value: &str, now_ms: i64) -> Result<Vec<Effect>, String> {
         let space = self.journal.spaces(false).map_err(|e| e.to_string())?.into_iter().find(|s| s.id == id).ok_or_else(|| "That space is gone.".to_owned())?;
@@ -2135,14 +2135,19 @@ impl Session {
         let current = self.current_space().is_some_and(|s| s.id == space.id);
         // Only what the running agent was started from needs a restart (see `space set`).
         let restarts = current && !matches!(key.as_str(), "totem" | "pet-name" | "name" | "color" | "colour" | "greeting" | "purpose" | "budget" | "daily-budget" | "monthly-budget" | "summary-model" | "summarizer");
+        let updated = if key == "brief" {
+            Space { brief: value.trim().to_owned(), ..space.clone() }
+        } else {
+            self.configure_space(space.clone(), &key, value)?
+        };
+        // The editor saves a box as it is left, changed or not: leaving one untouched writes
+        // nothing and restarts nothing.
+        if updated == space {
+            return Ok(Vec::new());
+        }
         if restarts && self.is_busy() {
             return Err("I'm in the middle of something, and this change restarts me. It will be saved when you edit it again after I finish.".into());
         }
-        let updated = if key == "brief" {
-            Space { brief: value.trim().to_owned(), ..space }
-        } else {
-            self.configure_space(space, &key, value)?
-        };
         self.journal.save_space(updated, now_ms).map_err(|e| e.to_string())?;
         if current {
             self.policy.always_allow = self.resolved().always_allow;
@@ -2278,6 +2283,31 @@ mod tests {
         let mut s = Session::new(Journal::in_memory().unwrap(), Settings::default(), "/data/ws".into(), 0, T0);
         s.agent = AgentStatus::Ready;
         s
+    }
+
+    #[test]
+    fn the_space_editor_saves_a_change_once_and_an_unchanged_box_not_at_all() {
+        let mut s = session();
+        s.submit("space new Dev", T0);
+        s.submit("space use dev", T0 + 1);
+        let id = s.journal.find_space("dev").unwrap().unwrap().id;
+        let version = |s: &Session| s.journal.find_space("dev").unwrap().unwrap().version;
+        // The brief is part of the agent's instructions: changing it in the current space restarts the agent.
+        assert_eq!(s.edit_space(&id, "brief", "Rust only.", T0 + 2), Ok(vec![Effect::RestartAgent]));
+        let saved = version(&s);
+        // Leaving the box again without a change writes nothing and restarts nothing, even mid-work.
+        s.activity = Activity::Thinking;
+        assert_eq!(s.edit_space(&id, "brief", " Rust only. ", T0 + 3), Ok(vec![]));
+        assert_eq!(version(&s), saved);
+        // A real change that needs a restart is refused while work is under way, and nothing is written.
+        assert!(s.edit_space(&id, "brief", "Rust and SQL.", T0 + 4).is_err());
+        assert_eq!(version(&s), saved);
+        // The look and the budgets are read where they are used: saved at once, no restart.
+        assert_eq!(s.edit_space(&id, "budget", "0.50", T0 + 5), Ok(vec![]));
+        assert_eq!(s.journal.find_space("dev").unwrap().unwrap().overrides.daily_budget_usd, Some(0.5));
+        assert!(s.edit_space(&id, "budget", "lots", T0 + 6).is_err());
+        assert_eq!(s.edit_space(&id, "budget", "", T0 + 7), Ok(vec![]));
+        assert_eq!(s.journal.find_space("dev").unwrap().unwrap().overrides.daily_budget_usd, None);
     }
 
     fn last(s: &Session) -> &str {

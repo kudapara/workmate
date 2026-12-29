@@ -1,4 +1,4 @@
-//! Spaces: a set of cards. Pressing one opens a single editor that saves as you type.
+//! Spaces: a set of cards. Pressing one opens a single editor. Each box saves as it is left.
 
 use workmate_core::spaces::{self as core_spaces, Space};
 
@@ -11,7 +11,7 @@ pub(crate) fn load_space(ui: &mut Ui, sp: &Space) {
     ui.space_selected = Some(sp.id.clone());
     ui.space_note = None;
     ui.space_purpose = TextEdit::new(sp.purpose.clone());
-    ui.space_brief = TextEdit::new(sp.brief.clone());
+    ui.space_brief = brief_box(&sp.brief);
     ui.space_pet_name = TextEdit::new(sp.persona.name.clone().unwrap_or_default());
     ui.space_color = TextEdit::new(sp.persona.color.clone().unwrap_or_default());
     ui.space_greeting = TextEdit::new(sp.persona.greeting.clone().unwrap_or_default());
@@ -21,11 +21,25 @@ pub(crate) fn load_space(ui: &mut Ui, sp: &Space) {
     ui.space_key = TextEdit::new(sp.overrides.key_ref.clone().unwrap_or_default());
 }
 
+/// The box for a brief: several lines, so Return starts a new one (Cmd+Return saves at once).
+pub(super) fn brief_box(words: &str) -> TextEdit {
+    let mut edit = TextEdit::new(words);
+    edit.set_return_inserts_newline(true);
+    edit
+}
+
 /// Saves one setting of the space being edited. What is wrong with a value is kept to show
-/// under its box, and cleared once the box holds something that saves.
+/// under its box, and cleared once the box holds something that saves. A value that is what the
+/// space already has changes nothing.
 fn save(ui: &mut Ui, setting: &'static str, value: &str) {
     let Some(id) = ui.space_selected.clone() else { return };
-    match ui.hub.edit_space(&id, setting, value) {
+    let typed = value.trim();
+    let checked = if matches!(setting, "color") && !typed.is_empty() && theme::parse_hex(typed).is_none() {
+        Err(format!("\"{typed}\" is not a colour. Type six hex digits such as #ff8800, or leave the box blank."))
+    } else {
+        ui.hub.edit_space(&id, setting, value)
+    };
+    match checked {
         Ok(()) => {
             if ui.space_note.as_ref().is_some_and(|(at, _)| *at == setting) {
                 ui.space_note = None;
@@ -35,39 +49,47 @@ fn save(ui: &mut Ui, setting: &'static str, value: &str) {
     }
 }
 
-/// When a box in the editor saves: at every keystroke, or on leaving it. What restarts the agent
-/// waits until the box is left, so that typing a model's name does not restart it at each letter.
-#[derive(Clone, Copy, PartialEq)]
-enum Saves {
-    AsTyped,
-    OnLeaving,
+/// The editor's boxes and the setting each one holds.
+const BOXES: [(&str, fn(&mut Ui) -> &mut TextEdit); 9] = [
+    ("purpose", |ui| &mut ui.space_purpose),
+    ("brief", |ui| &mut ui.space_brief),
+    ("pet-name", |ui| &mut ui.space_pet_name),
+    ("color", |ui| &mut ui.space_color),
+    ("greeting", |ui| &mut ui.space_greeting),
+    ("model", |ui| &mut ui.space_model),
+    ("key", |ui| &mut ui.space_key),
+    ("budget", |ui| &mut ui.space_budget_daily),
+    ("monthly-budget", |ui| &mut ui.space_budget_monthly),
+];
+
+/// Saves every box of the editor that holds something new. Called before the editor is put
+/// away by anything other than leaving a box, so that what was typed last is never dropped.
+pub(super) fn save_all(ui: &mut Ui) {
+    if ui.space_selected.is_none() {
+        return;
+    }
+    for (setting, bind) in BOXES {
+        let value = bind(ui).text.clone();
+        save(ui, setting, &value);
+    }
 }
 
 /// One box of the editor: its name above it, the box, and under it what is wrong with what was
-/// typed, when something is.
+/// typed, when something is. A box saves when it is left (for another box, a button or another
+/// window) and on Return. Never at each keystroke: a cap typed as 0.50 would be a cap of nothing
+/// for a moment, a model's name would restart the agent at every letter, and each letter would be
+/// a change sent to every linked device.
 #[allow(clippy::too_many_arguments)]
-fn setting_box(ui: &Ui, key: &'static str, name: &str, edit: &TextEdit, hint: &str, bind: fn(&mut Ui) -> &mut TextEdit, setting: &'static str, saves: Saves, lines: bool) -> El {
+fn setting_box(ui: &Ui, key: &'static str, name: &str, edit: &TextEdit, hint: &str, bind: fn(&mut Ui) -> &mut TextEdit, setting: &'static str, lines: bool) -> El {
     let mut input = text_input(edit, theme::BODY).key(key).label(name.to_owned()).color(ink()).placeholder(hint.to_owned(), sub()).grow(1.0).shrink().on_edit(bind);
     if !lines {
         input = input.single_line();
     }
-    input = match saves {
-        Saves::AsTyped => input.on_input_change(move |ui: &mut Ui, _: &mut Tx| {
-            let value = bind(ui).text.clone();
-            save(ui, setting, &value);
-        }),
-        Saves::OnLeaving => input
-            .on_focus_change(move |ui: &mut Ui, focused: bool, _: &mut Tx| {
-                if !focused {
-                    let value = bind(ui).text.clone();
-                    save(ui, setting, &value);
-                }
-            })
-            .on_submit(move |ui: &mut Ui, _: &mut Tx| {
-                let value = bind(ui).text.clone();
-                save(ui, setting, &value);
-            }),
+    let keep = move |ui: &mut Ui, _: &mut Tx| {
+        let value = bind(ui).text.clone();
+        save(ui, setting, &value);
     };
+    input = input.on_focus_lost(keep).on_submit(keep);
     let ground = row().w_full().px(12.0).radius(theme::RADIUS_FIELD).fill(theme::fill());
     let ground = if lines { ground.min_h(96.0).py(8.0).items_start() } else { ground.h(theme::BUTTON_H).items_center() };
     let mut all = col().grow(1.0).shrink().min_w(0.0).flex_basis(200.0).gap(4.0).child(text(name.to_owned()).font(theme::SMALL_STRONG).color(sub())).child(ground.child(input));
@@ -115,6 +137,7 @@ fn card(ui: &Ui, s: &Session, sp: &Space, active: bool, current: bool, accent: A
 
 /// Archives the space being edited, and offers to take it back. Its background jobs stop with it.
 fn archive(ui: &mut Ui, sp: &Space) {
+    save_all(ui);
     let was_open = ui.hub.session().settings.active_spaces.iter().any(|id| id == &sp.id);
     ui.hub.submit(&format!("space archive {}", sp.handle));
     let gone = !ui.hub.session().journal.spaces(false).unwrap_or_default().iter().any(|x| x.id == sp.id);
@@ -127,7 +150,7 @@ fn archive(ui: &mut Ui, sp: &Space) {
     }
 }
 
-/// The editor for one space. Every box saves by itself; there is nothing to press.
+/// The editor for one space. Every box saves when it is left; there is nothing to press.
 fn editor(ui: &Ui, s: &Session, sp: &Space, active: bool, accent: Accent, now: i64) -> El {
     let resolved = core_spaces::resolve(&s.settings, Some(sp));
     let status = workmate_core::budget::status(&s.journal, &s.settings, Some(sp), now, s.utc_offset_secs).ok();
@@ -148,7 +171,14 @@ fn editor(ui: &Ui, s: &Session, sp: &Space, active: bool, accent: Accent, now: i
         .focus_ring(2.0, 0.0, ink().alpha(0.55))
         .child(icon(&icons::CHEVRON_LEFT, 14.0).color(sub()))
         .child(text("Spaces").font(theme::BODY).color(sub()))
-        .on_press(|ui: &mut Ui| ui.space_selected = None);
+        .on_press(|ui: &mut Ui| {
+            save_all(ui);
+            // What would not save is said as the editor closes, not dropped in silence.
+            if let Some((_, why)) = ui.space_note.take() {
+                ui.say(format!("Not saved. {why}"), None);
+            }
+            ui.space_selected = None;
+        });
     let enter = button(format!("space-enter-{}", sp.handle), if active { "Leave space" } else { "Enter space" }, if active { Look::Neutral } else { Look::Primary(accent) }).on_press(move |ui: &mut Ui| {
         ui.hub.submit(&if active { format!("space off {handle}") } else { format!("space use {handle}") });
     });
@@ -186,29 +216,30 @@ fn editor(ui: &Ui, s: &Session, sp: &Space, active: bool, accent: Accent, now: i
         .gap(12.0)
         .pb(24.0)
         .child(text(in_force).font(theme::SMALL).color(sub()).wrap())
-        .child(row().w_full().child(setting_box(ui, "space-purpose", "What it is for", &ui.space_purpose, "One line, such as: the shop's redesign", |ui| &mut ui.space_purpose, "purpose", Saves::AsTyped, false)))
-        .child(row().w_full().child(setting_box(ui, "space-brief", "Brief", &ui.space_brief, "What I should know and how I should work here", |ui| &mut ui.space_brief, "brief", Saves::OnLeaving, true)))
-        .child(text("The brief is part of my instructions. It is saved when you leave the box, and restarts me when this space is the one I am in.").font(theme::SMALL).color(sub()).wrap())
+        .child(text("Each box is saved when you leave it.").font(theme::SMALL).color(sub()).wrap())
+        .child(row().w_full().child(setting_box(ui, "space-purpose", "What it is for", &ui.space_purpose, "One line, such as: the shop's redesign", |ui| &mut ui.space_purpose, "purpose", false)))
+        .child(row().w_full().child(setting_box(ui, "space-brief", "Brief", &ui.space_brief, "What I should know and how I should work here", |ui| &mut ui.space_brief, "brief", true)))
+        .child(text("The brief is part of my instructions. Changing it restarts me when this space is the one I am in.").font(theme::SMALL).color(sub()).wrap())
         .child(el().pt(12.0).child(heading("The pet here", "")))
         .child(animals)
         .child(
             pair()
-                .child(setting_box(ui, "space-pet-name", "Its name", &ui.space_pet_name, "Blank: the name it has everywhere", |ui| &mut ui.space_pet_name, "pet-name", Saves::AsTyped, false))
-                .child(setting_box(ui, "space-color", "Accent colour", &ui.space_color, "Such as #ff8800, or blank", |ui| &mut ui.space_color, "color", Saves::AsTyped, false)),
+                .child(setting_box(ui, "space-pet-name", "Its name", &ui.space_pet_name, "Blank: the name it has everywhere", |ui| &mut ui.space_pet_name, "pet-name", false))
+                .child(setting_box(ui, "space-color", "Accent colour", &ui.space_color, "Such as #ff8800, or blank", |ui| &mut ui.space_color, "color", false)),
         )
-        .child(row().w_full().child(setting_box(ui, "space-greeting", "Greeting", &ui.space_greeting, "What I say when you enter this space", |ui| &mut ui.space_greeting, "greeting", Saves::AsTyped, false)))
+        .child(row().w_full().child(setting_box(ui, "space-greeting", "Greeting", &ui.space_greeting, "What I say when you enter this space", |ui| &mut ui.space_greeting, "greeting", false)))
         .child(el().pt(12.0).child(heading("Model and key", "")))
         .child(
             pair()
-                .child(setting_box(ui, "space-model", "Model", &ui.space_model, "Blank: the model used everywhere", |ui| &mut ui.space_model, "model", Saves::OnLeaving, false))
-                .child(setting_box(ui, "space-key", "Named key", &ui.space_key, "Blank: the key used everywhere", |ui| &mut ui.space_key, "key", Saves::OnLeaving, false)),
+                .child(setting_box(ui, "space-model", "Model", &ui.space_model, "Blank: the model used everywhere", |ui| &mut ui.space_model, "model", false))
+                .child(setting_box(ui, "space-key", "Named key", &ui.space_key, "Blank: the key used everywhere", |ui| &mut ui.space_key, "key", false)),
         )
-        .child(text("Saved when you leave the box. A named key is stored under Settings, Advanced; with one, this space's requests are billed to it.").font(theme::SMALL).color(sub()).wrap())
+        .child(text("A named key is stored under Settings, Advanced; with one, this space's requests are billed to it.").font(theme::SMALL).color(sub()).wrap())
         .child(el().pt(12.0).child(heading("Budget", "")))
         .child(
             pair()
-                .child(setting_box(ui, "space-budget-daily", "Dollars a day", &ui.space_budget_daily, "Blank: the cap set in Settings", |ui| &mut ui.space_budget_daily, "budget", Saves::AsTyped, false))
-                .child(setting_box(ui, "space-budget-monthly", "Dollars a month", &ui.space_budget_monthly, "Blank: the cap set in Settings", |ui| &mut ui.space_budget_monthly, "monthly-budget", Saves::AsTyped, false)),
+                .child(setting_box(ui, "space-budget-daily", "Dollars a day", &ui.space_budget_daily, "Blank: the cap set in Settings", |ui| &mut ui.space_budget_daily, "budget", false))
+                .child(setting_box(ui, "space-budget-monthly", "Dollars a month", &ui.space_budget_monthly, "Blank: the cap set in Settings", |ui| &mut ui.space_budget_monthly, "monthly-budget", false)),
         );
     if status.as_ref().is_some_and(|b| b.exhausted()) {
         content = content.child(row().w_full().gap(8.0).items_start().child(el().pt(3.0).child(icon(&icons::WARNING, 14.0).color(theme::warning()))).child(

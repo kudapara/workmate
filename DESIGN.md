@@ -193,7 +193,7 @@ A sidebar replaces the eight tabs:
 | Journal | Skills | |
 
 - **Activity** joins Agents and Log: *Now* at the top, then *Since you last looked*, then by day.
-- **Spaces** is a set of cards. Pressing one opens a single editor that saves as you type.
+- **Spaces** is a set of cards. Pressing one opens a single editor; each box saves when you leave it, never at each keystroke (a half-typed budget cap or model name must not take effect).
 - **Settings** has ten short panes: Agent, Your mutupo, Permissions, Voice, Meetings, Computer use,
   Budget, Appearance, Server, Advanced.
 
