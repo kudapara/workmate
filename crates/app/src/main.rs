@@ -7,6 +7,7 @@
 mod credentials;
 mod ear;
 mod hub;
+mod icons;
 mod meeting;
 mod pet;
 mod remote;
@@ -268,19 +269,19 @@ fn main() -> std::process::ExitCode {
                 ui.tab = Tab::Journal;
             }),
             ("worklog", ui::demo_worklog),
-            ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Sessions; }),
+            ("sessions", |ui| { ui::demo(ui); ui.tab = Tab::Conversations; }),
             ("server", ui::demo_server),
             ("companion-server", |ui| {
                 ui::demo_server(ui);
                 ui.surface = Surface::Companion;
                 ui.open = true;
             }),
-            ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Agents; }),
+            ("agents", |ui| { ui::demo(ui); ui.tab = Tab::Activity; }),
             ("spaces", |ui| {
                 ui::demo_spaces(ui);
                 ui.tab = Tab::Spaces;
             }),
-            ("setup", |ui| ui.tab = Tab::Setup),
+            ("setup", |ui| ui.tab = Tab::Settings),
             ("skills", |ui| ui.tab = Tab::Skills),
             ("gate", ui::demo_gate),
             ("link-work", ui::demo_work),

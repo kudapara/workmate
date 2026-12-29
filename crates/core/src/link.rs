@@ -541,7 +541,7 @@ mod tests {
 
         // How a conversation is going reaches every other device.
         net.connect(2, true, None, None);
-        let status = RemoteStatus { conversation: "c1".into(), busy: true, status: "THINKING".into(), gate: None, streaming: "So far".into() };
+        let status = RemoteStatus { conversation: "c1".into(), busy: true, status: "Thinking".into(), gate: None, streaming: "So far".into() };
         let frames = net.devices[0].node.status(&status);
         net.send(0, frames);
         net.settle();
